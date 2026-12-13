@@ -710,8 +710,9 @@ function AdminPage() {
             <Divider className="my-5" />
             <h2 className="flex items-center gap-2 font-bold"><Database size={18} className="text-primary" /> Database write buffer</h2>
             <p className="mt-1 text-sm text-slate-400">
-              Scraped posts/topics/categories buffer in memory and flush async to Turso in
-              {fmt(s.db_buffer?.flush_slice_rows ?? 500)}-row slices (max {fmt(s.db_buffer?.flush_seconds ?? 10)}s lag,
+              Scraped posts/topics/categories buffer in memory and flush async to Turso every
+              {fmt(Math.round((s.db_buffer?.flush_seconds ?? 600) / 60))} minutes in
+              {fmt(s.db_buffer?.flush_slice_rows ?? 500)}-row slices (early at the 100 MB buffer cap, no row cap,
               {fmt(s.db_buffer?.write_concurrency)} write pipelines, {fmt(s.db_buffer?.write_pipeline_timeout_seconds)}s chunk timeout).
               Fetchers never wait on flushing. The cache/UI updates immediately.
             </p>
@@ -720,7 +721,7 @@ function AdminPage() {
                 {fmt(s.db_buffer?.buffered_total)} buffered
                 ({fmt(s.db_buffer?.buffered_posts)} posts · {fmt(s.db_buffer?.buffered_topics)} topics · {fmt(s.db_buffer?.buffered_categories)} categories · {fmt(s.db_buffer?.buffered_states)} checkpoints)
               </Chip>
-              <Chip size="sm" variant="flat">~{((s.db_buffer?.buffer_approx_bytes || 0) / 1e6).toFixed(1)} MB / {fmt((s.db_buffer?.buffer_max_bytes || 0) / 1048576)} MB cap</Chip>
+              <Chip size="sm" variant="flat">~{((s.db_buffer?.buffer_approx_bytes || 0) / 1e6).toFixed(1)} MB / {fmt((s.db_buffer?.buffer_max_bytes || 0) / 1e6)} MB cap</Chip>
               <Chip size="sm" variant="flat">last flush {s.db_buffer?.last_flush_at || '—'}{s.db_buffer?.last_flush_reason ? ` (${s.db_buffer.last_flush_reason}, ${fmt(s.db_buffer.last_flush_rows)} rows)` : ''}</Chip>
               <Chip size="sm" variant="flat">next flush {s.db_buffer?.next_flush_at || '—'} UTC{s.db_buffer?.seconds_until_flush != null ? ` (in ${Math.ceil(s.db_buffer.seconds_until_flush)}s)` : ''}</Chip>
               <Chip size="sm" variant="flat">{fmt(s.db_buffer?.flush_count)} flushes · {fmt(s.db_buffer?.flushed_rows_total)} rows written</Chip>

@@ -5,3 +5,10 @@ data/*.db-wal
 data/*.db-shm
 frontend/node_modules/
 frontend/dist/
+
+# C++ hot-components build outputs (rebuild with python3 cpp/build.py)
+cpp/*.so
+cpp/*.dll
+cpp/*.dylib
+cpp/*.o
+cpp/*.obj

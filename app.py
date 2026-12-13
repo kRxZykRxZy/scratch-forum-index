@@ -12,6 +12,7 @@ from __future__ import annotations
 import signal
 import threading
 
+from forum_index import cpp_hot
 from forum_index.cache import LatestPostsCache
 from forum_index.config import CONFIG
 from forum_index.db import Database
@@ -20,6 +21,11 @@ from forum_index.web import App, serve
 
 
 def main() -> None:
+    # Optional C++ hot components: compile in the background if the
+    # binary is missing (Render build/start commands unchanged).
+    # The site serves immediately on the Python fallback meanwhile.
+    threading.Thread(target=cpp_hot.ensure_built, daemon=True,
+                     name="cpp-hot-build").start()
     db = Database(CONFIG)
     db.init_schema()
     cache = LatestPostsCache(CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
