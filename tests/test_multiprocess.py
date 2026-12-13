@@ -1,4 +1,4 @@
-"""70%-of-cores worker processes + async flush tests."""
+"""Worker processes (100% backfill / 70% after) + async flush."""
 import multiprocessing
 import os
 import sys

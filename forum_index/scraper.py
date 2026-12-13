@@ -10,13 +10,14 @@ Modes:
   sample    Tiny polite run for testing (limits everywhere).
 
 Speed design (Turso concurrent writes):
-  * CPU budget: SCRAPE_CPU_FRACTION (default 0.7) of all cores run as
-    worker PROCESSES -- max(1, round(0.7 * effective_cores)), where
+  * CPU budget: SCRAPE_CPU_FRACTION (default 1.0) of all cores run as
+    worker PROCESSES during backfill -- every effective core, where
     effective cores honour affinity + cgroup quota. Each process runs
-    several fetch threads, so while some threads wait on the network
-    others parse HTML->BBCode on that core (no GIL ceiling); with
-    enough in-flight pages the scraper saturates ~7/10 of the machine
-    and the rest serves the website/writes/cache. One shared
+    many fetch threads (~4x the configured req/s in flight in total),
+    so while some threads wait on the network others parse
+    HTML->BBCode on that core (no GIL ceiling) and the machine stays
+    saturated until backfill completes. Reindex/latest then drop to
+    SCRAPE_CPU_FRACTION_AFTER_BACKFILL (default 0.7). One shared
     cross-process RateLimiter still caps the TOTAL request rate.
     Single-process thread fallback on Render/small CPU
     (SCRAPE_CPU_FRACTION=0, SCRAPE_PROCESSES=1, or <2 effective cores).
@@ -252,7 +253,7 @@ def effective_cpu_cores() -> float:
     return max(0.1, cores)
 
 
-def cpu_worker_count(fraction: float = 0.7, cores: float | None = None,
+def cpu_worker_count(fraction: float = 1.0, cores: float | None = None,
                      override: int = 0) -> int:
     """Worker processes for a CPU fraction: max(1, round(f * cores)).
 
@@ -615,36 +616,51 @@ class Scraper:
                  write_concurrency: int | None = None,
                  queue_size: int | None = None, log=print,
                  cpu_fraction: float | None = None,
+                 cpu_mode: str = "backfill",
                  processes: int | None = None,
                  threads_per_process: int | None = None):
         self.db = db
         self.cache = cache
         self.log = log
-        # --- CPU budget: 7/10 of cores as worker processes -----------
+        # --- CPU budget: 100% of cores in backfill, 70% after -------
         self.cpu_cores = effective_cpu_cores()
-        self.cpu_fraction = max(0.0, min(
-            cpu_fraction if cpu_fraction is not None
-            else getattr(CONFIG, "scrape_cpu_fraction", 0.7), 1.0))
+        self.cpu_mode = cpu_mode or "backfill"
+        if cpu_fraction is None:
+            if self.cpu_mode == "backfill":
+                cpu_fraction = getattr(CONFIG, "scrape_cpu_fraction", 1.0)
+            else:
+                cpu_fraction = getattr(
+                    CONFIG, "scrape_cpu_fraction_after_backfill", 0.7)
+                # SCRAPE_CPU_FRACTION=0 (Render/small CPU) disables the
+                # pool in every phase, not just backfill.
+                if getattr(CONFIG, "scrape_cpu_fraction", 1.0) <= 0:
+                    cpu_fraction = 0.0
+        self.cpu_fraction = max(0.0, min(cpu_fraction, 1.0))
         override = processes if processes is not None else getattr(
             CONFIG, "scrape_processes", 0)
         self.process_workers = cpu_worker_count(
             self.cpu_fraction, cores=self.cpu_cores, override=override)
         self.multiprocess = self.process_workers > 1
+        initial_rps = rps if rps is not None else CONFIG.scrape_rps
         wanted_threads = threads_per_process \
             if threads_per_process is not None else getattr(
                 CONFIG, "scrape_threads_per_process", 0)
         if wanted_threads and wanted_threads > 0:
             self.threads_per_process = max(1, min(wanted_threads, 64))
         else:
-            # ~96 in-flight fetches total: at 50 req/s and ~0.5-1s
-            # page latency that keeps every process's core fed with
-            # parse work instead of idling on the network (the old
-            # ~10 req/s ceiling at a configured 50).
+            # Saturate, don't trickle: ~4 in-flight fetches per
+            # configured req/s (50 req/s -> 200 pages in flight, so
+            # ~0.5-2s page latency still leaves parse work queued on
+            # every core), at least 128 total at full-CPU backfill.
+            # The old ~96 total / 32-per-process cap left cores idle
+            # waiting on the network at 50 req/s.
+            target_inflight = max(
+                128 if self.cpu_fraction >= 1.0 else 96,
+                math.ceil(initial_rps * 4))
             self.threads_per_process = max(6, min(
-                32, math.ceil(96 / self.process_workers)))
+                64, math.ceil(target_inflight / self.process_workers)))
         # One limiter for main + every worker process/thread: the
         # aggregate request rate never exceeds SCRAPE_RPS.
-        initial_rps = rps if rps is not None else CONFIG.scrape_rps
         self._limiter_state = _LimiterState(
             initial_rps,
             ctx=multiprocessing.get_context("spawn")
@@ -665,7 +681,7 @@ class Scraper:
             # mostly buffer+cache, so scale them with the processes
             # (Turso pipeline concurrency is capped separately in db).
             wanted_writers = max(wanted_writers,
-                                 min(16, self.process_workers * 2))
+                                 min(32, self.process_workers * 4))
         # SQLite serialises writes anyway; extra writers only contend.
         db_cap = getattr(db, "effective_write_concurrency", wanted_writers)
         self.write_concurrency = max(1, min(wanted_writers, db_cap))
@@ -676,7 +692,7 @@ class Scraper:
             # A 32-deep write queue backpressures the coordinator and
             # stalls fetchers when flushes run; size it to the pool.
             self.queue_size = max(self.queue_size, min(
-                512, self.process_workers
+                1024, self.process_workers
                 * (self.threads_per_process + 2)))
         self.stats = ScrapeStats()
         self._stop = threading.Event()
@@ -684,8 +700,9 @@ class Scraper:
         self._category_names: dict[int, str] = {}
         if self.multiprocess:
             self.log(
-                f"scraper CPU budget: {self.process_workers} worker "
-                f"processes x {self.threads_per_process} fetch threads "
+                f"scraper CPU budget ({self.cpu_mode}): "
+                f"{self.process_workers} worker processes x "
+                f"{self.threads_per_process} fetch threads "
                 f"({self.cpu_fraction:.0%} of {self.cpu_cores:g} cores), "
                 f"rate cap {self.fetcher.limiter.rps:g} req/s total")
         else:
@@ -707,6 +724,13 @@ class Scraper:
         return {
             "cpu_cores": round(self.cpu_cores, 2),
             "cpu_fraction": self.cpu_fraction,
+            "cpu_mode": self.cpu_mode,
+            "cpu_fraction_backfill": getattr(
+                CONFIG, "scrape_cpu_fraction", 1.0),
+            "cpu_fraction_after_backfill": getattr(
+                CONFIG, "scrape_cpu_fraction_after_backfill", 0.7),
+            "scrape_queue_size": self.queue_size,
+            "scrape_write_concurrency": self.write_concurrency,
             "scrape_processes": self.process_workers,
             "scrape_threads_per_process": self.threads_per_process,
             "scrape_multiprocess": self.multiprocess,
@@ -751,7 +775,8 @@ class Scraper:
         Items are pulled lazily and in-flight jobs are bounded, so
         generators over huge topic/page ranges stay O(1) memory.
         After stop(), no new jobs start; in-flight ones drain.
-        Multiprocess: jobs run on the 70%-of-cores worker pool.
+        Multiprocess: jobs run on the worker pool (100% of cores
+        in backfill, 70% after).
         Fallback: threads in this process (Render/small CPU/tests).
         """
         if self.multiprocess:
@@ -1151,9 +1176,7 @@ class Scraper:
                 self._bound_pending(pending, on_done=on_write_done)
             self._drain_writes(pending, on_done=on_write_done, wait_all=True)
 
-        self.db.record_run(record_mode, started, self.stats.pages,
-                           self.stats.topics, self.stats.posts,
-                           self.stats.errors)
+        self._record_run(record_mode, started)
         self.db.set_state("last_latest_run", utcnow())
         return self.stats
 
@@ -1257,12 +1280,23 @@ class Scraper:
                     if page > parser.max_page(html):
                         self.db.set_state(key, "done")
                         break
-        self.db.record_run("backfill", started, self.stats.pages,
-                           self.stats.topics, self.stats.posts,
-                           self.stats.errors)
+        self._record_run("backfill", started)
         if not self._stop.is_set() and self.backfill_status()["complete"]:
             self.db.set_state("backfill_complete_at", utcnow())
         return self.stats
+
+    def _record_run(self, mode: str, started: str) -> None:
+        """Best-effort scrape_runs row. Recording used to force a full
+        synchronous buffer flush; two timed-out Turso statements there
+        aborted an otherwise finished background scrape. The rows
+        themselves stay buffered and the async flush worker retries
+        them -- a missing history row must never kill the lifecycle."""
+        try:
+            self.db.record_run(mode, started, self.stats.pages,
+                               self.stats.topics, self.stats.posts,
+                               self.stats.errors)
+        except Exception as exc:
+            self.log(f"record_run({mode}) failed, continuing: {exc}")
 
     def run_sample(self) -> ScrapeStats:
         """Tiny polite test: categories + 1 category + 3 topics."""

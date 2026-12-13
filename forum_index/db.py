@@ -34,8 +34,10 @@ fetchers never execute or wait on a flush (RAM-cap hits just wake
 the worker). Tables flush in parallel, pipelines have a short
 per-chunk timeout (WRITE_PIPELINE_TIMEOUT_SECONDS, default 10) with
 split/retry, and live progress is in buffer_stats for admin.
-Pause/shutdown/direct-write flushes still drain everything
-synchronously; the admin Flush button queues an async drain.
+Pause/shutdown flushes still drain everything synchronously; the
+admin Flush button queues an async drain. Transient Turso timeouts
+(VPN drops, slow pipelines) retry with backoff and failed rows stay
+buffered for the next flush -- they never abort a scrape.
 Checkpoints only persist once every buffered row they could cover
 has committed. The scraper updates the latest-posts cache
 immediately, and reads below merge buffered rows, so the UI sees new
@@ -973,11 +975,36 @@ class Database:
         with self._pipeline_semaphore:
             return self.turso.pipeline(statements)
 
+    @staticmethod
+    def _is_transient(exc: BaseException) -> bool:
+        """Timeouts / connection drops / Turso 429+5xx: worth retrying.
+        SQL errors and 4xx are not -- retrying cannot fix them."""
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError,
+                            urllib.error.URLError)):
+            return True
+        text = str(exc).lower()
+        return ("timed out" in text or "timeout" in text
+                or "turso http 429" in text
+                or any(f"turso http 5{d}" in text for d in "0123456789"))
+
+    def _read_pipeline(self, statements):
+        """Idempotent Turso read with transient retry/backoff, so a
+        VPN timeout during cursor/topic reads resumes instead of
+        crashing the background scrape."""
+        delays = getattr(self, "_retry_delays", _PIPELINE_RETRY_DELAYS)
+        for attempt in range(len(delays) + 1):
+            try:
+                return self.turso.pipeline(statements)
+            except Exception as exc:
+                if attempt >= len(delays) or not self._is_transient(exc):
+                    raise
+                time.sleep(delays[attempt])
+
     # -- low level ------------------------------------------------------
     def query(self, sql: str, args: Sequence[Any] = ()) -> list[dict]:
         if self.turso:
             # Reads do not consume the write budget.
-            return self.turso.pipeline([(sql, list(args))])[0]
+            return self._read_pipeline([(sql, list(args))])[0]
         with self._lock:
             cur = self._sqlite.execute(sql, list(args))
             return [dict(row) for row in cur.fetchall()]
@@ -986,18 +1013,20 @@ class Database:
                    ) -> list[list[dict]]:
         """Several reads in ONE Turso pipeline (one round-trip)."""
         if self.turso:
-            return self.turso.pipeline(
+            return self._read_pipeline(
                 [(sql, list(args)) for sql, args in queries])
         return [self.query(sql, args) for sql, args in queries]
 
-    def execute(self, sql: str, args: Sequence[Any] = ()) -> None:
-        # Direct writes (record_run, reset-cursors, schema) flush the
-        # buffer first so they can never persist ahead of buffered
-        # rows/checkpoints or be overwritten by a later flush.
-        # retry=False: a lone direct write (e.g. record_run INSERT)
-        # is not necessarily idempotent, so no split/retry for it.
-        self.flush_buffer(reason="direct-write")
-        self._batch_direct([(sql, list(args))], retry=False)
+    def execute(self, sql: str, args: Sequence[Any] = (),
+                flush_first: bool = True, retry: bool = False) -> None:
+        # Direct writes (reset-cursors, schema) flush the buffer first
+        # so they can never persist ahead of buffered rows/checkpoints
+        # or be overwritten by a later flush. record_run opts out:
+        # forcing a full synchronous drain there let two timed-out
+        # statements abort a finished scrape.
+        if flush_first:
+            self.flush_buffer(reason="direct-write")
+        self._batch_direct([(sql, list(args))], retry=retry)
 
     def batch(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
         self.flush_buffer(reason="direct-write")
@@ -1479,10 +1508,14 @@ class Database:
 
     def record_run(self, mode: str, started: str, pages: int, topics: int,
                    posts: int, errors: int, note: str = "") -> None:
+        # History only: never flush-first, retry transient timeouts
+        # (a duplicate history row after an ambiguous timeout is
+        # harmless; aborting the scrape is not).
         self.execute(
             """INSERT INTO scrape_runs(started_at,finished_at,mode,pages,topics,posts,errors,note)
                VALUES(?,?,?,?,?,?,?,?)""",
             [started, utcnow(), mode, pages, topics, posts, errors, note[:500]],
+            flush_first=False, retry=True,
         )
 
     # -- reads for the website ------------------------------------------

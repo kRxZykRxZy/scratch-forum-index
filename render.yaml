@@ -26,7 +26,9 @@ services:
       - key: SCRAPE_WORKERS
         value: "6"  # 0.1 CPU: site first; persistent connections cut fetch latency
       - key: SCRAPE_CPU_FRACTION
-        value: "0"  # Render free 0.1 CPU: single-process fallback (local default 0.7)
+        value: "0"  # Render free 0.1 CPU: single-process fallback (local backfill default 1.0)
+      - key: SCRAPE_CPU_FRACTION_AFTER_BACKFILL
+        value: "0"  # same fallback after backfill (local default 0.7)
       - key: SCRAPE_PROCESSES
         value: "1"
       - key: WRITE_CONCURRENCY

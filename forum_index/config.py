@@ -72,22 +72,27 @@ class Config:
     # saturate 10 req/s even at ~800 ms page latency. Clamped for the
     # 512 MB / 0.1 CPU Render free tier.
     scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 6), 128))
-    # CPU budget for fetch+parse: spawn this fraction of all cores as
-    # worker PROCESSES (default 0.7 = 7/10 of cores; each process runs
-    # several fetch threads so network waits never idle its core, and
-    # HTML->BBCode parsing escapes the GIL). The remaining cores serve
-    # the website, write buffer/flush and cache. 0 = single-process
-    # threads only (Render free / small CPU fallback, see render.yaml).
-    # Effective cores honour CPU affinity + cgroup quota, so a 0.1-CPU
-    # container falls back automatically even if the host has many cores.
+    # CPU budget for fetch+parse during BACKFILL: spawn this fraction
+    # of all cores as worker PROCESSES (default 1.0 = every core; each
+    # process runs many fetch threads so network waits never idle its
+    # core, and HTML->BBCode parsing escapes the GIL). Once backfill
+    # completes, reindex/latest drop to the after-backfill fraction
+    # below (default 0.7) so the website gets headroom again.
+    # 0 = single-process threads only (Render free / small CPU
+    # fallback, see render.yaml). Effective cores honour CPU affinity
+    # + cgroup quota, so a 0.1-CPU container falls back automatically
+    # even if the host has many cores.
     scrape_cpu_fraction: float = max(
-        0.0, min(_float("SCRAPE_CPU_FRACTION", 0.7), 1.0))
+        0.0, min(_float("SCRAPE_CPU_FRACTION", 1.0), 1.0))
+    scrape_cpu_fraction_after_backfill: float = max(
+        0.0, min(_float("SCRAPE_CPU_FRACTION_AFTER_BACKFILL", 0.7), 1.0))
     # Explicit worker-process count override; 0 = auto from
     # SCRAPE_CPU_FRACTION. 1 forces the single-process fallback.
     scrape_processes: int = max(0, min(_int("SCRAPE_PROCESSES", 0), 256))
-    # Fetch threads inside each worker process; 0 = auto (~96 total
-    # in-flight fetches spread over the processes, clamped 6..32 each)
-    # so page latency never starves the rate limiter at 50 req/s.
+    # Fetch threads inside each worker process; 0 = auto (enough
+    # in-flight fetches to saturate every core at the configured
+    # req/s: ~4x req/s total, min 128 during full-CPU backfill,
+    # clamped 6..64 each) so page latency never starves a core.
     scrape_threads_per_process: int = max(
         0, min(_int("SCRAPE_THREADS_PER_PROCESS", 0), 64))
     # Concurrent Turso write pipelines (libSQL supports concurrent

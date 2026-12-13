@@ -23,6 +23,7 @@ import secrets
 import time
 import mimetypes
 import os
+import inspect
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,13 @@ from .bbcode import bbcode_to_html
 from .cache import LatestPostsCache
 from .config import CONFIG
 from .db import Database, utcnow
+
+# Client went away mid-request/response. On Windows an aborted
+# connection raises ConnectionAbortedError (WinError 10053) instead of
+# BrokenPipeError; all three are routine (tab closed, reload, VPN
+# drop) and must never surface as a traceback.
+CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionAbortedError,
+                            ConnectionResetError)
 
 CSS = """
 :root{--bg:#0b0e14;--panel:#121826;--panel2:#171f31;--text:#e6ebf5;--muted:#93a1b8;
@@ -132,9 +140,19 @@ class App:
         self.lifecycle = {"running": False, "phase": "idle",
                           "phase_started_at": "", "next_run_at": "",
                           "backfill": None, "last_error": "",
-                          "cycles": 0}
+                          "cycles": 0, "retry_attempt": 0,
+                          "cpu_fraction": getattr(
+                              CONFIG, "scrape_cpu_fraction", 1.0),
+                          "cpu_mode": "backfill"}
         self._lifecycle_stop = threading.Event()
         self._lifecycle_thread = None
+        # Background (non-lifecycle) scrape retry: a Turso/VPN write
+        # timeout must resume, never end the thread. Pause/stop sets
+        # this; trigger/start clears it. Delays are attributes so
+        # tests can shrink them.
+        self._background_stop = threading.Event()
+        self.background_retry_delays = (5, 10, 20, 30, 60)
+        self.lifecycle_retry_delays = (5, 10, 20, 30, 60)
         self._watchdog_stop = threading.Event()
         self._watchdog_thread = None
 
@@ -304,34 +322,81 @@ class App:
         except Exception:
             pass
 
+    def _cpu_fraction_for_mode(self, mode: str) -> float:
+        """100% of cores until backfill finishes, 70% after.
+
+        SCRAPE_CPU_FRACTION is the backfill fraction (default 1.0);
+        SCRAPE_CPU_FRACTION_AFTER_BACKFILL (default 0.7) applies to
+        reindex/latest/sample. 0 disables the pool in every phase
+        (Render free / small CPU)."""
+        backfill = getattr(CONFIG, "scrape_cpu_fraction", 1.0)
+        if backfill <= 0:
+            return 0.0
+        if mode == "backfill":
+            return backfill
+        return getattr(CONFIG, "scrape_cpu_fraction_after_backfill", 0.7)
+
+    def _make_scraper(self, mode: str):
+        """Construct a scraper for a phase, tolerating factories that
+        only accept some of (rps, cpu_fraction, cpu_mode)."""
+        wanted = {"rps": self.rps,
+                  "cpu_fraction": self._cpu_fraction_for_mode(mode),
+                  "cpu_mode": mode}
+        try:
+            params = inspect.signature(self.scraper_factory).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD
+               for p in params.values()):
+            return self.scraper_factory(**wanted)
+        return self.scraper_factory(
+            **{k: v for k, v in wanted.items() if k in params})
+
+    def _retry_delay(self, delays, attempt: int) -> float:
+        if not delays:
+            return 0.0
+        return delays[min(attempt, len(delays) - 1)]
+
     def _run_phase(self, mode: str) -> bool:
         """Run one scrape phase under the scrape lock. False if busy."""
         if not self._scraping.acquire(blocking=False):
             return False
         self.scraper_mode = mode
         self.scraper_started_at = utcnow()
+        self.current_scraper = None
+        self.lifecycle["cpu_fraction"] = self._cpu_fraction_for_mode(mode)
+        self.lifecycle["cpu_mode"] = mode
         try:
-            try:
-                scraper = self.scraper_factory(rps=self.rps)
-            except TypeError:
-                scraper = self.scraper_factory()
+            scraper = self._make_scraper(mode)
             self.current_scraper = scraper
             if mode == "backfill":
                 scraper.run_backfill()
-                self.lifecycle["backfill"] = scraper.backfill_status()
+                try:
+                    self.lifecycle["backfill"] = scraper.backfill_status()
+                except Exception as exc:
+                    # Status read timed out: keep the last known
+                    # status; lifecycle retries and re-reads it.
+                    self.lifecycle["last_error"] = str(exc)
+                    print(f"backfill status read failed, will retry: {exc}")
             elif mode == "reindex":
                 scraper.run_reindex()
             elif mode == "sample":
                 scraper.run_sample()
             else:
                 scraper.run_latest()
-            # End of a scrape phase (incl. pause): persist everything
-            # buffered so far instead of waiting for the flush timer.
+            # End of a scrape phase: queue an async drain instead of
+            # synchronously flushing everything here -- a Turso/VPN
+            # timeout in that drain used to abort the phase. Failed
+            # rows stay buffered; the flush worker retries them and
+            # checkpoints only persist once their rows commit.
             try:
-                self.db.flush_buffer(reason="phase-end")
+                self.db.request_flush_async(reason="phase-end")
             except Exception as exc:
-                print(f"db buffer flush at phase end failed: {exc}")
-            self.refresh_cache()
+                print(f"db buffer flush queue at phase end failed: {exc}")
+            try:
+                self.refresh_cache()
+            except Exception as exc:
+                print(f"cache refresh at phase end failed: {exc}")
             self._invalidate_caches()
             return True
         finally:
@@ -340,7 +405,7 @@ class App:
             self.scraper_mode = ""
             if scraper is not None and hasattr(scraper, "close"):
                 try:
-                    scraper.close()  # stop 70%-of-cores worker pool
+                    scraper.close()  # stop worker pool (100% backfill / 70% after)
                 except Exception:
                     pass
             self._scraping.release()
@@ -349,6 +414,7 @@ class App:
         if not self.scraper_factory or self.lifecycle["running"]:
             return False
         self._lifecycle_stop.clear()
+        self._background_stop.clear()
         self.lifecycle["running"] = True
         self._lifecycle_thread = threading.Thread(
             target=self._lifecycle_loop, daemon=True, name="scrape-lifecycle")
@@ -365,8 +431,11 @@ class App:
         self._watchdog_stop.clear()
         def watch():
             while not self._watchdog_stop.wait(30):
-                if not self.lifecycle["running"]:
+                thread = self._lifecycle_thread
+                if not self.lifecycle["running"] or thread is None \
+                        or not thread.is_alive():
                     print("watchdog: lifecycle not running, restarting")
+                    self.lifecycle["running"] = False
                     self.start_lifecycle()
         self._watchdog_thread = threading.Thread(
             target=watch, daemon=True, name="scrape-watchdog")
@@ -377,38 +446,57 @@ class App:
         was = self.lifecycle["running"]
         self._watchdog_stop.set()
         self._lifecycle_stop.set()
+        self._background_stop.set()
         self.pause_scrape()  # also flushes the write buffer
         self.lifecycle["running"] = False
         self._set_phase("stopped", next_run_at="")
         return was
 
     def _lifecycle_loop(self) -> None:
-        """Backfill all -> wait -> reindex newest -> wait -> forever."""
+        """Backfill all -> wait -> reindex newest -> wait -> forever.
+
+        A failed phase (Turso/VPN write timeout, fetch outage) NEVER
+        ends this loop: it backs off and resumes from checkpoints.
+        Backfill runs at 100% CPU; reindex drops to 70% (see
+        _cpu_fraction_for_mode)."""
         interval = getattr(self, "reindex_interval_seconds", None) or max(60, getattr(CONFIG, "reindex_interval_minutes", 30) * 60)
         try:
             while not self._lifecycle_stop.is_set():
                 # Phase 1: backfill until every category cursor is done.
+                attempt = 0
                 while not self._lifecycle_stop.is_set():
                     self._set_phase("backfilling", next_run_at="")
                     try:
                         ran = self._run_phase("backfill")
+                        error = ""
                     except Exception as exc:
-                        self.lifecycle["last_error"] = str(exc)
-                        print(f"lifecycle backfill failed: {exc}")
+                        error = str(exc)
+                        self.lifecycle["last_error"] = error
+                        print(f"lifecycle backfill failed, will resume: {exc}")
                         ran = False
                     status = self.lifecycle.get("backfill") or {}
                     if status.get("complete"):
+                        self.lifecycle["last_error"] = ""
+                        self.lifecycle["retry_attempt"] = 0
                         break
                     if self._lifecycle_stop.is_set():
                         break
-                    # Incomplete (errors/stop) or busy: wait, then resume
-                    # from checkpoints instead of hammering Scratch.
+                    # Incomplete / busy / timed out: back off, then
+                    # resume from checkpoints instead of crashing or
+                    # hammering Scratch/Turso.
+                    delay = self._retry_delay(
+                        self.lifecycle_retry_delays, attempt)
+                    if ran and not error:
+                        delay = max(delay, 60)  # clean incomplete pass
+                    attempt += 1
+                    self.lifecycle["retry_attempt"] = attempt
                     self._set_phase("waiting_to_resume_backfill")
-                    self._lifecycle_stop.wait(60 if ran else 30)
+                    self._lifecycle_stop.wait(delay)
                 if self._lifecycle_stop.is_set():
                     break
                 # Phase 2: wait, then incremental reindex from the
-                # newest end to pick up new topics/posts. Loop forever.
+                # newest end. A failed reindex retries with backoff
+                # instead of waiting a whole interval (or dying).
                 while not self._lifecycle_stop.is_set():
                     nxt = time.strftime(
                         "%Y-%m-%d %H:%M:%S",
@@ -416,14 +504,31 @@ class App:
                     self._set_phase("waiting", next_run_at=nxt)
                     if self._lifecycle_stop.wait(interval):
                         break
-                    self._set_phase("reindexing", next_run_at="")
-                    try:
-                        self._run_phase("reindex")
-                        self.lifecycle["cycles"] += 1
-                        self.lifecycle["last_error"] = ""
-                    except Exception as exc:
-                        self.lifecycle["last_error"] = str(exc)
-                        print(f"lifecycle reindex failed: {exc}")
+                    attempt = 0
+                    while not self._lifecycle_stop.is_set():
+                        self._set_phase("reindexing", next_run_at="")
+                        try:
+                            ran = self._run_phase("reindex")
+                        except Exception as exc:
+                            self.lifecycle["last_error"] = str(exc)
+                            print(f"lifecycle reindex failed, "
+                                  f"will resume: {exc}")
+                            ran = False
+                        if ran:
+                            self.lifecycle["cycles"] += 1
+                            self.lifecycle["last_error"] = ""
+                            self.lifecycle["retry_attempt"] = 0
+                            break
+                        delay = self._retry_delay(
+                            self.lifecycle_retry_delays, attempt)
+                        attempt += 1
+                        self.lifecycle["retry_attempt"] = attempt
+                        self._set_phase("waiting_to_resume_reindex")
+                        if self._lifecycle_stop.wait(delay):
+                            break
+        except Exception as exc:  # last resort: watchdog restarts us
+            self.lifecycle["last_error"] = str(exc)
+            print(f"lifecycle loop error, watchdog will restart: {exc}")
         finally:
             self.lifecycle["running"] = False
             if self.lifecycle["phase"] != "stopped":
@@ -434,15 +539,41 @@ class App:
             return self.start_lifecycle()
         if not self.scraper_factory or self.scraping:
             return False
+        self._background_stop.clear()
         def work():
-            try:
-                self._run_phase(mode)
-            except Exception as exc:
-                print(f"background scrape failed: {exc}")
-        threading.Thread(target=work, daemon=True).start()
+            # Retry/resume forever (until pause/stop): a Turso/VPN
+            # write timeout mid-scrape must not kill the background
+            # scrape -- checkpoints/buffered rows make rerunning safe.
+            attempt = 0
+            while not self._background_stop.is_set():
+                try:
+                    if self._run_phase(mode):
+                        if mode == "backfill" and not (
+                                self.lifecycle.get("backfill") or {}
+                                ).get("complete"):
+                            error = "backfill incomplete, resuming"
+                        else:
+                            self.lifecycle["last_error"] = ""
+                            self.lifecycle["retry_attempt"] = 0
+                            return
+                    else:
+                        error = "scrape busy"
+                except Exception as exc:
+                    error = str(exc)
+                    print(f"background scrape failed, will resume: {exc}")
+                self.lifecycle["last_error"] = error
+                delay = self._retry_delay(
+                    self.background_retry_delays, attempt)
+                attempt += 1
+                self.lifecycle["retry_attempt"] = attempt
+                if self._background_stop.wait(delay):
+                    return
+        threading.Thread(target=work, daemon=True,
+                         name=f"background-scrape-{mode}").start()
         return True
 
     def pause_scrape(self) -> bool:
+        self._background_stop.set()  # stop background retry loop too
         paused = False
         if self.current_scraper is not None:
             self.current_scraper.stop()
@@ -497,8 +628,14 @@ class App:
             **(self.current_scraper.cpu_status()
                if self.current_scraper is not None
                and hasattr(self.current_scraper, "cpu_status")
-               else {"cpu_fraction": getattr(
-                   CONFIG, "scrape_cpu_fraction", 0.7)}),
+               else {"cpu_fraction": self._cpu_fraction_for_mode(
+                         self.scraper_mode or "backfill"),
+                     "cpu_mode": self.scraper_mode or "backfill",
+                     "cpu_fraction_backfill": getattr(
+                         CONFIG, "scrape_cpu_fraction", 1.0),
+                     "cpu_fraction_after_backfill": getattr(
+                         CONFIG,
+                         "scrape_cpu_fraction_after_backfill", 0.7)}),
             "write_concurrency": getattr(
                 self.db, "effective_write_concurrency",
                 getattr(CONFIG, "write_concurrency", 4)),
@@ -588,9 +725,48 @@ def make_handler(app: App):
         def log_message(self, fmt, *args):  # keep logs quiet
             pass
 
+        def handle(self):
+            # Disconnect while reading the request line/headers is
+            # routine; don't let socketserver print a traceback.
+            try:
+                super().handle()
+            except CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+
+        def handle_one_request(self):
+            self._response_started = False  # per request (keep-alive reuses us)
+            super().handle_one_request()
+
+        def finish(self):
+            # Final flush/close can still hit an aborted socket
+            # (WinError 10053) even when the response send was caught.
+            try:
+                super().finish()
+            except CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+
+        def _log_server_error(self, method: str, path: str, exc: Exception):
+            # Root cause of a 500, exactly once, one line, no traceback.
+            # Path only (no query string) so tokens never reach the log.
+            detail = " ".join(str(exc).split())
+            print(f"[web] {method} {path} failed: "
+                  f"{type(exc).__name__}: {detail}", flush=True)
+
+        def _send_server_error(self, method: str, path: str, exc: Exception):
+            self._log_server_error(method, path, exc)
+            if getattr(self, "_response_started", False):
+                # Headers/body already partly sent; a second 500
+                # response would corrupt the stream. Just close.
+                self.close_connection = True
+                return
+            # send_bytes swallows client disconnects, so a client that
+            # already left cannot turn this into a second traceback.
+            self.send_json({"error": str(exc)}, status=500)
+
         # -- helpers -----------------------------------------------------
         def send_bytes(self, body: bytes, content_type="text/html; charset=utf-8",
-                       status=200, cache_control: str = ""):
+                       status=200, cache_control: str = "") -> bool:
+            """Send a response; False if the client had already gone."""
             # gzip text/JSON/JS/CSS: the 783KB JS bundle drops to ~230KB.
             if (len(body) > 1024
                     and "gzip" in self.headers.get("Accept-Encoding", "")
@@ -600,21 +776,28 @@ def make_handler(app: App):
                 encoding = "gzip"
             else:
                 encoding = ""
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            if encoding:
-                self.send_header("Content-Encoding", encoding)
-                self.send_header("Vary", "Accept-Encoding")
-            if cache_control:
-                self.send_header("Cache-Control", cache_control)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self._response_started = True
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if encoding:
+                    self.send_header("Content-Encoding", encoding)
+                    self.send_header("Vary", "Accept-Encoding")
+                if cache_control:
+                    self.send_header("Cache-Control", cache_control)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+                return False
+            return True
 
-        def send_json(self, payload, status=200):
-            self.send_bytes(json.dumps(payload).encode(),
-                            "application/json", status)
+        def send_json(self, payload, status=200) -> bool:
+            return self.send_bytes(json.dumps(payload).encode(),
+                                   "application/json", status)
 
         def param(self, query: dict, name: str, default: str = "") -> str:
             values = query.get(name) or [default]
@@ -758,17 +941,21 @@ def make_handler(app: App):
                     return
                 return self.send_bytes(layout("Not found", "<h1>Not found</h1>"),
                                        status=404)
-            except BrokenPipeError:
-                pass
+            except CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
             except Exception as exc:
-                return self.send_json({"error": str(exc)}, status=500)
+                return self._send_server_error("GET", path, exc)
 
         def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Scrape-Token, Authorization, X-Admin-Token")
-            self.end_headers()
+            try:
+                self._response_started = True
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Scrape-Token, Authorization, X-Admin-Token")
+                self.end_headers()
+            except CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
 
         def serve_frontend(self, path):
             dist = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -793,6 +980,15 @@ def make_handler(app: App):
             return True
 
         def do_POST(self):
+            path = urlparse(self.path).path.rstrip("/")
+            try:
+                return self._do_post()
+            except CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+            except Exception as exc:
+                return self._send_server_error("POST", path, exc)
+
+        def _do_post(self):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/")
             if path == "/api/admin/login":

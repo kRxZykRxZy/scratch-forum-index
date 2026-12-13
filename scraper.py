@@ -11,8 +11,10 @@
 
 Env: TURSO_DATABASE_URL + TURSO_AUTH_TOKEN for Turso, else local SQLite.
 SCRAPE_RPS (default 10, max 50) is the TOTAL rate across all workers.
-SCRAPE_CPU_FRACTION (default 0.7) of cores run as fetch/parse worker
-processes; WRITE_CONCURRENCY caps concurrent Turso write pipelines.
+SCRAPE_CPU_FRACTION (default 1.0) of cores run as fetch/parse worker
+processes during backfill, dropping to
+SCRAPE_CPU_FRACTION_AFTER_BACKFILL (default 0.7) for reindex/latest;
+WRITE_CONCURRENCY caps concurrent Turso write pipelines.
 """
 from __future__ import annotations
 
@@ -58,24 +60,53 @@ def main() -> None:
         return
 
     cache = LatestPostsCache(CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
-    scraper = Scraper(db, cache, rps=args.rps, workers=args.workers,
-                      write_concurrency=args.write_concurrency)
+
+    def make_scraper(mode):
+        # 100% CPU until backfill finishes, 70% after (config).
+        fraction = (CONFIG.scrape_cpu_fraction if mode == "backfill"
+                    else CONFIG.scrape_cpu_fraction_after_backfill)
+        if CONFIG.scrape_cpu_fraction <= 0:
+            fraction = 0.0
+        return Scraper(db, cache, rps=args.rps, workers=args.workers,
+                       write_concurrency=args.write_concurrency,
+                       cpu_fraction=fraction, cpu_mode=mode)
+
+    scraper = make_scraper(
+        "backfill" if args.mode in ("backfill", "lifecycle") else args.mode)
     try:
         if args.mode == "sample":
             stats = scraper.run_sample()
         elif args.mode == "reindex":
             stats = scraper.run_reindex()
         elif args.mode == "lifecycle":
-            # backfill -> wait -> reindex -> wait -> forever (Ctrl-C stops)
+            # backfill (100% CPU) -> wait -> reindex (70%) -> loop.
+            # Write timeouts retry/resume, never crash the loop.
             import time as _time
+            attempt = 0
             while True:
-                scraper.run_backfill()
-                if scraper.backfill_status()["complete"]:
-                    break
-                _time.sleep(60)
+                try:
+                    scraper.run_backfill()
+                    if scraper.backfill_status()["complete"]:
+                        break
+                except Exception as exc:
+                    print(f"backfill failed, will resume: {exc}",
+                          flush=True)
+                _time.sleep(min(60, 5 * (attempt + 1)))
+                attempt += 1
+            scraper.close()
+            scraper = make_scraper("reindex")
             while True:
                 _time.sleep(CONFIG.reindex_interval_minutes * 60)
-                stats = scraper.run_reindex()
+                attempt = 0
+                while True:
+                    try:
+                        stats = scraper.run_reindex()
+                        break
+                    except Exception as exc:
+                        print(f"reindex failed, will resume: {exc}",
+                              flush=True)
+                        _time.sleep(min(60, 5 * (attempt + 1)))
+                        attempt += 1
                 print("reindex done:", stats_json(stats), flush=True)
         elif args.mode == "latest":
             stats = scraper.run_latest(max_topics_per_category=args.topics,

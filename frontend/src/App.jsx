@@ -667,8 +667,10 @@ function AdminPage() {
               <Chip size="sm" variant="flat">measured {Number(s.rps_measured_60s ?? 0).toFixed(1)} req/s (60s)</Chip>
               <Chip size="sm" variant="flat">{fmt(s.rps_total_requests)} requests this run</Chip>
               <Chip size="sm" color="primary" variant="flat">
-                CPU {Math.round((s.cpu_fraction ?? 0.7) * 100)}% of {s.cpu_cores ?? '?'} cores
+                CPU {Math.round((s.cpu_fraction ?? 1) * 100)}% ({s.cpu_mode || s.scraper_mode || 'backfill'}) of {s.cpu_cores ?? '?'} cores
                 {s.scrape_multiprocess ? ` · ${s.scrape_processes} processes × ${s.scrape_threads_per_process} threads` : ' · single-process'}
+                {` · backfill ${Math.round((s.cpu_fraction_backfill ?? 1) * 100)}% → after ${Math.round((s.cpu_fraction_after_backfill ?? 0.7) * 100)}%`}
+                {s.lifecycle?.retry_attempt ? ` · retry ${s.lifecycle.retry_attempt}` : ''}
               </Chip>
             </div>
             <Divider className="my-5" />

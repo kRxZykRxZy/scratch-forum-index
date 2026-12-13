@@ -23,7 +23,7 @@ def main() -> None:
     db = Database(CONFIG)
     db.init_schema()
     cache = LatestPostsCache(CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
-    app = App(db, cache, scraper_factory=lambda rps=None: Scraper(db, cache, rps=rps))
+    app = App(db, cache, scraper_factory=lambda **kw: Scraper(db, cache, **kw))
 
     # Cache warm-up pages ~60k posts from Turso: on 0.1 CPU that
     # blocked the port for minutes (100% CPU, nothing loading).

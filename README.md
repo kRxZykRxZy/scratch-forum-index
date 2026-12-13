@@ -33,12 +33,14 @@ python3 scraper.py stats
 
 - **Latest-first:** topic lists are sorted by last activity; `latest` mode
   refreshes the newest topics per category and each topic's last page.
-- **70% of cores, rate-limited in total:** `SCRAPE_CPU_FRACTION`
-  (default 0.7) of all cores run as fetch/parse worker **processes**
-  (`max(1, round(0.7 × cores))`, honouring CPU affinity/cgroup quota),
-  each with several fetch threads so network waits never idle its core
-  and HTML→BBCode parsing escapes the GIL. The remaining cores serve
-  the website, cache and write flushing. All processes/threads share
+- **100% of cores until backfill finishes, then 70%:**
+  `SCRAPE_CPU_FRACTION` (default 1.0) of all cores run as fetch/parse
+  worker **processes** during backfill (every core, honouring CPU
+  affinity/cgroup quota), each with enough fetch threads (~4× the
+  configured req/s in flight in total) so network waits never idle a
+  core and HTML→BBCode parsing escapes the GIL — the machine stays
+  saturated until backfill completes. Reindex/latest then drop to
+  `SCRAPE_CPU_FRACTION_AFTER_BACKFILL` (default 0.7). All processes/threads share
   ONE cross-process rate limiter, so requests to Scratch never exceed
   `SCRAPE_RPS` (default 10, admin max 50) in total. Single-process
   thread fallback on Render/small CPU (`SCRAPE_CPU_FRACTION=0` in
@@ -61,7 +63,11 @@ python3 scraper.py stats
   default 128 KiB); a failed pipeline splits and retries smaller,
   committed chunks stay committed, and only failed rows merge back
   for the next flush (checkpoints wait until their rows commit).
-  Admin shows buffered counts, last/next flush.
+  Admin shows buffered counts, last/next flush. A Turso/VPN write
+  timeout never crashes the background scrape or lifecycle: failed
+  rows stay buffered for the next flush, reads retry with backoff,
+  run recording is best-effort, and failed phases resume from
+  checkpoints after a short backoff (admin shows retry count).
   The latest-posts cache and read APIs merge buffered rows, so the UI
   sees new posts immediately — only durability lags up to a minute,
   and checkpoints never persist ahead of the rows they cover.
@@ -243,7 +249,7 @@ Never commit the token. `.env.example` lists every variable.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=10`, `SCRAPE_CPU_FRACTION=0` (single-process on 0.1 CPU)
+   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=10`, `SCRAPE_CPU_FRACTION=0`, `SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0` (single-process on 0.1 CPU)
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -260,7 +266,8 @@ running 24/7 fits inside Render's 750 free hours/month.
 See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_MB` (default 100, byte budget only — no post-count cap),
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (default 10, admin max 50, total across workers),
-`SCRAPE_CPU_FRACTION` (default 0.7), `SCRAPE_PROCESSES`,
+`SCRAPE_CPU_FRACTION` (default 1.0, backfill),
+`SCRAPE_CPU_FRACTION_AFTER_BACKFILL` (default 0.7), `SCRAPE_PROCESSES`,
 `SCRAPE_THREADS_PER_PROCESS`, `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`
 (default 8), `WRITE_BATCH_ROWS`, `WRITE_PIPELINE_TIMEOUT_SECONDS`,
 `DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,

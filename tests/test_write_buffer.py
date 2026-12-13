@@ -148,12 +148,18 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(raw_count(self.db, "posts"), 1)
         self.assertEqual(checkpoints(), 2)
 
-    def test_record_run_flushes_first(self):
+    def test_record_run_does_not_force_flush(self):
+        # Regression: record_run used to force a full synchronous
+        # flush; two timed-out Turso statements there aborted a
+        # finished background scrape. History must land without
+        # draining (or failing on) the write buffer.
         self.db.upsert_posts([post(1)])
         self.db.record_run("latest", "2026-12-13 10:00:00", 1, 1, 1, 0)
-        self.assertEqual(raw_count(self.db, "posts"), 1)
+        self.assertEqual(raw_count(self.db, "posts"), 0)
         self.assertEqual(raw_count(self.db, "scrape_runs"), 1)
-        self.assertEqual(self.db.buffer_stats()["buffered_total"], 0)
+        self.assertEqual(self.db.buffer_stats()["buffered_posts"], 1)
+        self.db.flush_buffer()
+        self.assertEqual(raw_count(self.db, "posts"), 1)
 
     def test_flush_failure_retains_buffer_then_recovers(self):
         self.db.upsert_posts([post(1)])
