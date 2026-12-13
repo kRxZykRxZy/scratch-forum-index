@@ -3,7 +3,7 @@ services:
     name: scratch-forum-index
     runtime: python
     plan: free
-    buildCommand: "cd frontend && npm install && npm run build"
+    buildCommand: "cd frontend && npm install && npm run build && cd .. && python3 cpp/build.py"
     startCommand: python3 app.py
     healthCheckPath: /health
     envVars:

@@ -878,8 +878,10 @@ def make_handler(app: App):
                     return self.send_json(app.admin_stats())
                 if path == "/api/posts-count":
                     # Plain-text live count for phone notifications /
-                    # widgets: just the number, cached all-accounts
-                    # total refreshed in the background every 15s.
+                    # widgets: just the number. Live total = DB
+                    # count (all accounts, refreshed every 15s) +
+                    # buffered posts not yet flushed/in DB, so it
+                    # moves during the 10-minute flush interval.
                     total = 0
                     if hasattr(app.db, "posts_count_status"):
                         total = app.db.posts_count_status(
@@ -890,9 +892,10 @@ def make_handler(app: App):
                 if path == "/api/posts-per-second":
                     # Plain-text indexed posts/sec for phone
                     # notifications / widgets: just the number,
-                    # count delta over a rolling 60s window from
-                    # the cached all-accounts samples. 0 until two
-                    # samples exist (~15s after boot).
+                    # live-total delta over a rolling 60s window
+                    # (includes buffered unflushed posts, so it is
+                    # never 0 while scraping). 0 until two samples
+                    # exist (~15s after boot).
                     rate = None
                     if hasattr(app.db, "posts_per_second"):
                         rate = app.db.posts_per_second()

@@ -21,9 +21,11 @@ from forum_index.web import App, serve
 
 
 def main() -> None:
-    # Optional C++ hot components: compile in the background if the
-    # binary is missing (Render build/start commands unchanged).
-    # The site serves immediately on the Python fallback meanwhile.
+    # Optional C++ hot components: Render build compiles them
+    # (render.yaml buildCommand) so the binary is present at
+    # start; this background build is the local/fallback path.
+    # The site serves immediately on the Python fallback meanwhile,
+    # and the cache upgrades to C++ once the library appears.
     threading.Thread(target=cpp_hot.ensure_built, daemon=True,
                      name="cpp-hot-build").start()
     db = Database(CONFIG)

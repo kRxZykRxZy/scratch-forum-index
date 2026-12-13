@@ -251,7 +251,7 @@ API service URL at build time (API sends CORS headers).
 | Route | What |
 |---|---|
 | `/api/latest`, `/api/search`, `/api/topics`, `/api/trending`, `/api/categories`, `/api/stats` | Public JSON (search supports `q`, `author`, `category`, `limit`, `offset`) |
-| `/api/posts-count`, `/api/posts-per-second` | Plain text only, just the number: all-accounts posts indexed total, and indexed posts/sec (count delta over a rolling 60s window) — for phone notifications/widgets |
+| `/api/posts-count`, `/api/posts-per-second` | Plain text only, just the number: live posts total (all-accounts DB count + buffered unflushed posts not already in DB), and indexed posts/sec (live-total delta over a rolling 60s window, never 0 while scraping) — for phone notifications/widgets |
 | `/api/topic/{id}`, `/api/post/{id}`, `/api/category/{id}` | Direct ID lookup (404 + Scratch URL if not indexed) |
 | `/health` | UptimeRobot ping target |
 | `POST /api/admin/login` | Admin login (password from `ADMIN_PASSWORD` env only) → HMAC session token |
@@ -320,7 +320,7 @@ marked stale instead of dropping.
 1. Push this folder to a GitHub repo.
 2. Render → **New → Web Service** → connect the repo.
    - Runtime: Python 3
-   - Build command: `cd frontend && npm install && npm run build`
+   - Build command: `cd frontend && npm install && npm run build && cd .. && python3 cpp/build.py` (compiles the C++ hot components so `cache_index: cpp` in prod; dashboard build command must match render.yaml)
    - Start command: `python3 app.py`  (serves frontend/dist + API)
    - Instance: **Free**
    - (Or use the included `render.yaml` blueprint.)

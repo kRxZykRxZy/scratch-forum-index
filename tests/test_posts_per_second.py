@@ -92,3 +92,44 @@ class PostsPerSecondTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveBufferedRateTests(unittest.TestCase):
+    """10-min flush: count/pps include buffered unflushed posts."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = make_db(self.tmp.name)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _post(self, pid):
+        return {"id": pid, "topic_id": 1, "category_id": 1,
+                "author": "a", "body_text": "x", "body_bbcode": "x",
+                "created_at": "2026-01-01 00:00:00", "position": 1}
+
+    def test_live_total_includes_buffered_new_not_duplicates(self):
+        # One post already in DB, then buffer it again + 2 new.
+        self.db._write_posts([self._post(1)])
+        self.db._buffer_add("posts", [self._post(1), self._post(2),
+                                      self._post(3)])
+        status = self.db.refresh_posts_count()
+        self.assertEqual(status["db_total"], 1)
+        self.assertEqual(status["buffered_new_posts"], 2)
+        self.assertEqual(status["total"], 3)
+        # More buffering moves the live total without a flush.
+        self.db._buffer_add("posts", [self._post(4)])
+        self.assertEqual(
+            self.db.posts_count_status()["total"], 4)
+
+    def test_pps_nonzero_while_buffering(self):
+        now = time.monotonic()
+        self.db._posts_count_total = 1000
+        self.db._posts_count_samples = [(now - 60, 1000)]
+        self.db._buffer_add(
+            "posts", [self._post(10000 + i) for i in range(600)])
+        rate = self.db.posts_per_second(now=now)
+        self.assertIsNotNone(rate)
+        self.assertGreater(rate, 9.0)  # ~600 buffered / 60s

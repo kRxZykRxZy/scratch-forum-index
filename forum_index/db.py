@@ -450,6 +450,16 @@ class Database:
         # (monotonic, total) samples from successful count refreshes,
         # for the rolling posts/sec rate (/api/posts-per-second).
         self._posts_count_samples: list[tuple[float, int]] = []
+        # Live total = DB total + buffered posts not already in DB.
+        # With a 10-minute flush the DB count alone sits frozen
+        # (posts/sec = 0) while thousands of posts sit buffered.
+        # Buffered IDs are verified against the active DB in the
+        # count refresher; unverified IDs count as new (corrected
+        # within one refresh), verified duplicates never count.
+        self._buffered_existing_post_ids: set = set()
+        self._buffered_unverified_post_ids: set = set()
+        self._inflight_post_ids: set = set()
+        self._live_posts_high_water: int | None = None
         # --- write buffer (see module docstring) ---
         # getattr default 0 keeps old Config-like test doubles on the
         # immediate-write behaviour they were written against; the real
@@ -657,6 +667,63 @@ class Database:
             [("SELECT COUNT(*) AS n FROM posts", [])])[0]
         return self._count_value(rows)
 
+    def _buffered_post_ids(self) -> set:
+        with self._buffer_lock:
+            return set(self._buf_posts) | set(self._inflight_post_ids)
+
+    def _verify_buffered_posts(self) -> None:
+        """Mark buffered post IDs that already exist in the active
+        DB, so the live total never double-counts re-scrapes.
+        Chunked PK lookups; failures leave IDs unverified (counted
+        as new, retried next refresh)."""
+        buffered = self._buffered_post_ids()
+        with self._buffer_lock:
+            self._buffered_existing_post_ids &= buffered
+            self._buffered_unverified_post_ids &= buffered
+            todo = [pid for pid in self._buffered_unverified_post_ids
+                    if pid not in self._buffered_existing_post_ids]
+        for start in range(0, len(todo), 500):
+            chunk = todo[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            sql = f"SELECT id FROM posts WHERE id IN ({placeholders})"
+            try:
+                if self.turso is not None:
+                    rows = self.turso.pipeline([(sql, list(chunk))])[0]
+                    found = {row["id"] for row in rows or []}
+                elif self._sqlite is not None:
+                    with self._lock:
+                        cur = self._sqlite.execute(sql, list(chunk))
+                        found = {row["id"] for row in cur.fetchall()}
+                else:
+                    return
+            except Exception:
+                return  # keep unverified; retry next refresh
+            with self._buffer_lock:
+                self._buffered_existing_post_ids |= found
+                self._buffered_unverified_post_ids -= set(chunk)
+
+    def _live_posts_total(self, db_total):
+        """(live_total, buffered_new, buffered_total): DB total
+        plus buffered/in-flight posts not already in the DB,
+        held at a high-water mark so a flush (buffer empties
+        before the next DB count) never makes it dip."""
+        if db_total is None:
+            return None, 0, 0
+        buffered = self._buffered_post_ids()
+        with self._buffer_lock:
+            existing = self._buffered_existing_post_ids & buffered
+        buffered_new = len(buffered - existing)
+        live = int(db_total) + buffered_new
+        if self._live_posts_high_water is None or \
+                live > self._live_posts_high_water:
+            self._live_posts_high_water = live
+        elif live < self._live_posts_high_water - max(
+                1000, self._live_posts_high_water // 20):
+            # Genuine large drop (DB emptied / account switch):
+            # follow it down instead of pinning a stale total.
+            self._live_posts_high_water = live
+        return self._live_posts_high_water, buffered_new, len(buffered)
+
     def refresh_posts_count(self) -> dict:
         """Count posts on every account now; cache total + breakdown.
 
@@ -665,6 +732,8 @@ class Database:
         (secondary never rolled onto) counts as 0. Any other failure
         keeps that account's last good count and marks stale."""
         with self._posts_count_refresh_lock:
+            if self.buffering_enabled:
+                self._verify_buffered_posts()
             clients = list(self._turso_clients) if self.turso else [None]
             if self.turso and self.turso not in clients:
                 # Active client replaced (tests / manual wiring):
@@ -732,13 +801,19 @@ class Database:
                     self._posts_count_updated_monotonic = \
                         time.monotonic()
                     if not errors:
-                        # Clean all-accounts total: sample it for
-                        # the rolling posts/sec rate. A partial
-                        # total (some account failed) would fake a
+                        # Sample the LIVE total (DB + buffered new)
+                        # for the rolling posts/sec rate: with a
+                        # 10-minute flush the DB total alone is
+                        # frozen between flushes (rate 0 while
+                        # scraping at full speed). A partial total
+                        # (some account failed) would fake a
                         # drop/spike, so it is never sampled.
+                        live_total, _new, _buf = \
+                            self._live_posts_total(
+                                self._posts_count_total)
                         self._record_posts_count_sample(
                             self._posts_count_updated_monotonic,
-                            self._posts_count_total)
+                            live_total)
         return self.posts_count_status()
 
     # Rolling window for the indexed posts/sec rate.
@@ -752,7 +827,11 @@ class Database:
         history so the rate never goes negative or spikes."""
         samples = self._posts_count_samples
         if samples and total < samples[-1][1]:
-            samples.clear()
+            if samples[-1][1] - total > max(
+                    1000, samples[-1][1] // 20):
+                samples.clear()  # DB emptied / account switch
+            else:
+                total = samples[-1][1]  # duplicate correction dip
         if samples and at <= samples[-1][0]:
             samples[-1] = (samples[-1][0], total)
         else:
@@ -777,6 +856,15 @@ class Database:
         now = time.monotonic() if now is None else now
         with self._posts_count_lock:
             samples = list(self._posts_count_samples)
+            db_total = self._posts_count_total
+        # Virtual current point from the live total (DB + buffered
+        # new right now), so the rate moves between 15s refreshes
+        # and never reads 0 while posts are buffering.
+        if db_total is not None and samples:
+            live_total, _new, _buf = self._live_posts_total(db_total)
+            if live_total is not None and now > samples[-1][0] \
+                    and live_total > samples[-1][1]:
+                samples.append((now, live_total))
         if len(samples) < 2:
             return None
         latest_at, latest_total = samples[-1]
@@ -821,6 +909,9 @@ class Database:
             updated_mono = self._posts_count_updated_monotonic
             error = self._posts_count_error
             stale = self._posts_count_stale
+        db_total = total
+        total, buffered_new, buffered_total = \
+            self._live_posts_total(db_total)
         if total is None:
             stale = True
         elif self.posts_count_refresh_seconds > 0 and updated_mono:
@@ -832,6 +923,9 @@ class Database:
         return {
             "total": total,
             "posts": total,
+            "db_total": db_total,
+            "buffered_new_posts": buffered_new,
+            "buffered_posts": buffered_total,
             "per_account": per_account,
             "accounts": len(per_account),
             "updated_at": updated_at,
@@ -1116,6 +1210,9 @@ class Database:
                         merged[field] = value
                     row = merged
                     self._buffer_bytes -= sizes.get(key, 0)
+                if table == "posts" and old is None and key not in \
+                        self._buffered_existing_post_ids:
+                    self._buffered_unverified_post_ids.add(key)
                 buffer[key] = row
                 sizes[key] = self._row_bytes(row)
                 self._buffer_bytes += sizes[key]
@@ -1285,6 +1382,7 @@ class Database:
                 state_seqs[key] = self._buf_state_seqs.pop(key, seq)
                 self._buffer_bytes -= self._buf_sizes[
                     "states"].pop(key, 0)
+            self._inflight_post_ids = set(snapshot["posts"])
             self._flushing = True
         attempted = (sum(len(snap) for snap in snapshot.values())
                      + len(states))
@@ -1362,6 +1460,9 @@ class Database:
                 for key in self._failed_keys(exc, snap):
                     if key not in buffer:
                         buffer[key] = snap[key]
+                        if table == "posts" and key not in \
+                                self._buffered_existing_post_ids:
+                            self._buffered_unverified_post_ids.add(key)
                         sizes[key] = self._row_bytes(snap[key])
                         self._buffer_bytes += sizes[key]
                         # Seq 0: oldest possible, so no checkpoint
@@ -1375,6 +1476,7 @@ class Database:
                     self._buf_sizes["states"][key] = size
                     self._buffer_bytes += size
                     self._buf_state_seqs[key] = state_seqs.get(key, 0)
+            self._inflight_post_ids = set()
             self._flushing = False
             self._flush_progress.update({
                 "active": False,

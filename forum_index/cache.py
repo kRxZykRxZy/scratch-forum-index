@@ -16,7 +16,9 @@ comfortable headroom in 512 MB.
 from __future__ import annotations
 
 import bisect
+import os
 import threading
+import time
 
 from . import cpp_hot
 from .searching import matches_query
@@ -43,6 +45,10 @@ class LatestPostsCache:
         # Optional C++ index (dedupe/sizing/sorted insert/eviction);
         # post dicts stay in Python either way. None = Python index.
         self._cpp = None
+        self._cpp_retry_after = 0.0
+        self._cpp_disabled = os.environ.get(
+            "FORUM_HOT", "").strip().lower() in (
+                "0", "false", "no", "off")
         try:
             self._cpp = cpp_hot.CppCacheIndex(self.max_bytes,
                                               self.body_chars)
@@ -108,6 +114,7 @@ class LatestPostsCache:
     # -- C++ index plumbing -------------------------------------------
     def _disable_cpp_locked(self) -> None:
         """Fall back to the Python index, rebuilt from stored posts."""
+        self._cpp_disabled = True
         if self._cpp is not None:
             self._cpp.close()
             self._cpp = None
@@ -116,6 +123,36 @@ class LatestPostsCache:
         self._keys = sorted(self._key(post)
                              for post in self._posts.values())
         self._bytes = sum(self._sizes.values())
+
+    def _maybe_upgrade_cpp_locked(self) -> None:
+        """Pick up the C++ index if the library appeared after
+        construction (startup background build / Render build).
+        Previously the cache was created before the build finished
+        and stayed on the Python index forever (cache_index:
+        python in prod). Throttled; failure keeps Python."""
+        if self._cpp is not None or self._cpp_disabled:
+            return
+        now = time.monotonic()
+        if now < self._cpp_retry_after:
+            return
+        self._cpp_retry_after = now + 10
+        if not cpp_hot.available():
+            return
+        try:
+            cpp = cpp_hot.CppCacheIndex(self.max_bytes,
+                                        self.body_chars)
+        except Exception:
+            return
+        posts = [self._posts[pid] for _c, pid in
+                 reversed(self._keys) if pid in self._posts]
+        result = cpp.refresh(posts) if posts else {"inserted": []}
+        if result is None:
+            cpp.close()
+            return
+        keep = {int(posts[i]["id"]) for i in result["inserted"]}
+        self._posts = {pid: post for pid, post in self._posts.items()
+                       if pid in keep}
+        self._cpp = cpp
 
     def _cpp_stats_locked(self) -> dict | None:
         if self._cpp is None:
@@ -134,6 +171,7 @@ class LatestPostsCache:
         rest (older) are not cached. No count limit.
         """
         with self._lock:
+            self._maybe_upgrade_cpp_locked()
             if self._cpp is not None:
                 result = self._cpp.refresh(posts)
                 if result is not None:
@@ -197,6 +235,7 @@ class LatestPostsCache:
         if not posts:
             return 0
         with self._lock:
+            self._maybe_upgrade_cpp_locked()
             if self._cpp is not None:
                 result = self._cpp.add(posts)
                 if result is not None:
@@ -313,6 +352,7 @@ class LatestPostsCache:
 
     def stats(self) -> dict:
         with self._lock:
+            self._maybe_upgrade_cpp_locked()
             cpp_stats = self._cpp_stats_locked()
             approx = (int(cpp_stats["bytes"]) if cpp_stats
                       else self._bytes)
