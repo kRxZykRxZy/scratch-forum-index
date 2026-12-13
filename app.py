@@ -8,8 +8,6 @@ SCRAPE_INTERVAL_MINUTES=30, SCRAPE_RPS=5, CACHE_SIZE=10000.
 """
 from __future__ import annotations
 
-import threading
-import time
 
 from forum_index.cache import LatestPostsCache
 from forum_index.config import CONFIG
@@ -30,18 +28,24 @@ def main() -> None:
     except Exception as exc:
         print(f"cache warm-up failed (site still starts): {exc}")
 
-    if CONFIG.scrape_on_start:
-        print("SCRAPE_ON_START=1: starting a latest scrape in the background")
-        app.trigger_scrape()
-
-    if CONFIG.scrape_interval_minutes > 0:
-        def loop():
-            while True:
-                time.sleep(CONFIG.scrape_interval_minutes * 60)
-                app.trigger_scrape()
-
-        threading.Thread(target=loop, daemon=True).start()
-        print(f"auto-scrape every {CONFIG.scrape_interval_minutes} minutes")
+    # Lifecycle (default when scraping is enabled): backfill everything,
+    # wait REINDEX_INTERVAL_MINUTES, reindex from the newest end for new
+    # topics/posts, wait, loop forever. Non-blocking background thread;
+    # the website serves cache/Turso only and never waits on the scraper.
+    mode = getattr(CONFIG, "scrape_mode", "lifecycle")
+    if mode == "off":
+        print("SCRAPE_MODE=off: auto scrape disabled")
+    elif mode == "latest" and not CONFIG.lifecycle_enabled:
+        print("SCRAPE_MODE=latest: periodic latest scrape")
+        app.trigger_scrape("latest")
+    else:
+        # Default first run: full backfill, keep running continuously,
+        # resume from checkpoints after restart/sleep (watchdog), then
+        # wait + recheck loop. SCRAPE_MODE=backfill means the same.
+        print(f"SCRAPE_MODE={mode}: backfill -> wait -> reindex -> loop "
+              f"(reindex every {CONFIG.reindex_interval_minutes} min)")
+        app.start_lifecycle()
+        app.start_watchdog()
 
     server = serve(app, CONFIG.host, CONFIG.port)
     print(f"Scratch Forum Index listening on http://{CONFIG.host}:{CONFIG.port}")

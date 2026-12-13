@@ -256,6 +256,201 @@ def parse_topic_list(html: str, category_id: int) -> list[dict]:
 
 
 # --------------------------------------------------------------------------
+# HTML -> BBCode (the forum's rendered post body back to source markup)
+# --------------------------------------------------------------------------
+
+_SCRATCH_ORIGIN = "https://scratch.mit.edu"
+_SKIP_CLASSES = ("postsignature", "signature")
+
+
+def _absolute_url(url: str) -> str:
+    url = (url or "").strip()
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("/"):
+        return _SCRATCH_ORIGIN + url
+    return url
+
+
+def _escape_bbcode_text(text: str) -> str:
+    # A literal "[" in the post must not be re-read as a tag by the
+    # renderer; "\[": is the escape both renderers understand.
+    return text.replace("[", "\\[")
+
+
+def _style_value(style: str, prop: str) -> str:
+    m = re.search(rf"(?:^|;)\s*{re.escape(prop)}\s*:\s*([^;]+)", style or "", re.I)
+    return m.group(1).strip() if m else ""
+
+
+def _wrap(tag: str, inner: str, attr: str = "") -> str:
+    if not inner.strip():
+        return inner
+    open_tag = f"[{tag}={attr}]" if attr else f"[{tag}]"
+    return f"{open_tag}{inner}[/{tag}]"
+
+
+def _raw_text(node: Node) -> str:
+    """Verbatim text of a code/scratchblocks block (no markup)."""
+    parts: list[str] = []
+
+    def walk(n: Node):
+        for child in n.children:
+            if isinstance(child, str):
+                parts.append(child)
+            elif child.tag == "br":
+                parts.append("\n")
+            else:
+                walk(child)
+
+    walk(node)
+    return "".join(parts).strip("\n")
+
+
+def _is_scratchblocks(node: Node) -> bool:
+    classes = " ".join(node.classes).lower()
+    return ("scratchblocks" in classes or "bb-scratchblocks" in classes
+            or re.search(r"(^|\s)blocks(\s|$)", classes) is not None)
+
+
+def _quote_author(node: Node) -> tuple[str, Node | None]:
+    """DjangoBB quotes: <blockquote><p><cite>user wrote:</cite>…</p></blockquote>"""
+    for cite in node.find_all("cite"):
+        m = re.match(r"\s*(.+?)\s+wrote:\s*$", cite.text().strip())
+        if m:
+            return m.group(1).strip(), cite
+    return "", None
+
+
+def html_to_bbcode(node: Node) -> str:
+    """Convert a rendered post-body DOM node back to BBCode source.
+
+    Handles b/i/u/s, url, img, quote(=author), code, scratchblocks,
+    list/list=1|a|A|i|I with [*] items, color, size, center/left/right,
+    sub/sup, spoiler and paragraphs. Unknown tags keep their text.
+    Signatures and script/style are dropped, matching body_text.
+    """
+    def convert(n: Node, skip: Node | None = None) -> str:
+        if n is skip or n.tag in ("script", "style"):
+            return ""
+        if any(c in _SKIP_CLASSES for c in n.classes):
+            return ""
+        tag = n.tag
+        style = n.attrs.get("style") or ""
+
+        if tag == "br":
+            return "\n"
+        if tag == "hr":
+            return "\n[hr]\n"
+        if tag == "img":
+            src = _absolute_url(n.attrs.get("src") or "")
+            alt = (n.attrs.get("alt") or "").strip()
+            # Smilies render as images; the BBCode source was the emoticon.
+            if alt and ("smilie" in src or "emoticon" in src):
+                return _escape_bbcode_text(alt)
+            return f"[img]{src}[/img]" if src else _escape_bbcode_text(alt)
+        if _is_scratchblocks(n):
+            return f"\n[scratchblocks]\n{_raw_text(n)}\n[/scratchblocks]\n"
+        if tag == "pre" or "codebox" in n.classes:
+            return f"\n[code]\n{_raw_text(n)}\n[/code]\n"
+        if tag == "code":
+            return _wrap("code", _raw_text(n))
+
+        inner = "".join(
+            _escape_bbcode_text(child) if isinstance(child, str)
+            else convert(child, skip)
+            for child in n.children)
+
+        if tag in ("strong", "b"):
+            return _wrap("b", inner)
+        if tag in ("em", "i"):
+            return _wrap("i", inner)
+        if tag == "u":
+            return _wrap("u", inner)
+        if tag in ("s", "strike", "del"):
+            return _wrap("s", inner)
+        if tag in ("sub", "sup"):
+            return _wrap(tag, inner)
+        if tag == "a":
+            href = _absolute_url(n.attrs.get("href") or "")
+            text = inner.strip()
+            if not href:
+                return inner
+            if text == href or text == href.rstrip("/"):
+                return f"[url]{href}[/url]"
+            return _wrap("url", inner, href)
+        if tag == "blockquote":
+            author, cite = _quote_author(n)
+            if cite is not None:
+                inner = "".join(
+                    _escape_bbcode_text(child) if isinstance(child, str)
+                    else convert(child, cite)
+                    for child in n.children)
+            return "\n" + _wrap("quote", inner.strip(), author) + "\n"
+        if tag in ("ul", "ol"):
+            kind = ""
+            if tag == "ol":
+                kind = (n.attrs.get("type") or "").strip()
+                if kind not in ("1", "a", "A", "i", "I"):
+                    list_style = _style_value(style, "list-style-type")
+                    kind = {"decimal": "1", "lower-alpha": "a",
+                            "upper-alpha": "A", "lower-roman": "i",
+                            "upper-roman": "I"}.get(list_style, "1")
+            items = []
+            for child in n.children:
+                if isinstance(child, Node) and child.tag == "li":
+                    item = "".join(
+                        _escape_bbcode_text(c) if isinstance(c, str)
+                        else convert(c, skip)
+                        for c in child.children).strip()
+                    items.append(f"[*]{item}[/*]")
+            open_tag = f"[list={kind}]" if kind else "[list]"
+            return f"\n{open_tag}\n" + "\n".join(items) + "\n[/list]\n"
+        if tag == "li":
+            return f"[*]{inner.strip()}[/*]\n"
+        if "spoiler" in n.classes:
+            return "\n" + _wrap("spoiler", inner.strip()) + "\n"
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            return "\n\n" + _wrap("b", inner.strip()) + "\n\n"
+        if tag == "p":
+            return f"\n\n{inner.strip()}\n\n" if inner.strip() else ""
+        if tag == "tr":
+            cells = [convert(c, skip).strip() for c in n.children
+                     if isinstance(c, Node) and c.tag in ("td", "th")]
+            return " | ".join(c for c in cells if c) + "\n"
+
+        # Inline styling carried by span/font/div.
+        align = (_style_value(style, "text-align")
+                 or (n.attrs.get("align") or "")).lower()
+        if align in ("center", "left", "right", "justify") and inner.strip():
+            inner = "\n" + _wrap(align, inner.strip()) + "\n"
+        color = _style_value(style, "color") or (n.attrs.get("color") or "")
+        if color and inner.strip():
+            inner = _wrap("color", inner, color.strip())
+        size = _style_value(style, "font-size") or (n.attrs.get("size") or "")
+        if size and inner.strip():
+            numeric = re.sub(r"[^0-9.]", "", size)
+            if numeric:
+                inner = _wrap("size", inner, numeric.rstrip("."))
+        if _style_value(style, "font-weight") in ("bold", "700", "800", "900"):
+            inner = _wrap("b", inner)
+        if _style_value(style, "font-style") == "italic":
+            inner = _wrap("i", inner)
+        if "underline" in _style_value(style, "text-decoration"):
+            inner = _wrap("u", inner)
+        if "line-through" in _style_value(style, "text-decoration"):
+            inner = _wrap("s", inner)
+        if tag in ("div", "section", "article", "table", "figure"):
+            return f"\n{inner}\n" if inner.strip() else inner
+        return inner
+
+    bbcode = convert(node)
+    bbcode = re.sub(r"[ \t]+\n", "\n", bbcode)
+    bbcode = re.sub(r"\n{3,}", "\n\n", bbcode)
+    return bbcode.strip()
+
+
+# --------------------------------------------------------------------------
 # Topic posts: /discuss/topic/{id}/?page=N
 # --------------------------------------------------------------------------
 
@@ -341,10 +536,14 @@ def parse_posts(html: str, topic_id: int, category_id: int = 0,
             found = container.find_all(cls="postright")
             body_node = found[0] if found else container
         body = body_node.text()
+        body_bbcode = html_to_bbcode(body_node)
         # Strip a leading repeated topic title / "#1" position marker,
         # and the trailing "Last edited by ..." line (kept in edited_at).
         body = re.sub(r"^#\d+\s*", "", body).strip()
         body = re.sub(r"\n*Last edited by\s+\S+\s*\([^)]+\)\s*$", "", body).strip()
+        body_bbcode = re.sub(r"^#\d+\s*", "", body_bbcode).strip()
+        body_bbcode = re.sub(
+            r"\n*Last edited by\s+\S+\s*\([^)]+\)\s*$", "", body_bbcode).strip()
 
         position = 0
         m = re.search(r"#(\d+)\b", container.text()[:200])
@@ -362,6 +561,7 @@ def parse_posts(html: str, topic_id: int, category_id: int = 0,
             "category_id": category_id,
             "author": author,
             "body_text": body,
+            "body_bbcode": body_bbcode,
             "created_at": normalize_date(date_text),
             "edited_at": edited,
             "position": position,

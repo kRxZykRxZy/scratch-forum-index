@@ -26,7 +26,7 @@ from forum_index.scraper import Scraper, stats_json
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Scratch forum scraper")
-    ap.add_argument("mode", choices=["sample", "latest", "backfill",
+    ap.add_argument("mode", choices=["sample", "latest", "backfill", "reindex", "lifecycle",
                                      "reset-cursors", "stats"])
     ap.add_argument("--topics", type=int, default=10,
                     help="latest mode: topics refreshed per category")
@@ -61,6 +61,20 @@ def main() -> None:
     try:
         if args.mode == "sample":
             stats = scraper.run_sample()
+        elif args.mode == "reindex":
+            stats = scraper.run_reindex()
+        elif args.mode == "lifecycle":
+            # backfill -> wait -> reindex -> wait -> forever (Ctrl-C stops)
+            import time as _time
+            while True:
+                scraper.run_backfill()
+                if scraper.backfill_status()["complete"]:
+                    break
+                _time.sleep(60)
+            while True:
+                _time.sleep(CONFIG.reindex_interval_minutes * 60)
+                stats = scraper.run_reindex()
+                print("reindex done:", stats_json(stats), flush=True)
         elif args.mode == "latest":
             stats = scraper.run_latest(max_topics_per_category=args.topics,
                                        category_ids=args.category)

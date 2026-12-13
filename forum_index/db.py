@@ -68,6 +68,7 @@ SCHEMA = [
         category_id INTEGER DEFAULT 0,
         author TEXT DEFAULT '',
         body_text TEXT DEFAULT '',
+        body_bbcode TEXT DEFAULT '',
         created_at TEXT DEFAULT '',
         edited_at TEXT DEFAULT '',
         position INTEGER DEFAULT 0,
@@ -79,6 +80,10 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author)",
     "CREATE INDEX IF NOT EXISTS idx_topics_category ON topics(category_id, last_post_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_topics_title ON topics(title)",
+    "CREATE INDEX IF NOT EXISTS idx_posts_author_created ON posts(author, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_posts_category_created ON posts(category_id, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_topics_last_post ON topics(last_post_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_topics_category_sticky ON topics(category_id, sticky DESC, last_post_at DESC, id DESC)",
     """
     CREATE TABLE IF NOT EXISTS scrape_state (
         key TEXT PRIMARY KEY,
@@ -253,6 +258,14 @@ class Database:
             cur = self._sqlite.execute(sql, list(args))
             return [dict(row) for row in cur.fetchall()]
 
+    def query_many(self, queries: Sequence[tuple[str, Sequence[Any]]]
+                   ) -> list[list[dict]]:
+        """Several reads in ONE Turso pipeline (one round-trip)."""
+        if self.turso:
+            return self.turso.pipeline(
+                [(sql, list(args)) for sql, args in queries])
+        return [self.query(sql, args) for sql, args in queries]
+
     def execute(self, sql: str, args: Sequence[Any] = ()) -> None:
         self.batch([(sql, list(args))])
 
@@ -327,6 +340,24 @@ class Database:
 
     def init_schema(self) -> None:
         self.batch([(sql, []) for sql in SCHEMA])
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive migrations for databases created before a column
+        existed (live Turso DB included). Idempotent: checks first,
+        and a duplicate-column race is ignored."""
+        try:
+            cols = {row.get("name") for row in
+                    self.query("PRAGMA table_info(posts)")}
+        except Exception:
+            cols = set()
+        if "body_bbcode" not in cols:
+            try:
+                self.execute(
+                    "ALTER TABLE posts ADD COLUMN body_bbcode TEXT DEFAULT ''")
+            except Exception as exc:
+                if "duplicate" not in str(exc).lower():
+                    raise
 
     # -- upserts (dedupe by primary key, multi-row statements) ----------
     def upsert_categories(self, categories: Iterable[dict]) -> int:
@@ -383,6 +414,7 @@ class Database:
         rows = [
             [p["id"], p.get("topic_id", 0), p.get("category_id", 0),
              p.get("author", ""), p.get("body_text", ""),
+             p.get("body_bbcode", ""),
              p.get("created_at", ""), p.get("edited_at", ""),
              p.get("position", 0), now]
             for p in posts
@@ -390,7 +422,8 @@ class Database:
         return self._upsert_rows(
             "posts",
             ["id", "topic_id", "category_id", "author", "body_text",
-             "created_at", "edited_at", "position", "scraped_at"],
+             "body_bbcode", "created_at", "edited_at", "position",
+             "scraped_at"],
             rows,
             """topic_id=excluded.topic_id,
                category_id=CASE WHEN excluded.category_id>0
@@ -399,6 +432,8 @@ class Database:
                  THEN excluded.author ELSE posts.author END,
                body_text=CASE WHEN excluded.body_text<>''
                  THEN excluded.body_text ELSE posts.body_text END,
+               body_bbcode=CASE WHEN excluded.body_bbcode<>''
+                 THEN excluded.body_bbcode ELSE posts.body_bbcode END,
                created_at=CASE WHEN excluded.created_at<>''
                  THEN excluded.created_at ELSE posts.created_at END,
                edited_at=excluded.edited_at, position=excluded.position,
@@ -464,6 +499,7 @@ class Database:
 
     # -- reads for the website ------------------------------------------
     _POST_COLS = """p.id, p.topic_id, p.category_id, p.author, p.body_text,
+                    p.body_bbcode,
                     p.created_at, p.position, t.title AS topic_title,
                     c.name AS category_name"""
 
@@ -481,8 +517,8 @@ class Database:
         where, args = [], []
         if q:
             like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("(p.body_text LIKE ? ESCAPE '\\' OR t.title LIKE ? ESCAPE '\\')")
-            args += [like, like]
+            where.append("(p.body_text LIKE ? ESCAPE '\\' OR p.body_bbcode LIKE ? ESCAPE '\\' OR t.title LIKE ? ESCAPE '\\')")
+            args += [like, like, like]
         if author:
             where.append("p.author = ?")
             args.append(author)
@@ -513,6 +549,14 @@ class Database:
                ORDER BY t.last_post_at DESC, t.id DESC LIMIT ? OFFSET ?""",
             [like, like, limit, offset],
         )
+
+    def trending_topics(self, limit: int = 15) -> list[dict]:
+        """Most replied-to / viewed indexed topics (cache/DB only)."""
+        return self.query(
+            """SELECT t.*, c.name AS category_name FROM topics t
+               LEFT JOIN categories c ON c.id=t.category_id
+               ORDER BY (t.replies * 10 + t.views) DESC,
+                        t.last_post_at DESC, t.id DESC LIMIT ?""", [limit])
 
     def categories(self) -> list[dict]:
         return self.query(
@@ -563,21 +607,31 @@ class Database:
         return int(rows[0]["n"]) if rows else 0
 
     def stats(self) -> dict:
-        def one(sql: str) -> int:
-            rows = self.query(sql)
-            return int(rows[0]["n"]) if rows and rows[0]["n"] is not None else 0
-
-        last_run = self.query(
-            "SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1")
+        # ONE query / ONE Turso round-trip. This used to be 7 sequential
+        # queries and took ~4s live; admin stats polled it every 5s.
+        rows, last_run = self.query_many([
+            ("""SELECT
+                (SELECT COUNT(*) FROM categories) AS categories,
+                (SELECT COUNT(*) FROM topics) AS topics,
+                (SELECT COUNT(*) FROM posts) AS posts,
+                (SELECT COUNT(*) FROM posts
+                 WHERE body_bbcode<>'') AS posts_with_bbcode,
+                (SELECT COUNT(DISTINCT author) FROM posts
+                 WHERE author<>'') AS authors,
+                (SELECT MAX(created_at) FROM posts) AS newest_post_at,
+                (SELECT MIN(created_at) FROM posts
+                 WHERE created_at<>'') AS oldest_post_at""", []),
+            ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1", []),
+        ])
+        row = rows[0] if rows else {}
         return {
             "backend": self.backend,
-            "categories": one("SELECT COUNT(*) AS n FROM categories"),
-            "topics": one("SELECT COUNT(*) AS n FROM topics"),
-            "posts": one("SELECT COUNT(*) AS n FROM posts"),
-            "authors": one("SELECT COUNT(DISTINCT author) AS n FROM posts WHERE author<>''"),
-            "newest_post_at": (self.query(
-                "SELECT MAX(created_at) AS n FROM posts")[0]["n"] or ""),
-            "oldest_post_at": (self.query(
-                "SELECT MIN(created_at) AS n FROM posts WHERE created_at<>''")[0]["n"] or ""),
+            "categories": int(row.get("categories") or 0),
+            "topics": int(row.get("topics") or 0),
+            "posts": int(row.get("posts") or 0),
+            "posts_with_bbcode": int(row.get("posts_with_bbcode") or 0),
+            "authors": int(row.get("authors") or 0),
+            "newest_post_at": row.get("newest_post_at") or "",
+            "oldest_post_at": row.get("oldest_post_at") or "",
             "last_run": last_run[0] if last_run else None,
         }

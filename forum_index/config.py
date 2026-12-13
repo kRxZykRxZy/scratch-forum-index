@@ -53,6 +53,23 @@ class Config:
     # of accumulating parsed pages in RAM (backpressure).
     scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
     scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)
+    # Lifecycle: backfill everything -> wait -> incremental reindex from
+    # the newest end (new topics/posts) -> wait -> loop forever.
+    lifecycle_enabled: bool = os.environ.get(
+        "SCRAPE_LIFECYCLE", "").lower() in ("1", "true", "yes")
+    # SCRAPE_MODE: lifecycle (default) = backfill all on first run, keep
+    # running, resume from checkpoints after restart/sleep, then
+    # wait+reindex loop. backfill = same first-run behaviour.
+    # latest = only periodic latest. off = no auto scrape.
+    scrape_mode: str = os.environ.get(
+        "SCRAPE_MODE", "lifecycle").strip().lower() or "lifecycle"
+    reindex_interval_minutes: int = max(
+        1, _int("REINDEX_INTERVAL_MINUTES", 0) or scrape_interval_minutes or 30)
+    reindex_topics_per_category: int = max(
+        1, min(_int("REINDEX_TOPICS_PER_CATEGORY", 25), 100))
+    # Public/admin stats + categories are served from a short in-memory
+    # TTL cache so page loads never wait on a burst of Turso queries.
+    stats_cache_seconds: int = max(0, min(_int("STATS_CACHE_SECONDS", 15), 300))
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()

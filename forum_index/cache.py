@@ -21,10 +21,11 @@ class LatestPostsCache:
 
     def _trim(self, post: dict) -> dict:
         trimmed = dict(post)
-        body = trimmed.get("body_text") or ""
-        if len(body) > self.body_chars:
-            trimmed["body_text"] = body[: self.body_chars]
-            trimmed["truncated"] = True
+        for field in ("body_text", "body_bbcode"):
+            body = trimmed.get(field) or ""
+            if len(body) > self.body_chars:
+                trimmed[field] = body[: self.body_chars]
+                trimmed["truncated"] = True
         return trimmed
 
     def refresh(self, posts: list[dict], refreshed_at: str = "") -> int:
@@ -80,6 +81,19 @@ class LatestPostsCache:
                 break
         return out
 
+    def get_post(self, post_id: int) -> dict | None:
+        with self._lock:
+            post = self._posts.get(int(post_id))
+            return dict(post) if post else None
+
+    def posts_in_topic(self, topic_id: int, limit: int = 100,
+                       offset: int = 0) -> list[dict]:
+        with self._lock:
+            posts = [p for p in self._posts.values()
+                     if int(p.get("topic_id") or 0) == int(topic_id)]
+        posts.sort(key=lambda p: (p.get("position") or 0, int(p["id"])))
+        return posts[offset: offset + limit]
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._posts)
@@ -87,6 +101,7 @@ class LatestPostsCache:
     def approx_bytes(self) -> int:
         with self._lock:
             return sum(
-                len((p.get("body_text") or "").encode()) + 200
+                len((p.get("body_text") or "").encode())
+                + len((p.get("body_bbcode") or "").encode()) + 200
                 for p in self._posts.values()
             )

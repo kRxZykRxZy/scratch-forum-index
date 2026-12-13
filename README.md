@@ -64,8 +64,32 @@ page per topic). At 5 req/s that's **~50–60 hours** of crawling; at 10 req/s,
 half that. Parallel workers/writers do not change that maths — the request
 rate is the ceiling — they just make sure fetch+parse+Turso-write latency
 never leaves the allowed rate unused (the old single-threaded loop lost
-time on every Turso round-trip). Run `latest` mode on a schedule to stay current, and let
-`backfill` grind through history in the background — it resumes safely.
+time on every Turso round-trip).
+
+### Scraper lifecycle (default, keeps running)
+
+On first deploy/start (`SCRAPE_MODE=backfill`, the render.yaml default;
+`lifecycle` is the same) the app automatically starts the **full
+backfill** in a background thread and keeps it running continuously.
+Checkpoints in `scrape_state` mean a restart, Render sleep/wake or crash
+**resumes** where it left off, and a watchdog thread restarts the
+lifecycle if it ever dies. When every category cursor is `done`, it
+waits `REINDEX_INTERVAL_MINUTES` (default 30), then **reindexes from
+the newest end** (first topic-list page of every category + newest post
+page of recently-active topics) to pick up new topics/posts, waits, and
+loops forever. Admin (`/admin`) shows phase, backfill progress
+(categories done/total, %), next reindex time and cycle count, with
+start/stop lifecycle and reindex-now controls. `SCRAPE_MODE=latest`
+only refreshes latest; `SCRAPE_MODE=off` disables auto-scraping.
+
+### Cache/database only — never live Scratch in the UI
+
+Every page and API response is served from the in-memory latest-posts
+cache or the Turso/SQLite database. Nothing in the request path fetches
+Scratch. An ID that has not been scraped yet returns
+`404 {"indexed": false, "error": "…not indexed yet…"}` and the UI says
+so; it appears once the scraper reaches it. (Outbound "original" links
+are just links.)
 
 Storage: post text + indexes for 8.16M posts may exceed Turso's free 5 GB
 depending on average post length. Watch usage in the Turso dashboard; if it
@@ -81,12 +105,24 @@ Full text always stays in the database.
 
 ## Website (React + Vite, HeroUI + shadcn-style, Tailwind)
 
-Production frontend in `frontend/` — dark, responsive, **no login** for the
-public site. Homepage hero + keyword search (posts/topics, author/category
-filters) + **forum ID lookup** (topic/post/category ID) + public stats
-(posts/topics/categories indexed, latest post time, cache size) + latest feed.
+Production frontend in `frontend/` — dark, responsive, mobile-first,
+**no login** for the public site. Homepage hero search + public stats cards +
+tabs (**Latest / Trending topics / Categories / Stats**), keyword search
+(posts/topics, author/category filters), **forum ID lookup**
+(topic/post/category ID), opening sidebar (collapsible rail on desktop,
+drawer on mobile; native selects so dropdowns never overlay the page).
 Pages: `/`, `/search`, `/categories`, `/category/{id}`, `/topic/{id}`,
-`/post/{id}`, `/stats`, plus password-protected `/admin`.
+`/post/{id}`, `/stats`. The password-protected `/admin` panel is **not
+linked anywhere in the public UI** — direct URL only.
+
+**BBCode:** the scraper stores each post's BBCode source (`posts.body_bbcode`,
+converted back from the rendered forum HTML: b/i/u/s, url, img, quote,
+code, scratchblocks, lists, color, size, alignment, spoiler) alongside plain
+`body_text`. The UI renders BBCode safely (allow-list renderer, no raw HTML
+injection, http/https URLs only) in topic/post/search views, with a
+**BBCode/Rendered toggle** for the raw source. Existing rows gain BBCode as
+the scraper re-visits them; the column is added by an idempotent migration
+on startup (live Turso included).
 
 ```bash
 cd frontend && npm install && npm run build   # -> frontend/dist
@@ -101,7 +137,7 @@ API service URL at build time (API sends CORS headers).
 
 | Route | What |
 |---|---|
-| `/api/latest`, `/api/search`, `/api/topics`, `/api/categories`, `/api/stats` | Public JSON (search supports `q`, `author`, `category`, `limit`, `offset`) |
+| `/api/latest`, `/api/search`, `/api/topics`, `/api/trending`, `/api/categories`, `/api/stats` | Public JSON (search supports `q`, `author`, `category`, `limit`, `offset`) |
 | `/api/topic/{id}`, `/api/post/{id}`, `/api/category/{id}` | Direct ID lookup (404 + Scratch URL if not indexed) |
 | `/health` | UptimeRobot ping target |
 | `POST /api/admin/login` | Admin login (password from `ADMIN_PASSWORD` env only) → HMAC session token |
@@ -145,9 +181,9 @@ Never commit the token. `.env.example` lists every variable.
    - (Or use the included `render.yaml` blueprint.)
 3. Environment variables on Render:
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
-   - `SCRAPE_ON_START=1` — scrape latest posts on boot
-   - `SCRAPE_INTERVAL_MINUTES=30` — keep the index fresh automatically
-   - `SCRAPE_RPS=5`, `SCRAPE_WORKERS=8`, `WRITE_CONCURRENCY=4`
+   - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
+   - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
+   - `SCRAPE_RPS=5`, `SCRAPE_WORKERS=4` (0.1 CPU free tier), `WRITE_CONCURRENCY=4`
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -166,7 +202,9 @@ See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (max 10, total across workers),
 `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
 `SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,
-`SCRAPE_INTERVAL_MINUTES`, `SCRAPE_TOKEN`, `SCRAPER_USER_AGENT`, `ADMIN_PASSWORD`.
+`SCRAPE_INTERVAL_MINUTES`, `SCRAPE_MODE`, `SCRAPE_LIFECYCLE`,
+`REINDEX_INTERVAL_MINUTES`, `REINDEX_TOPICS_PER_CATEGORY`,
+`STATS_CACHE_SECONDS`, `SCRAPE_TOKEN`, `SCRAPER_USER_AGENT`, `ADMIN_PASSWORD`.
 
 ## Layout
 
@@ -176,7 +214,8 @@ scraper.py              scraper CLI
 forum_index/
   config.py             env configuration
   db.py                 Turso HTTP client + SQLite fallback, schema, queries
-  parser.py             forum HTML parsers (categories/topics/posts, dates)
+  parser.py             forum HTML parsers + HTML->BBCode conversion
+  bbcode.py             safe BBCode->HTML renderer (classic UI)
   scraper.py            parallel fetch + concurrent-write crawler
   cache.py              latest-10,000-posts in-memory cache
   web.py                dark UI + JSON API (stdlib http.server)

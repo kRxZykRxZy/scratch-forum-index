@@ -59,37 +59,79 @@ def _clamp_rps(rps: float) -> float:
 
 
 class RateLimiter:
-    """Shared leaky-bucket limiter: total rate across all workers.
+    """Shared token-bucket limiter: total rate across all workers.
 
-    Each wait() atomically reserves the next slot, then sleeps outside
-    the lock. With W workers at most W slots are reserved ahead, so a
-    live req/s change (admin panel) takes effect within W/RPS seconds.
+    Capacity is one token (no bursts). Workers block on a condition,
+    so set_rps() from the admin panel wakes them immediately and the
+    new rate applies to the very next request — speeding up from
+    0.2 to 10 req/s does not wait out previously reserved slots.
+    Grant timestamps are kept for a measured req/s readout.
     """
 
     def __init__(self, rps: float):
-        self._lock = threading.Lock()
-        self._next = 0.0
+        self._cond = threading.Condition()
         self.rps = _clamp_rps(rps)
         self.interval = 1.0 / self.rps
+        self._tokens = 1.0
+        self._last_refill = time.monotonic()
+        self._paused_until = 0.0
+        self._grants: list[float] = []  # monotonic grant times, last 60s
+        self.total_grants = 0
 
-    def set_rps(self, rps: float) -> None:
-        with self._lock:
+    def _refill(self, now: float) -> None:
+        elapsed = now - self._last_refill
+        if elapsed > 0:
+            self._tokens = min(1.0, self._tokens + elapsed * self.rps)
+            self._last_refill = now
+
+    def set_rps(self, rps: float) -> float:
+        with self._cond:
+            self._refill(time.monotonic())  # settle at the old rate first
             self.rps = _clamp_rps(rps)
             self.interval = 1.0 / self.rps
+            self._cond.notify_all()  # wake workers to re-time their wait
+            return self.rps
 
     def pause(self, seconds: float) -> None:
         """Global pause (429 Retry-After): every worker waits."""
-        with self._lock:
-            self._next = max(self._next, time.monotonic() + max(0.0, seconds))
+        with self._cond:
+            self._paused_until = max(
+                self._paused_until, time.monotonic() + max(0.0, seconds))
+            self._cond.notify_all()
 
     def wait(self) -> None:
-        with self._lock:
-            now = time.monotonic()
-            start = max(now, self._next)
-            self._next = start + self.interval
-        delay = start - now
-        if delay > 0:
-            time.sleep(delay)
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                self._refill(now)
+                if self._tokens >= 1.0 and now >= self._paused_until:
+                    self._tokens -= 1.0
+                    self.total_grants += 1
+                    self._grants.append(now)
+                    cutoff = now - 60.0
+                    while self._grants and self._grants[0] < cutoff:
+                        self._grants.pop(0)
+                    return
+                wait_for = (1.0 - self._tokens) / self.rps
+                if self._paused_until > now:
+                    wait_for = max(wait_for, self._paused_until - now)
+                self._cond.wait(timeout=max(0.001, wait_for))
+
+    def measured_rps(self, window: float = 10.0) -> float:
+        """Actual granted requests/sec over the last `window` seconds.
+
+        While grants are flowing this is (grants-1)/(last-first), which
+        reads the true steady rate without the first-token skew; once
+        idle it decays as count/window.
+        """
+        now = time.monotonic()
+        with self._cond:
+            grants = [t for t in self._grants if t >= now - window]
+            if len(grants) >= 2 and now - grants[-1] <= 2 * self.interval:
+                span = grants[-1] - grants[0]
+                if span > 0:
+                    return round((len(grants) - 1) / span, 2)
+            return round(len(grants) / window, 2) if grants else 0.0
 
 
 @dataclass
@@ -519,7 +561,8 @@ class Scraper:
     # -- modes -----------------------------------------------------------
     def run_latest(self, max_topics_per_category: int = 10,
                    category_ids: list[int] | None = None,
-                   categories: list[dict] | None = None) -> ScrapeStats:
+                   categories: list[dict] | None = None,
+                   record_mode: str = "latest") -> ScrapeStats:
         started = utcnow()
         self.stats = ScrapeStats()
         if categories is None:
@@ -599,7 +642,7 @@ class Scraper:
                 self._bound_pending(pending, on_done=on_write_done)
             self._drain_writes(pending, on_done=on_write_done, wait_all=True)
 
-        self.db.record_run("latest", started, self.stats.pages,
+        self.db.record_run(record_mode, started, self.stats.pages,
                            self.stats.topics, self.stats.posts,
                            self.stats.errors)
         self.db.set_state("last_latest_run", utcnow())
@@ -708,6 +751,8 @@ class Scraper:
         self.db.record_run("backfill", started, self.stats.pages,
                            self.stats.topics, self.stats.posts,
                            self.stats.errors)
+        if not self._stop.is_set() and self.backfill_status()["complete"]:
+            self.db.set_state("backfill_complete_at", utcnow())
         return self.stats
 
     def run_sample(self) -> ScrapeStats:
@@ -721,6 +766,34 @@ class Scraper:
         return self.run_latest(max_topics_per_category=3,
                                category_ids=[chosen["id"]],
                                categories=categories)
+
+    def backfill_status(self) -> dict:
+        """Is every known category fully backfilled? (DB state only.)"""
+        categories = self.db.categories()
+        if not categories:
+            return {"complete": False, "categories": 0, "done": 0}
+        cursors = self.db.get_states(
+            [f"category_page:{c['id']}" for c in categories])
+        done = sum(1 for c in categories
+                   if cursors.get(f"category_page:{c['id']}") == "done")
+        return {"complete": done == len(categories),
+                "categories": len(categories), "done": done}
+
+    def run_reindex(self, max_topics_per_category: int | None = None
+                    ) -> ScrapeStats:
+        """Incremental pass from the newest end after a full backfill.
+
+        Re-checks the first topic-list page of every category (where new
+        topics and bumped topics appear) and the newest post page of
+        each recently-active topic, upserting anything new. Recorded as
+        mode 'reindex' so admin/stats can tell it from a manual latest.
+        """
+        stats = self.run_latest(
+            record_mode="reindex",
+            max_topics_per_category=max_topics_per_category
+            or getattr(CONFIG, "reindex_topics_per_category", 25))
+        self.db.set_state("last_reindex_run", utcnow())
+        return stats
 
     def reset_cursors(self) -> None:
         self.db.execute(

@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Navbar, NavbarBrand, NavbarContent, NavbarItem, Button, Input, Select, SelectItem,
+  Navbar, NavbarBrand, NavbarContent, Button, Input,
   Chip, Avatar, Spinner, Progress, Slider, Tabs, Tab, Divider, Tooltip,
 } from '@heroui/react'
 import {
   Search, Hash, LayoutGrid, BarChart3, Home, ExternalLink, MessageSquare, Eye,
   Pin, Lock, Clock, User, Database, Zap, RefreshCw, Play, Pause, Gauge,
   ShieldCheck, LogOut, ChevronRight, Sparkles, FolderOpen, FileText, Layers,
+  Menu, X, PanelLeftClose, PanelLeftOpen, ListTree, RefreshCcw, Code2, Flame,
 } from 'lucide-react'
 import { api, fmt, timeAgo, scratchPost, scratchTopic, scratchCategory, scratchUser, cn } from './lib'
 import { Card, Badge, Skeleton, EmptyState, ErrorState, Highlight, PostSkeletonList } from './components/ui/primitives'
+import { BBCode } from './bbcode'
 
 /* ---------- tiny history router ---------- */
 function useRoute() {
@@ -50,15 +52,18 @@ function AuthorChip({ author, nav }) {
     </button>
   )
 }
-function PostCard({ post, q, nav }) {
-  const [open, setOpen] = useState(false)
+function PostCard({ post, q, nav, full = false }) {
+  const [open, setOpen] = useState(full)
+  const [raw, setRaw] = useState(false)
   const body = post.body_text || ''
-  const long = body.length > 520
+  const bbcode = post.body_bbcode || ''
+  const long = !full && body.length > 520
+  const expanded = open || !long
   return (
-    <Card className="fade-up p-5 transition hover:border-primary/40">
+    <Card className="fade-up p-4 sm:p-5 transition hover:border-primary/40">
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
         {post.category_name && <Badge>{post.category_name}</Badge>}
-        <button className="font-semibold text-slate-100 hover:text-primary text-left"
+        <button className="min-w-0 break-words font-semibold text-slate-100 hover:text-primary text-left"
           onClick={() => nav(`/topic/${post.topic_id}`)}>
           <Highlight text={post.topic_title || `Topic ${post.topic_id}`} q={q} />
         </button>
@@ -70,10 +75,22 @@ function PostCard({ post, q, nav }) {
           <Hash size={12} />{post.id}</button>
         <a className="inline-flex items-center gap-1 hover:text-primary" href={scratchPost(post.id)} target="_blank" rel="noreferrer">
           original <ExternalLink size={12} /></a>
+        {bbcode && expanded && (
+          <button className="ml-auto inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 font-medium hover:text-primary"
+            onClick={() => setRaw(!raw)} aria-pressed={raw}>
+            <Code2 size={12} />{raw ? 'Rendered' : 'BBCode'}
+          </button>
+        )}
       </div>
-      <p className="post-body mt-3 text-[15px] leading-relaxed text-slate-200">
-        <Highlight text={open || !long ? body : body.slice(0, 520) + '…'} q={q} />
-      </p>
+      <div className="mt-3 min-w-0 text-[15px] leading-relaxed text-slate-200">
+        {!expanded
+          ? <p className="post-body"><Highlight text={body.slice(0, 520) + '…'} q={q} /></p>
+          : raw && bbcode
+            ? <pre className="scrollbar-thin overflow-x-auto whitespace-pre-wrap break-words rounded-xl border border-white/10 bg-black/40 p-3 font-mono text-[13px] leading-relaxed text-slate-300">{bbcode}</pre>
+            : bbcode
+              ? <BBCode text={bbcode} q={q} />
+              : <p className="post-body"><Highlight text={body} q={q} /></p>}
+      </div>
       {long && <button className="mt-2 text-sm font-medium text-primary" onClick={() => setOpen(!open)}>{open ? 'Show less' : 'Read more'}</button>}
     </Card>
   )
@@ -141,6 +158,19 @@ function usePaged(pathBase, key) {
   return { items, extra, loading, error, done, more: () => load(offset), reload: () => load(0) }
 }
 
+function NativeSelect({ label, value, onChange, options, className }) {
+  return (
+    <label className={cn('relative block w-full min-w-0', className)}>
+      <span className="sr-only">{label}</span>
+      <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}
+        className="h-12 w-full min-w-0 appearance-none truncate rounded-xl border border-white/10 bg-content1 px-3.5 pr-9 text-[15px] text-slate-100 outline-none transition focus:border-primary/60">
+        {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+      <ChevronRight size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rotate-90 text-slate-400" />
+    </label>
+  )
+}
+
 /* ---------- search bar (keyword + ID) ---------- */
 function SearchBar({ nav, initial = '', big = false, categories = [] }) {
   const [q, setQ] = useState(initial)
@@ -161,34 +191,31 @@ function SearchBar({ nav, initial = '', big = false, categories = [] }) {
   }
   return (
     <Card className={cn('glass p-4 sm:p-5 shadow-glow', big && 'p-5 sm:p-6')}>
-      <Tabs aria-label="Search mode" color="primary" variant="underlined" classNames={{ tabList: 'gap-6' }}>
-        <Tab key="keyword" title={<span className="flex items-center gap-2"><Search size={16} />Keyword search</span>}>
+      <Tabs aria-label="Search mode" color="primary" variant="underlined"
+        classNames={{ tabList: 'w-full gap-2 sm:gap-6', tab: 'flex-1 sm:flex-none px-1 sm:px-3', tabContent: 'whitespace-nowrap text-sm sm:text-base' }}>
+        <Tab key="keyword" title={<span className="flex items-center gap-1.5 whitespace-nowrap"><Search size={16} />Keyword<span className="hidden sm:inline"> search</span></span>}>
           <form className="mt-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); submit() }}>
             <Input size={big ? 'lg' : 'md'} value={q} onValueChange={setQ} autoFocus={big}
               placeholder="Search posts and topic titles… e.g. cloud variables"
               startContent={<Search size={18} className="text-slate-400" />} isClearable onClear={() => setQ('')} />
             <div className="flex flex-col sm:flex-row gap-3">
               <Input value={author} onValueChange={setAuthor} placeholder="Author (exact username)"
-                startContent={<User size={16} className="text-slate-400" />} className="sm:max-w-[240px]" />
-              <Select aria-label="Category" selectedKeys={[category]} onChange={(e) => setCategory(e.target.value)}
-                className="sm:max-w-[280px]" startContent={<FolderOpen size={16} className="text-slate-400" />}>
-                {[{ id: 0, name: 'All categories' }, ...categories].map((c) => (
-                  <SelectItem key={String(c.id)}>{c.name}</SelectItem>))}
-              </Select>
-              <Button color="primary" size={big ? 'lg' : 'md'} type="submit" className="font-semibold sm:ml-auto" startContent={<Search size={17} />}>Search</Button>
+                startContent={<User size={16} className="text-slate-400" />} className="w-full min-w-0 sm:max-w-[240px]" />
+              <NativeSelect label="Category" value={category} onChange={setCategory} className="sm:max-w-[280px]"
+                options={[{ value: '0', label: 'All categories' },
+                  ...categories.map((c) => ({ value: String(c.id), label: c.name }))]} />
+              <Button color="primary" size={big ? 'lg' : 'md'} type="submit" className="w-full font-semibold sm:ml-auto sm:w-auto" startContent={<Search size={17} />}>Search</Button>
             </div>
           </form>
         </Tab>
-        <Tab key="id" title={<span className="flex items-center gap-2"><Hash size={16} />Forum ID lookup</span>}>
+        <Tab key="id" title={<span className="flex items-center gap-1.5 whitespace-nowrap"><Hash size={16} /><span className="hidden sm:inline">Forum </span>ID lookup</span>}>
           <form className="mt-3 flex flex-col sm:flex-row gap-3" onSubmit={(e) => { e.preventDefault(); submitId() }}>
-            <Select aria-label="ID type" selectedKeys={[idType]} onChange={(e) => setIdType(e.target.value)} className="sm:max-w-[180px]">
-              <SelectItem key="topic">Topic ID</SelectItem>
-              <SelectItem key="post">Post ID</SelectItem>
-              <SelectItem key="category">Category ID</SelectItem>
-            </Select>
+            <NativeSelect label="ID type" value={idType} onChange={setIdType} className="sm:max-w-[180px]"
+              options={[{ value: 'topic', label: 'Topic ID' }, { value: 'post', label: 'Post ID' },
+                { value: 'category', label: 'Category ID' }]} />
             <Input value={idValue} onValueChange={setIdValue} inputMode="numeric" placeholder="e.g. 916244"
               startContent={<Hash size={16} className="text-slate-400" />} />
-            <Button color="secondary" type="submit" className="font-semibold" startContent={<Zap size={17} />}>Look up</Button>
+            <Button color="secondary" type="submit" className="w-full font-semibold sm:w-auto" startContent={<Zap size={17} />}>Look up</Button>
           </form>
           <p className="mt-2 text-xs text-slate-500">Direct lookup by Scratch forum ID — topic, post or category.</p>
         </Tab>
@@ -202,10 +229,22 @@ function HomePage({ nav }) {
   const stats = useFetch('/api/stats')
   const cats = useFetch('/api/categories')
   const latest = usePaged('/api/latest', 'posts')
+  const trending = useFetch('/api/trending?limit=15')
+  const [tab, setTab] = useState('latest')
   const s = stats.data || {}
+  const categories = cats.data?.categories || []
+  const tabBtn = (key, label, Icon) => (
+    <button key={key} onClick={() => setTab(key)} aria-pressed={tab === key}
+      className={cn('flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-2 py-2.5 text-sm font-semibold transition-all duration-200 sm:flex-none sm:px-5',
+        tab === key ? 'bg-primary text-[#06101f] shadow-glow' : 'text-slate-300 hover:bg-white/[0.06] hover:text-white')}>
+      <Icon size={15} className="shrink-0" />
+      <span className="hidden min-[420px]:inline">{label}</span>
+      <span className="min-[420px]:hidden">{label.split(' ')[0]}</span>
+    </button>
+  )
   return (
-    <div>
-      <section className="hero-bg -mx-4 px-4 pb-10 pt-12 sm:-mx-6 sm:px-6 sm:pt-16 rounded-b-[2rem]">
+    <div className="pb-4">
+      <section className="hero-bg -mx-4 px-4 pb-10 pt-10 sm:-mx-6 sm:px-6 sm:pt-16 rounded-b-[2rem]">
         <div className="mx-auto max-w-3xl text-center">
           <Chip color="primary" variant="flat" startContent={<Sparkles size={13} />} className="mb-4">No login · public search</Chip>
           <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight leading-[1.05]">
@@ -216,7 +255,7 @@ function HomePage({ nav }) {
           </p>
         </div>
         <div className="mx-auto mt-8 max-w-3xl">
-          <SearchBar nav={nav} big categories={cats.data?.categories || []} />
+          <SearchBar nav={nav} big categories={categories} />
         </div>
         <div className="mx-auto mt-8 grid max-w-5xl grid-cols-2 gap-3 lg:grid-cols-4">
           {stats.loading
@@ -229,18 +268,81 @@ function HomePage({ nav }) {
             </>}
         </div>
       </section>
-      <section className="mx-auto max-w-5xl py-10">
-        <div className="mb-4 flex items-end justify-between">
-          <h2 className="text-2xl font-bold">Latest posts</h2>
-          <button className="text-sm text-primary hover:underline" onClick={() => nav('/categories')}>Browse categories →</button>
+
+      <section className="mx-auto max-w-5xl py-8">
+        <div className="glass sticky top-16 z-30 mb-6 flex gap-1 rounded-full border border-white/10 p-1.5 lg:top-4"
+          role="tablist" aria-label="Homepage sections">
+          {tabBtn('latest', 'Latest', Clock)}
+          {tabBtn('trending', 'Trending topics', Flame)}
+          {tabBtn('categories', 'Categories', LayoutGrid)}
+          {tabBtn('stats', 'Stats', BarChart3)}
         </div>
-        {latest.error && <ErrorState error={latest.error} onRetry={latest.reload} />}
-        {latest.loading && latest.items.length === 0 && <PostSkeletonList />}
-        {!latest.loading && latest.items.length === 0 && !latest.error && (
-          <EmptyState icon={Database} title="No posts indexed yet"
-            hint="Run the scraper (python3 scraper.py latest) or start it from the admin panel." />)}
-        <div className="space-y-3">{latest.items.map((p) => <PostCard key={p.id} post={p} nav={nav} />)}</div>
-        {latest.items.length > 0 && <LoadMore onClick={latest.more} loading={latest.loading} done={latest.done} />}
+
+        <div key={tab} className="fade-up">
+          {tab === 'latest' && <>
+            <h2 className="mb-4 text-2xl font-bold">Latest posts</h2>
+            {latest.error && <ErrorState error={latest.error} onRetry={latest.reload} />}
+            {latest.loading && latest.items.length === 0 && <PostSkeletonList />}
+            {!latest.loading && latest.items.length === 0 && !latest.error && (
+              <EmptyState icon={Database} title="No posts indexed yet"
+                hint="The indexer fills this in automatically as it scrapes." />)}
+            <div className="space-y-3">{latest.items.map((p) => <PostCard key={p.id} post={p} nav={nav} />)}</div>
+            {latest.items.length > 0 && <LoadMore onClick={latest.more} loading={latest.loading} done={latest.done} />}
+          </>}
+
+          {tab === 'trending' && <>
+            <h2 className="mb-1 text-2xl font-bold">Trending topics</h2>
+            <p className="mb-4 text-sm text-slate-400">Most replied-to and viewed topics in the index.</p>
+            {trending.error && <ErrorState error={trending.error} onRetry={trending.reload} />}
+            {trending.loading && <PostSkeletonList n={4} />}
+            <div className="space-y-3">
+              {(trending.data?.topics || []).map((t) => <TopicRow key={t.id} topic={t} nav={nav} />)}
+            </div>
+            {!trending.loading && (trending.data?.topics || []).length === 0 && !trending.error && (
+              <EmptyState icon={Flame} title="No trending topics yet" hint="Topics appear here as the index grows." />)}
+          </>}
+
+          {tab === 'categories' && <>
+            <div className="mb-4 flex items-end justify-between gap-3">
+              <h2 className="text-2xl font-bold">Categories</h2>
+              <button className="shrink-0 text-sm text-primary hover:underline" onClick={() => nav('/categories')}>View all →</button>
+            </div>
+            {cats.loading && <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-32" />)}</div>}
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {categories.slice(0, 12).map((c) => (
+                <button key={c.id} onClick={() => nav(`/category/${c.id}`)} className="min-w-0 text-left">
+                  <Card className="h-full p-5 transition hover:border-primary/50 hover:shadow-glow">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="min-w-0 break-words font-bold">{c.name}</p><Badge>#{c.id}</Badge>
+                    </div>
+                    <p className="mt-1 line-clamp-2 min-h-[40px] text-sm text-slate-400">{c.description || ' '}</p>
+                    <p className="mt-3 text-xs text-slate-500">{fmt(c.topic_count)} topics · {fmt(c.post_count)} posts
+                      {c.last_post_at ? <> · last post {timeAgo(c.last_post_at)}</> : null}</p>
+                  </Card>
+                </button>
+              ))}
+            </div>
+          </>}
+
+          {tab === 'stats' && <>
+            <h2 className="mb-4 text-2xl font-bold">Index stats</h2>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <StatCard icon={FileText} label="Posts indexed" value={fmt(s.posts)} />
+              <StatCard icon={MessageSquare} label="Topics indexed" value={fmt(s.topics)} accent="bg-secondary/10 text-secondary" />
+              <StatCard icon={User} label="Authors seen" value={fmt(s.authors)} accent="bg-success/10 text-success" />
+              <StatCard icon={Code2} label="Posts with BBCode" value={fmt(s.posts_with_bbcode)} accent="bg-warning/10 text-warning" />
+            </div>
+            <Card className="mt-3 space-y-2 p-5 text-sm">
+              <p className="text-slate-400">Newest post: <b className="text-slate-100">{s.newest_post_at || '—'}</b> ({timeAgo(s.newest_post_at)})</p>
+              <p className="text-slate-400">Oldest post: <b className="text-slate-100">{s.oldest_post_at || '—'}</b></p>
+              <p className="text-slate-400">Fast cache: <b className="text-slate-100">{fmt(s.cached_posts)} / {fmt(s.cache_capacity)}</b> posts</p>
+              {s.lifecycle && <p className="text-slate-400">Indexer: <b className="text-slate-100">{s.lifecycle.running ? s.lifecycle.phase : 'idle'}</b>
+                {s.lifecycle.next_run_at ? <> · next reindex {s.lifecycle.next_run_at} UTC</> : null}</p>}
+              <button className="pt-1 font-medium text-primary hover:underline" onClick={() => nav('/stats')}>Full stats page →</button>
+            </Card>
+          </>}
+        </div>
       </section>
     </div>
   )
@@ -363,7 +465,7 @@ function TopicPage({ nav, id }) {
       <Divider className="my-6" />
       <div className="space-y-3">
         {posts.loading && posts.items.length === 0 && <PostSkeletonList n={4} />}
-        {posts.items.map((p) => <PostCard key={p.id} post={p} nav={nav} />)}
+        {posts.items.map((p) => <PostCard key={p.id} post={p} nav={nav} full />)}
       </div>
       {!posts.loading && posts.items.length === 0 && (
         <EmptyState icon={MessageSquare} title="No posts from this topic indexed yet" hint="It exists in the index, but its posts have not been scraped yet." />)}
@@ -380,7 +482,7 @@ function PostPage({ nav, id }) {
       {loading && <PostSkeletonList n={1} />}
       {error && <ErrorState error={error} onRetry={reload} />}
       {data?.post && <>
-        <PostCard post={data.post} nav={nav} />
+        <PostCard post={data.post} nav={nav} full />
         <div className="mt-4 flex flex-wrap gap-3">
           <Button color="primary" variant="flat" onPress={() => nav(`/topic/${data.post.topic_id}`)}>View full topic</Button>
           <Button as="a" href={scratchPost(id)} target="_blank" rel="noreferrer" variant="flat" endContent={<ExternalLink size={15} />}>Original on Scratch</Button>
@@ -421,6 +523,9 @@ function StatsPage({ nav }) {
               <p className="text-slate-400">Oldest post: <b className="text-slate-100">{s.oldest_post_at || '—'}</b></p>
               <p className="text-slate-400">Database backend: <b className="text-slate-100">{String(s.backend || '').split(':')[0]}</b></p>
               {s.last_run && <p className="text-slate-400">Last scrape: {s.last_run.mode} · {s.last_run.finished_at} · {fmt(s.last_run.posts)} posts · {fmt(s.last_run.errors)} errors</p>}
+              {s.lifecycle && <p className="text-slate-400">Indexer: <b className="text-slate-100">{s.lifecycle.running ? s.lifecycle.phase : 'idle'}</b>
+                {s.lifecycle.next_run_at ? <> · next reindex {s.lifecycle.next_run_at} UTC</> : null}</p>}
+              <p className="text-slate-500 text-xs">Everything on this site is served from the in-memory cache or the database — never fetched live from Scratch.</p>
             </Card>
           </div>
         </>}
@@ -446,6 +551,7 @@ function AdminPage() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
+  const [rpsDraft, setRpsDraft] = useState(null)  // slider value while dragging
   const load = useCallback(async (tok = token) => {
     if (!tok) return
     try { setStats(await adminApi('/api/admin/stats', tok)); setError('') }
@@ -508,12 +614,20 @@ function AdminPage() {
         <div className="mt-3 grid gap-3 lg:grid-cols-2">
           <Card className="p-6">
             <h2 className="flex items-center gap-2 font-bold"><Gauge size={18} className="text-primary" /> Scraper rate</h2>
-            <p className="mt-1 text-sm text-slate-400">Requests per second (polite cap 10). Applies immediately, including a running scrape.</p>
+            <p className="mt-1 text-sm text-slate-400">Requests per second (polite cap 10). Applies immediately to the running scraper and is saved across restarts.</p>
             <div className="mt-5 flex items-center gap-4">
               <Slider aria-label="Requests per second" minValue={0.2} maxValue={10} step={0.2}
-                value={s.rps || 5} className="flex-1"
-                onChangeEnd={(v) => act('rps', () => adminApi('/api/admin/config', token, { rps: v }))} />
-              <Chip color="primary" variant="flat" size="lg">{Number(s.rps || 5).toFixed(1)} req/s</Chip>
+                value={rpsDraft ?? s.rps ?? 5} className="flex-1"
+                onChange={(v) => setRpsDraft(v)}
+                onChangeEnd={(v) => { setRpsDraft(null); act('rps', () => adminApi('/api/admin/config', token, { rps: v })) }} />
+              <Chip color="primary" variant="flat" size="lg">{Number(rpsDraft ?? s.rps ?? 5).toFixed(1)} req/s</Chip>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-400">
+              <Chip size="sm" variant="flat">effective {Number(s.rps ?? 5).toFixed(1)} req/s</Chip>
+              <Chip size="sm" color={s.scraping ? 'success' : 'default'} variant="flat">
+                measured {Number(s.rps_measured ?? 0).toFixed(1)} req/s (10s)</Chip>
+              <Chip size="sm" variant="flat">measured {Number(s.rps_measured_60s ?? 0).toFixed(1)} req/s (60s)</Chip>
+              <Chip size="sm" variant="flat">{fmt(s.rps_total_requests)} requests this run</Chip>
             </div>
             <Divider className="my-5" />
             <h2 className="flex items-center gap-2 font-bold"><Layers size={18} className="text-primary" /> Scraper controls</h2>
@@ -522,6 +636,15 @@ function AdminPage() {
                 : <Chip size="sm" variant="flat">idle</Chip>}
               {s.scrape_interval_minutes ? ` · auto every ${s.scrape_interval_minutes} min` : ''}
             </p>
+            <p className="mt-2 text-sm text-slate-400">
+              Lifecycle: <Chip size="sm" color={s.lifecycle?.running ? 'success' : 'default'} variant="flat">
+                {s.lifecycle?.running ? s.lifecycle.phase : 'off'}</Chip>
+              {s.lifecycle?.progress ? ` · backfill ${s.lifecycle.progress.categories_done}/${s.lifecycle.progress.categories_total} categories (${s.lifecycle.progress.percent}%) · ${fmt(s.lifecycle.progress.posts_indexed)} posts` : ''}
+              {s.lifecycle?.next_run_at ? ` · next reindex ${s.lifecycle.next_run_at} UTC` : ''}
+              {s.lifecycle?.cycles ? ` · ${s.lifecycle.cycles} reindex cycle(s)` : ''}
+              {s.lifecycle?.last_error ? <span className="text-danger"> · {s.lifecycle.last_error}</span> : null}
+              <span className="block text-xs text-slate-500 mt-1">Backfill everything → wait {s.reindex_interval_minutes || 30} min → reindex from the newest end for new topics/posts → loop.</span>
+            </p>
             <div className="mt-4 flex flex-wrap gap-2">
               <Button color="primary" startContent={<Play size={15} />} isLoading={busy === 'latest'} isDisabled={s.scraping}
                 onPress={() => act('latest', () => adminApi('/api/admin/scraper', token, { action: 'start_latest' }))}>Start latest</Button>
@@ -529,6 +652,14 @@ function AdminPage() {
                 onPress={() => act('backfill', () => adminApi('/api/admin/scraper', token, { action: 'start_backfill' }))}>Start backfill</Button>
               <Button color="warning" variant="flat" startContent={<Pause size={15} />} isLoading={busy === 'pause'} isDisabled={!s.scraping}
                 onPress={() => act('pause', () => adminApi('/api/admin/scraper', token, { action: 'pause' }))}>Pause</Button>
+              <Button color="success" variant="flat" startContent={<RefreshCcw size={15} />} isLoading={busy === 'lifecycle'}
+                isDisabled={s.lifecycle?.running}
+                onPress={() => act('lifecycle', () => adminApi('/api/admin/scraper', token, { action: 'start_lifecycle' }))}>Start lifecycle</Button>
+              <Button color="danger" variant="flat" startContent={<X size={15} />} isLoading={busy === 'stop-lifecycle'}
+                isDisabled={!s.lifecycle?.running}
+                onPress={() => act('stop-lifecycle', () => adminApi('/api/admin/scraper', token, { action: 'stop_lifecycle' }))}>Stop lifecycle</Button>
+              <Button variant="flat" startContent={<RefreshCcw size={15} />} isLoading={busy === 'reindex'} isDisabled={s.scraping}
+                onPress={() => act('reindex', () => adminApi('/api/admin/scraper', token, { action: 'start_reindex' }))}>Reindex now</Button>
               <Button variant="flat" startContent={<RefreshCw size={15} />} isLoading={busy === 'cache'}
                 onPress={() => act('cache', () => adminApi('/api/admin/cache/refresh', token, {}))}>Refresh cache</Button>
             </div>
@@ -558,13 +689,74 @@ function AdminPage() {
   )
 }
 
-/* ---------- shell ---------- */
+/* ---------- shell with opening sidebar ---------- */
+function Sidebar({ path, nav, collapsed, onToggle, mobileOpen, onCloseMobile }) {
+  const links = [
+    ['/', 'Home', Home], ['/search', 'Search', Search],
+    ['/categories', 'Categories', LayoutGrid], ['/topics', 'Topics', ListTree],
+    ['/stats', 'Stats', BarChart3],
+  ]
+  const active = (to) => to === '/' ? path === '/'
+    : path === to || path.startsWith(to + '/')
+      || (to === '/categories' && path.startsWith('/category/'))
+      || (to === '/topics' && path.startsWith('/topic/'))
+  const body = (
+    <div className="flex h-full flex-col">
+      <div className={cn('flex items-center gap-2 px-3 py-4', collapsed && 'lg:justify-center lg:px-0')}>
+        <button onClick={() => { nav('/'); onCloseMobile() }} className="flex items-center gap-2.5 min-w-0">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-[#06101f]"><Search size={19} strokeWidth={2.6} /></span>
+          <span className={cn('text-left leading-tight', collapsed && 'lg:hidden')}>
+            <span className="block font-extrabold tracking-tight">Scratch Forum Index</span>
+            <span className="block text-[11px] text-slate-400">cache + database only · no login</span>
+          </span>
+        </button>
+        <button aria-label="Close menu" onClick={onCloseMobile}
+          className="ml-auto rounded-lg p-1.5 text-slate-400 hover:bg-white/10 lg:hidden"><X size={18} /></button>
+      </div>
+      <nav className="flex-1 space-y-1 overflow-y-auto px-2 pb-3">
+        {links.map(([to, label, Icon]) => (
+          <button key={to} title={label}
+            onClick={() => { nav(to); onCloseMobile() }}
+            className={cn('flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition',
+              collapsed && 'lg:justify-center lg:px-0',
+              active(to) ? 'bg-primary/15 text-primary' : 'text-slate-300 hover:bg-white/[0.06] hover:text-white')}>
+            <Icon size={18} className="shrink-0" />
+            <span className={cn(collapsed && 'lg:hidden')}>{label}</span>
+            {active(to) && <ChevronRight size={15} className={cn('ml-auto', collapsed && 'lg:hidden')} />}
+          </button>
+        ))}
+      </nav>
+      <div className="border-t border-white/10 p-3">
+        <p className={cn('mb-2 px-1 text-[11px] leading-relaxed text-slate-500', collapsed && 'lg:hidden')}>
+          Indexed from the public Scratch forums. Pages serve cache/database only — never live Scratch data.</p>
+        <button onClick={onToggle} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          className={cn('hidden w-full items-center gap-3 rounded-xl px-3 py-2 text-sm text-slate-400 hover:bg-white/[0.06] hover:text-white lg:flex',
+            collapsed && 'justify-center px-0')}>
+          {collapsed ? <PanelLeftOpen size={18} /> : <><PanelLeftClose size={18} /><span>Collapse</span></>}
+        </button>
+      </div>
+    </div>
+  )
+  return (<>
+    {/* desktop: collapsible rail */}
+    <aside className={cn('glass sticky top-0 hidden h-screen shrink-0 border-r border-white/10 transition-[width] duration-200 lg:block',
+      collapsed ? 'w-[68px]' : 'w-64')}>{body}</aside>
+    {/* mobile: slide-over drawer */}
+    <div className={cn('fixed inset-0 z-50 lg:hidden', mobileOpen ? '' : 'pointer-events-none')}>
+      <div onClick={onCloseMobile}
+        className={cn('absolute inset-0 bg-black/60 transition-opacity', mobileOpen ? 'opacity-100' : 'opacity-0')} />
+      <aside className={cn('glass absolute left-0 top-0 h-full w-72 border-r border-white/10 transition-transform duration-200',
+        mobileOpen ? 'translate-x-0' : '-translate-x-full')}>{body}</aside>
+    </div>
+  </>)
+}
+
 export default function App() {
   const { path, params, nav } = useRoute()
-  const links = [
-    ['/', 'Home', Home], ['/search', 'Search', Search], ['/categories', 'Categories', LayoutGrid],
-    ['/stats', 'Stats', BarChart3], ['/admin', 'Admin', ShieldCheck],
-  ]
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sfi_sidebar') === 'collapsed')
+  const [mobileOpen, setMobileOpen] = useState(false)
+  useEffect(() => { localStorage.setItem('sfi_sidebar', collapsed ? 'collapsed' : 'open') }, [collapsed])
+  useEffect(() => { setMobileOpen(false) }, [path])
   let page
   const mTopic = path.match(/^\/topic\/(\d+)$/), mPost = path.match(/^\/post\/(\d+)$/), mCat = path.match(/^\/category\/(\d+)$/)
   if (path === '/') page = <HomePage nav={nav} />
@@ -579,34 +771,29 @@ export default function App() {
     hint="That route does not exist in the index."
     action={<Button color="primary" onPress={() => nav('/')}>Go home</Button>} /></div>
   return (
-    <div className="min-h-screen">
-      <Navbar isBordered maxWidth="xl" className="glass">
-        <NavbarBrand>
-          <button onClick={() => nav('/')} className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-[#06101f]"><Search size={19} strokeWidth={2.6} /></span>
-            <span className="text-left leading-tight">
-              <span className="block font-extrabold tracking-tight">Scratch Forum Index</span>
-              <span className="hidden text-[11px] text-slate-400 sm:block">search topics & posts · no login</span>
-            </span>
-          </button>
-        </NavbarBrand>
-        <NavbarContent justify="end" className="gap-1 sm:gap-2">
-          {links.map(([to, label, Icon]) => (
-            <NavbarItem key={to}>
-              <Button size="sm" variant={path === to ? 'flat' : 'light'} color={path === to ? 'primary' : 'default'}
-                startContent={<Icon size={15} />} onPress={() => nav(to)} className="px-2 sm:px-3">
-                <span className="hidden sm:inline">{label}</span>
-              </Button>
-            </NavbarItem>
-          ))}
-        </NavbarContent>
-      </Navbar>
-      <main className="mx-auto max-w-7xl px-4 sm:px-6">{page}</main>
-      <footer className="border-t border-white/10 py-8 text-center text-sm text-slate-500">
-        Unofficial index of public Scratch forum posts ·{' '}
-        <a className="text-primary hover:underline" href="https://scratch.mit.edu/discuss/" target="_blank" rel="noreferrer">scratch.mit.edu/discuss</a>
-        {' '}· polite scraper, links back to originals
-      </footer>
+    <div className="flex min-h-screen">
+      <Sidebar path={path} nav={nav} collapsed={collapsed}
+        onToggle={() => setCollapsed(!collapsed)}
+        mobileOpen={mobileOpen} onCloseMobile={() => setMobileOpen(false)} />
+      <div className="min-w-0 flex-1">
+        <Navbar isBordered maxWidth="full" className="glass lg:hidden">
+          <NavbarContent justify="start">
+            <Button isIconOnly variant="light" aria-label="Open menu" onPress={() => setMobileOpen(true)}>
+              <Menu size={20} /></Button>
+            <NavbarBrand className="min-w-0 flex-1">
+              <button onClick={() => nav('/')} className="flex items-center gap-2">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-[#06101f]"><Search size={17} strokeWidth={2.6} /></span>
+                <span className="whitespace-nowrap text-[15px] font-extrabold tracking-tight">Scratch Forum Index</span>
+              </button>
+            </NavbarBrand>
+          </NavbarContent>
+        </Navbar>
+        <main className="mx-auto max-w-7xl px-4 sm:px-6">{page}</main>
+        <footer className="border-t border-white/10 py-8 text-center text-sm text-slate-500">
+          Unofficial index of public Scratch forum posts · served from cache/database only ·{' '}
+          <a className="text-primary hover:underline" href="https://scratch.mit.edu/discuss/" target="_blank" rel="noreferrer">scratch.mit.edu/discuss</a>
+        </footer>
+      </div>
     </div>
   )
 }

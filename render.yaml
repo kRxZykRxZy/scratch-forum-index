@@ -15,10 +15,16 @@ services:
         value: "1"
       - key: SCRAPE_INTERVAL_MINUTES
         value: "30"
+      - key: SCRAPE_MODE
+        value: "backfill"  # first run: full backfill, keep running, resume, then recheck loop
+      - key: SCRAPE_LIFECYCLE
+        value: "1"  # backfill all -> wait -> reindex newest -> loop
+      - key: REINDEX_INTERVAL_MINUTES
+        value: "30"
       - key: SCRAPE_RPS
         value: "5"
       - key: SCRAPE_WORKERS
-        value: "8"
+        value: "4"  # 0.1 CPU free tier: fewer workers = site stays fast
       - key: WRITE_CONCURRENCY
         value: "4"
       - key: SCRAPE_QUEUE_SIZE

@@ -14,6 +14,7 @@ Routes:
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import html
@@ -27,6 +28,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
+from .bbcode import bbcode_to_html
 from .cache import LatestPostsCache
 from .config import CONFIG
 from .db import Database, utcnow
@@ -59,6 +61,18 @@ form.search input[type=search]{flex:1;min-width:220px}
 border-radius:999px;padding:1px 9px;font-size:12px;color:var(--muted);margin-right:6px}
 footer{color:var(--muted);text-align:center;padding:24px;font-size:13px}
 mark{background:#5a4a12;color:#ffe9a8;border-radius:2px}
+.bb-quote{border-left:4px solid var(--accent);background:var(--panel2);
+border-radius:0 8px 8px 0;margin:8px 0;padding:8px 12px}
+.bb-cite{color:var(--muted);font-size:12px;font-weight:650;margin-bottom:4px}
+.bb-code,.bb-scratchblocks{background:#05080f;border:1px solid var(--border);
+border-radius:8px;margin:8px 0;overflow:hidden}
+.bb-label{color:var(--muted);font-size:11px;font-weight:650;letter-spacing:.05em;
+padding:4px 10px;border-bottom:1px solid var(--border);text-transform:uppercase}
+.bb-code pre,.bb-scratchblocks pre{margin:0;padding:10px;overflow-x:auto;
+font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre}
+.bb-img{max-width:100%;max-height:384px;border-radius:8px;margin:6px 0}
+.bb-spoiler{border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin:8px 0}
+.body ul,.body ol{margin:6px 0;padding-left:22px}
 """
 
 
@@ -87,41 +101,242 @@ class App:
         self.cache = cache
         self.scraper_factory = scraper_factory
         self._scraping = threading.Lock()
+        # Admin req/s persists in the DB (scrape_state) across restarts;
+        # SCRAPE_RPS env is only the first-run default.
         self.rps = CONFIG.scrape_rps
+        try:
+            saved = db.get_state("admin_rps", "")
+            if saved:
+                self.rps = max(0.2, min(float(saved), 10.0))
+        except Exception:
+            pass
         self.current_scraper = None
         self.scraper_mode = ""
         self.scraper_started_at = ""
         self._login_attempts = []
+        # TTL caches: page loads must never wait on bursts of Turso
+        # queries (stats alone was 7 sequential queries, ~4s live).
+        self._stats_cache = (0.0, None)
+        self._categories_cache = (0.0, None)
+        self._cache_lock = threading.Lock()
+        # Lifecycle: backfill -> wait -> reindex -> wait -> loop.
+        self.lifecycle = {"running": False, "phase": "idle",
+                          "phase_started_at": "", "next_run_at": "",
+                          "backfill": None, "last_error": "",
+                          "cycles": 0}
+        self._lifecycle_stop = threading.Event()
+        self._lifecycle_thread = None
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread = None
+
+    def set_rps(self, rps: float) -> dict:
+        """Apply + persist the admin req/s setting.
+
+        Live path: slider -> POST /api/admin/config -> here ->
+        current scraper's shared RateLimiter.set_rps() (wakes every
+        fetch worker immediately) and self.rps, which every future
+        scraper/lifecycle phase is constructed with. Persisted to
+        scrape_state so it survives restarts/redeploys.
+        """
+        self.rps = max(0.2, min(float(rps), 10.0))
+        if self.current_scraper is not None:
+            self.current_scraper.fetcher.limiter.set_rps(self.rps)
+        try:
+            self.db.set_state("admin_rps", str(self.rps))
+        except Exception:
+            pass
+        return self.rps_status()
+
+    def rps_status(self) -> dict:
+        limiter = (self.current_scraper.fetcher.limiter
+                   if self.current_scraper is not None else None)
+        return {
+            "rps": limiter.rps if limiter else self.rps,  # effective
+            "rps_configured": self.rps,
+            "rps_measured": limiter.measured_rps(10.0) if limiter else 0.0,
+            "rps_measured_60s": limiter.measured_rps(60.0) if limiter else 0.0,
+            "rps_total_requests": limiter.total_grants if limiter else 0,
+        }
 
     def refresh_cache(self) -> int:
         posts = self.db.latest_posts(limit=self.cache.capacity)
         return self.cache.refresh(posts, refreshed_at=utcnow())
 
-    def trigger_scrape(self, mode: str = "latest") -> bool:
-        if not self.scraper_factory or not self._scraping.acquire(blocking=False):
+    def _lifecycle_progress(self, stats: dict) -> dict:
+        backfill = self.lifecycle.get("backfill") or {}
+        total = backfill.get("categories") or stats.get("categories") or 0
+        done = backfill.get("done") or 0
+        return {
+            "categories_done": done,
+            "categories_total": total,
+            "percent": round(100 * done / total, 1) if total else 0,
+            "posts_indexed": stats.get("posts", 0),
+            "topics_indexed": stats.get("topics", 0),
+        }
+
+    def cached_stats(self, force: bool = False) -> dict:
+        ttl = getattr(CONFIG, "stats_cache_seconds", 15)
+        now = time.monotonic()
+        with self._cache_lock:
+            at, value = self._stats_cache
+            if value is not None and not force and now - at < ttl:
+                return dict(value)
+        value = self.db.stats()
+        with self._cache_lock:
+            self._stats_cache = (now, value)
+        return dict(value)
+
+    def cached_categories(self, force: bool = False) -> list:
+        now = time.monotonic()
+        with self._cache_lock:
+            at, value = self._categories_cache
+            if value is not None and not force and now - at < 60:
+                return list(value)
+        value = self.db.categories()
+        with self._cache_lock:
+            self._categories_cache = (now, value)
+        return list(value)
+
+    def _invalidate_caches(self) -> None:
+        with self._cache_lock:
+            self._stats_cache = (0.0, None)
+            self._categories_cache = (0.0, None)
+
+    def _set_phase(self, phase: str, **extra) -> None:
+        self.lifecycle.update({"phase": phase,
+                               "phase_started_at": utcnow(), **extra})
+        try:
+            self.db.set_states({
+                "lifecycle_phase": phase,
+                "lifecycle_phase_started_at": self.lifecycle["phase_started_at"],
+                "lifecycle_next_run_at": self.lifecycle.get("next_run_at", ""),
+            })
+        except Exception:
+            pass
+
+    def _run_phase(self, mode: str) -> bool:
+        """Run one scrape phase under the scrape lock. False if busy."""
+        if not self._scraping.acquire(blocking=False):
             return False
         self.scraper_mode = mode
         self.scraper_started_at = utcnow()
+        try:
+            try:
+                scraper = self.scraper_factory(rps=self.rps)
+            except TypeError:
+                scraper = self.scraper_factory()
+            self.current_scraper = scraper
+            if mode == "backfill":
+                scraper.run_backfill()
+                self.lifecycle["backfill"] = scraper.backfill_status()
+            elif mode == "reindex":
+                scraper.run_reindex()
+            elif mode == "sample":
+                scraper.run_sample()
+            else:
+                scraper.run_latest()
+            self.refresh_cache()
+            self._invalidate_caches()
+            return True
+        finally:
+            self.current_scraper = None
+            self.scraper_mode = ""
+            self._scraping.release()
+
+    def start_lifecycle(self) -> bool:
+        if not self.scraper_factory or self.lifecycle["running"]:
+            return False
+        self._lifecycle_stop.clear()
+        self.lifecycle["running"] = True
+        self._lifecycle_thread = threading.Thread(
+            target=self._lifecycle_loop, daemon=True, name="scrape-lifecycle")
+        self._lifecycle_thread.start()
+        return True
+
+    def start_watchdog(self) -> bool:
+        """Keep the lifecycle alive: restart it if the thread dies
+        (crash, Render sleep/wake, unexpected exit). Checkpoints in
+        scrape_state make every restart resume, never restart-from-zero
+        unless cursors were reset."""
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            return False
+        self._watchdog_stop.clear()
+        def watch():
+            while not self._watchdog_stop.wait(30):
+                if not self.lifecycle["running"]:
+                    print("watchdog: lifecycle not running, restarting")
+                    self.start_lifecycle()
+        self._watchdog_thread = threading.Thread(
+            target=watch, daemon=True, name="scrape-watchdog")
+        self._watchdog_thread.start()
+        return True
+
+    def stop_lifecycle(self) -> bool:
+        was = self.lifecycle["running"]
+        self._watchdog_stop.set()
+        self._lifecycle_stop.set()
+        self.pause_scrape()
+        self.lifecycle["running"] = False
+        self._set_phase("stopped", next_run_at="")
+        return was
+
+    def _lifecycle_loop(self) -> None:
+        """Backfill all -> wait -> reindex newest -> wait -> forever."""
+        interval = getattr(self, "reindex_interval_seconds", None) or max(60, getattr(CONFIG, "reindex_interval_minutes", 30) * 60)
+        try:
+            while not self._lifecycle_stop.is_set():
+                # Phase 1: backfill until every category cursor is done.
+                while not self._lifecycle_stop.is_set():
+                    self._set_phase("backfilling", next_run_at="")
+                    try:
+                        ran = self._run_phase("backfill")
+                    except Exception as exc:
+                        self.lifecycle["last_error"] = str(exc)
+                        print(f"lifecycle backfill failed: {exc}")
+                        ran = False
+                    status = self.lifecycle.get("backfill") or {}
+                    if status.get("complete"):
+                        break
+                    if self._lifecycle_stop.is_set():
+                        break
+                    # Incomplete (errors/stop) or busy: wait, then resume
+                    # from checkpoints instead of hammering Scratch.
+                    self._set_phase("waiting_to_resume_backfill")
+                    self._lifecycle_stop.wait(60 if ran else 30)
+                if self._lifecycle_stop.is_set():
+                    break
+                # Phase 2: wait, then incremental reindex from the
+                # newest end to pick up new topics/posts. Loop forever.
+                while not self._lifecycle_stop.is_set():
+                    nxt = time.strftime(
+                        "%Y-%m-%d %H:%M:%S",
+                        time.gmtime(time.time() + interval))
+                    self._set_phase("waiting", next_run_at=nxt)
+                    if self._lifecycle_stop.wait(interval):
+                        break
+                    self._set_phase("reindexing", next_run_at="")
+                    try:
+                        self._run_phase("reindex")
+                        self.lifecycle["cycles"] += 1
+                        self.lifecycle["last_error"] = ""
+                    except Exception as exc:
+                        self.lifecycle["last_error"] = str(exc)
+                        print(f"lifecycle reindex failed: {exc}")
+        finally:
+            self.lifecycle["running"] = False
+            if self.lifecycle["phase"] != "stopped":
+                self._set_phase("idle", next_run_at="")
+
+    def trigger_scrape(self, mode: str = "latest") -> bool:
+        if mode == "lifecycle":
+            return self.start_lifecycle()
+        if not self.scraper_factory or self.scraping:
+            return False
         def work():
             try:
-                try:
-                    scraper = self.scraper_factory(rps=self.rps)
-                except TypeError:
-                    scraper = self.scraper_factory()
-                self.current_scraper = scraper
-                if mode == "backfill":
-                    scraper.run_backfill()
-                elif mode == "sample":
-                    scraper.run_sample()
-                else:
-                    scraper.run_latest()
-                self.refresh_cache()
+                self._run_phase(mode)
             except Exception as exc:
                 print(f"background scrape failed: {exc}")
-            finally:
-                self.current_scraper = None
-                self.scraper_mode = ""
-                self._scraping.release()
         threading.Thread(target=work, daemon=True).start()
         return True
 
@@ -165,13 +380,13 @@ class App:
         return hmac.compare_digest(sig, expected)
 
     def admin_stats(self) -> dict:
-        stats = self.db.stats()
+        stats = self.cached_stats()
         stats.update({
             "cached_posts": len(self.cache),
             "cache_capacity": self.cache.capacity,
             "cache_approx_bytes": self.cache.approx_bytes(),
             "cache_refreshed_at": self.cache.refreshed_at,
-            "rps": self.rps,
+            **self.rps_status(),
             "scrape_workers": getattr(CONFIG, "scrape_workers", 8),
             "write_concurrency": getattr(
                 self.db, "effective_write_concurrency",
@@ -184,14 +399,22 @@ class App:
             "scraper_started_at": self.scraper_started_at,
             "scrape_interval_minutes": CONFIG.scrape_interval_minutes,
             "admin_enabled": bool(CONFIG.admin_password),
+            "lifecycle": {**self.lifecycle,
+                          "progress": self._lifecycle_progress(stats)},
+            "reindex_interval_minutes": getattr(
+                CONFIG, "reindex_interval_minutes", 30),
         })
         try:
-            stats["recent_runs"] = self.db.query(
-                "SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 10")
-            stats["state"] = {r["key"]: r["value"] for r in self.db.query(
-                "SELECT key, value FROM scrape_state WHERE key NOT LIKE 'topic_page:%' LIMIT 50")}
+            runs, state = self.db.query_many([
+                ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 10", []),
+                ("SELECT key, value FROM scrape_state "
+                 "WHERE key NOT LIKE 'topic_page:%' LIMIT 50", []),
+            ])
+            stats["recent_runs"] = runs
+            stats["state"] = {r["key"]: r["value"] for r in state}
         except Exception:
             stats["recent_runs"] = []
+            stats["state"] = {}
         return stats
 
 
@@ -209,6 +432,16 @@ def layout(title: str, content: str) -> bytes:
     return page.encode()
 
 
+def post_body_html(post: dict, q: str = "") -> str:
+    """Rendered BBCode when stored; plain text fallback for old posts.
+    Search keeps the highlighted plain excerpt (marking inside rendered
+    HTML could corrupt tags/attributes)."""
+    bbcode = post.get("body_bbcode") or ""
+    if bbcode and not q:
+        return bbcode_to_html(bbcode)
+    return highlight(excerpt(post.get("body_text") or ""), q)
+
+
 def post_card(post: dict, q: str = "") -> str:
     topic_id = post.get("topic_id") or 0
     title = post.get("topic_title") or f"Topic {topic_id}"
@@ -218,7 +451,7 @@ def post_card(post: dict, q: str = "") -> str:
 <div class="meta">by <a href="/search?author={quote(str(post.get('author') or ''))}">{esc(post.get('author'))}</a>
 · {esc(post.get('created_at'))} ·
 <a href="https://scratch.mit.edu/discuss/post/{post.get('id')}/">original post ↗</a></div>
-<div class="body">{highlight(excerpt(post.get('body_text') or ''), q)}</div>
+<div class="body">{post_body_html(post, q)}</div>
 </article>"""
 
 
@@ -243,10 +476,24 @@ def make_handler(app: App):
 
         # -- helpers -----------------------------------------------------
         def send_bytes(self, body: bytes, content_type="text/html; charset=utf-8",
-                       status=200):
+                       status=200, cache_control: str = ""):
+            # gzip text/JSON/JS/CSS: the 783KB JS bundle drops to ~230KB.
+            if (len(body) > 1024
+                    and "gzip" in self.headers.get("Accept-Encoding", "")
+                    and any(t in content_type for t in
+                            ("text/", "json", "javascript", "svg"))):
+                body = gzip.compress(body, compresslevel=6)
+                encoding = "gzip"
+            else:
+                encoding = ""
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
+                self.send_header("Vary", "Accept-Encoding")
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
@@ -292,13 +539,16 @@ def make_handler(app: App):
                         return self.send_json({"error": "unauthorised"}, status=401)
                     return self.send_json(app.admin_stats())
                 if path == "/api/stats":
-                    stats = app.db.stats()
+                    stats = app.cached_stats()
+                    stats["lifecycle"] = {
+                        k: app.lifecycle.get(k) for k in
+                        ("running", "phase", "next_run_at", "cycles")}
                     stats["cached_posts"] = len(app.cache)
                     stats["cache_capacity"] = app.cache.capacity
                     stats["cache_approx_bytes"] = app.cache.approx_bytes()
                     return self.send_json(stats)
                 if path == "/api/categories":
-                    return self.send_json({"categories": app.db.categories()})
+                    return self.send_json({"categories": app.cached_categories(), "source": "cache_or_db"})
                 if path == "/api/latest":
                     limit = min(200, max(1, self.int_param(query, "limit", 50)))
                     offset = max(0, self.int_param(query, "offset", 0))
@@ -316,6 +566,10 @@ def make_handler(app: App):
                         app.db.search_posts(q, author, category_id, limit, offset)
                     topics = app.db.search_topics(q, 20) if q and offset == 0 else []
                     return self.send_json({"posts": posts, "topics": topics, "query": q})
+                if path == "/api/trending":
+                    limit = min(50, max(1, self.int_param(query, "limit", 15)))
+                    return self.send_json(
+                        {"topics": app.db.trending_topics(limit)})
                 if path == "/api/topics":
                     q = self.param(query, "q")
                     limit = min(200, max(1, self.int_param(query, "limit", 50)))
@@ -329,23 +583,24 @@ def make_handler(app: App):
                     offset = max(0, self.int_param(query, "offset", 0))
                     posts = app.db.posts_in_topic(tid, limit, offset)
                     if not topic and not posts:
-                        return self.send_json({"error": "topic not indexed", "id": tid,
-                            "scratch_url": f"https://scratch.mit.edu/discuss/topic/{tid}/"}, status=404)
+                        return self.send_json({"error": "Topic not indexed yet — it will appear once the scraper reaches it. This site only serves its cache/database, never live Scratch data.",
+                            "id": tid, "indexed": False}, status=404)
                     return self.send_json({"topic": topic, "posts": posts,
                         "total_posts": app.db.count_posts_in_topic(tid)})
                 m = re.fullmatch(r"/api/post/(\d+)", path)
                 if m:
-                    pid = int(m.group(1)); post = app.db.post(pid)
+                    pid = int(m.group(1))
+                    post = app.cache.get_post(pid) or app.db.post(pid)
                     if not post:
-                        return self.send_json({"error": "post not indexed", "id": pid,
-                            "scratch_url": f"https://scratch.mit.edu/discuss/post/{pid}/"}, status=404)
-                    return self.send_json({"post": post})
+                        return self.send_json({"error": "Post not indexed yet — it will appear once the scraper reaches it. This site only serves its cache/database, never live Scratch data.",
+                            "id": pid, "indexed": False}, status=404)
+                    return self.send_json({"post": post, "source": "cache_or_db"})
                 m = re.fullmatch(r"/api/category/(\d+)", path)
                 if m:
                     cid = int(m.group(1)); cat = app.db.category(cid)
                     if not cat:
-                        return self.send_json({"error": "category not indexed", "id": cid,
-                            "scratch_url": f"https://scratch.mit.edu/discuss/{cid}/"}, status=404)
+                        return self.send_json({"error": "Category not indexed yet — it will appear once the scraper reaches it. This site only serves its cache/database, never live Scratch data.",
+                            "id": cid, "indexed": False}, status=404)
                     limit = min(200, max(1, self.int_param(query, "limit", 50)))
                     offset = max(0, self.int_param(query, "offset", 0))
                     return self.send_json({"category": cat,
@@ -381,12 +636,7 @@ def make_handler(app: App):
                     return self.topic_page(int(m.group(1)), query)
                 m = re.fullmatch(r"/post/(\d+)", path)
                 if m:
-                    self.send_response(302)
-                    self.send_header(
-                        "Location",
-                        f"https://scratch.mit.edu/discuss/post/{m.group(1)}/")
-                    self.end_headers()
-                    return
+                    return self.post_page(int(m.group(1)))
                 if not path.startswith("/api/") and self.serve_frontend(path):
                     return
                 return self.send_bytes(layout("Not found", "<h1>Not found</h1>"),
@@ -414,12 +664,15 @@ def make_handler(app: App):
             if rel and candidate.startswith(dist) and os.path.isfile(candidate):
                 ctype = mimetypes.guess_type(candidate)[0] or "application/octet-stream"
                 with open(candidate, "rb") as fh:
-                    self.send_bytes(fh.read(), ctype)
+                    self.send_bytes(
+                        fh.read(), ctype,
+                        cache_control="public, max-age=31536000, immutable"
+                        if "/assets/" in path else "public, max-age=3600")
                 return True
             if "." in os.path.basename(path):  # missing asset
                 return False
             with open(index, "rb") as fh:
-                self.send_bytes(fh.read())
+                self.send_bytes(fh.read(), cache_control="no-cache")
             return True
 
         def do_POST(self):
@@ -446,17 +699,21 @@ def make_handler(app: App):
                         rps = float(body.get("rps"))
                     except (TypeError, ValueError):
                         return self.send_json({"error": "rps must be a number"}, status=400)
-                    app.rps = max(0.2, min(rps, 10.0))
-                    if app.current_scraper is not None:
-                        # Shared limiter: total rate across all workers.
-                        app.current_scraper.fetcher.limiter.set_rps(app.rps)
-                    return self.send_json({"rps": app.rps})
+                    return self.send_json(app.set_rps(rps))
                 if path == "/api/admin/scraper":
                     action = str(body.get("action", ""))
-                    if action in ("start_latest", "start_backfill", "start_sample"):
+                    if action in ("start_latest", "start_backfill",
+                                  "start_sample", "start_reindex",
+                                  "start_lifecycle"):
                         started = app.trigger_scrape(action.replace("start_", ""))
-                        return self.send_json({"started": started, "mode": app.scraper_mode},
-                                              status=202 if started else 409)
+                        return self.send_json(
+                            {"started": started, "mode": app.scraper_mode,
+                             "lifecycle": dict(app.lifecycle)},
+                            status=202 if started else 409)
+                    if action == "stop_lifecycle":
+                        return self.send_json(
+                            {"stopped": app.stop_lifecycle(),
+                             "lifecycle": dict(app.lifecycle)})
                     if action == "pause":
                         return self.send_json({"paused": app.pause_scrape()})
                     return self.send_json({"error": "unknown action"}, status=400)
@@ -474,13 +731,13 @@ def make_handler(app: App):
 
         # -- pages ---------------------------------------------------------
         def home(self):
-            stats = app.db.stats()
+            stats = app.cached_stats()
             posts = app.cache.latest(30) or app.db.latest_posts(30)
             cards = "".join(post_card(p) for p in posts) or \
                 '<div class="card">No posts indexed yet. Run the scraper: ' \
                 '<code>python3 scraper.py sample</code></div>'
             content = f"""<h1>Latest forum posts</h1>
-{search_form(categories=app.db.categories())}
+{search_form(categories=app.cached_categories())}
 <div class="grid">
 <div class="stat"><b>{stats['posts']:,}</b>posts indexed</div>
 <div class="stat"><b>{stats['topics']:,}</b>topics</div>
@@ -506,7 +763,7 @@ def make_handler(app: App):
             cards = "".join(post_card(p, q) for p in posts) or \
                 '<div class="card">No matching posts in the index yet.</div>'
             content = f"""<h1>Search</h1>
-{search_form(q, author, app.db.categories(), category_id)}
+{search_form(q, author, app.cached_categories(), category_id)}
 {'<h2>Topics</h2>' + topic_cards if topic_cards else ''}
 <h2>Posts</h2>{cards}"""
             self.send_bytes(layout("Search", content))
@@ -528,7 +785,7 @@ def make_handler(app: App):
             self.send_bytes(layout("Topics", content))
 
         def categories_page(self):
-            rows = app.db.categories()
+            rows = app.cached_categories()
             groups: dict[str, list] = {}
             for cat in rows:
                 groups.setdefault(cat.get("group_name") or "Forums", []).append(cat)
@@ -580,7 +837,7 @@ def make_handler(app: App):
                 f'by <a href="/search?author={quote(str(p.get("author") or ""))}">{esc(p.get("author"))}</a>'
                 f' · {esc(p.get("created_at"))} · '
                 f'<a href="https://scratch.mit.edu/discuss/post/{p["id"]}/">original ↗</a></div>'
-                f'<div class="body">{esc(p.get("body_text"))}</div></article>'
+                f'<div class="body">{post_body_html(p)}</div></article>'
                 for p in posts) or \
                 '<div class="card">No posts from this topic indexed yet.</div>'
             pager = ""
@@ -594,8 +851,21 @@ def make_handler(app: App):
 {cards}<p>{pager}</p>"""
             self.send_bytes(layout(title, content))
 
+        def post_page(self, post_id: int):
+            # Cache/DB only — never redirect to or fetch live Scratch.
+            post = app.cache.get_post(post_id) or app.db.post(post_id)
+            if not post:
+                return self.send_bytes(layout(
+                    "Not indexed yet",
+                    "<h1>Post not indexed yet</h1><div class='card'>"
+                    "It will appear here once the scraper reaches it. "
+                    "This site only serves its cache/database.</div>"),
+                    status=404)
+            self.send_bytes(layout(f"Post {post_id}",
+                                   f"<h1>Post #{post_id}</h1>{post_card(post)}"))
+
         def stats_page(self):
-            stats = app.db.stats()
+            stats = app.cached_stats()
             last = stats.get("last_run") or {}
             content = f"""<h1>Index stats</h1><div class="grid">
 <div class="stat"><b>{stats['posts']:,}</b>posts indexed</div>
