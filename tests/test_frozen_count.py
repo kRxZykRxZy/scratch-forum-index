@@ -10,12 +10,16 @@ indexed topics; duplicate post upserts are cheap no-ops."""
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from forum_index.cache import LatestPostsCache
 from forum_index.config import Config
 from forum_index.db import Database
+from forum_index.web import App, serve
 
 
 def make_db(tmp):
@@ -96,6 +100,24 @@ class FrozenCountTests(unittest.TestCase):
             edited_at="2026-12-13 11:00:00")])
         self.db.flush_buffer()
         self.assertEqual(self.db.post(1)["body_text"], "changed")
+    def test_posts_count_plain_text_endpoint(self):
+        self.db.upsert_posts([post(i) for i in range(1, 4)])
+        self.db.flush_buffer()
+        self.db.refresh_posts_count()
+        app = App(self.db, LatestPostsCache(100_000_000))
+        server = serve(app, "127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        try:
+            port = server.server_address[1]
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/posts-count",
+                    timeout=10) as resp:
+                self.assertIn("text/plain",
+                              resp.headers["Content-Type"])
+                self.assertEqual(resp.read().decode(), "3")
+        finally:
+            server.shutdown()
 
 
 if __name__ == "__main__":

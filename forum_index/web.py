@@ -875,6 +875,17 @@ def make_handler(app: App):
                     if not self.is_admin():
                         return self.send_json({"error": "unauthorised"}, status=401)
                     return self.send_json(app.admin_stats())
+                if path == "/api/posts-count":
+                    # Plain-text live count for phone notifications /
+                    # widgets: just the number, cached all-accounts
+                    # total refreshed in the background every 15s.
+                    total = 0
+                    if hasattr(app.db, "posts_count_status"):
+                        total = app.db.posts_count_status(
+                            ).get("total") or 0
+                    return self.send_bytes(
+                        str(int(total)).encode(),
+                        "text/plain; charset=utf-8")
                 if path == "/api/stats":
                     stats = app.cached_stats()
                     stats["lifecycle"] = {
