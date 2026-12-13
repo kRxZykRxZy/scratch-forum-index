@@ -226,7 +226,7 @@ class Fetcher:
                 last_error = exc
                 if attempt == retries:
                     raise
-                time.sleep(min(30, 2 ** attempt * 2))
+                time.sleep(0.2 * (attempt + 1))  # transient: do not stall workers
         raise RuntimeError(f"fetch failed {url}: {last_error}")
 
 
