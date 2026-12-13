@@ -204,6 +204,7 @@ API service URL at build time (API sends CORS headers).
 | Route | What |
 |---|---|
 | `/api/latest`, `/api/search`, `/api/topics`, `/api/trending`, `/api/categories`, `/api/stats` | Public JSON (search supports `q`, `author`, `category`, `limit`, `offset`) |
+| `/api/posts-count`, `/api/posts-per-second` | Plain text only, just the number: all-accounts posts indexed total, and indexed posts/sec (count delta over a rolling 60s window) — for phone notifications/widgets |
 | `/api/topic/{id}`, `/api/post/{id}`, `/api/category/{id}` | Direct ID lookup (404 + Scratch URL if not indexed) |
 | `/health` | UptimeRobot ping target |
 | `POST /api/admin/login` | Admin login (password from `ADMIN_PASSWORD` env only) → HMAC session token |

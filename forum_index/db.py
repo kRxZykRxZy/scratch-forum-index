@@ -445,6 +445,9 @@ class Database:
         self._posts_count_stale = True
         self._posts_count_stop = threading.Event()
         self._posts_count_thread: threading.Thread | None = None
+        # (monotonic, total) samples from successful count refreshes,
+        # for the rolling posts/sec rate (/api/posts-per-second).
+        self._posts_count_samples: list[tuple[float, int]] = []
         # --- write buffer (see module docstring) ---
         # getattr default 0 keeps old Config-like test doubles on the
         # immediate-write behaviour they were written against; the real
@@ -728,7 +731,73 @@ class Database:
                     self._posts_count_updated_at = now
                     self._posts_count_updated_monotonic = \
                         time.monotonic()
+                    if not errors:
+                        # Clean all-accounts total: sample it for
+                        # the rolling posts/sec rate. A partial
+                        # total (some account failed) would fake a
+                        # drop/spike, so it is never sampled.
+                        self._record_posts_count_sample(
+                            self._posts_count_updated_monotonic,
+                            self._posts_count_total)
         return self.posts_count_status()
+
+    # Rolling window for the indexed posts/sec rate.
+    POSTS_PER_SECOND_WINDOW = 60.0
+
+    def _record_posts_count_sample(
+            self, at: float, total: int) -> None:
+        """Append a (time, total) sample. Caller holds the lock.
+
+        A decreasing total (DB emptied, account switch) resets the
+        history so the rate never goes negative or spikes."""
+        samples = self._posts_count_samples
+        if samples and total < samples[-1][1]:
+            samples.clear()
+        if samples and at <= samples[-1][0]:
+            samples[-1] = (samples[-1][0], total)
+        else:
+            samples.append((at, total))
+        # Keep the window plus one boundary sample before it (for
+        # interpolation), capped so a fast refresh cannot grow RAM.
+        cutoff = at - self.POSTS_PER_SECOND_WINDOW
+        while len(samples) > 2 and samples[1][0] <= cutoff:
+            samples.pop(0)
+        del samples[:-1000]
+
+    def posts_per_second(
+            self, window: float = POSTS_PER_SECOND_WINDOW,
+            now: float | None = None) -> float | None:
+        """Indexed posts/sec: count delta over a rolling window.
+
+        Uses the cached all-accounts samples (refreshed every
+        POSTS_COUNT_REFRESH_SECONDS, default 15s), interpolating
+        the count at the window start. Returns None until two
+        samples span at least a second (e.g. just after boot);
+        callers fall back to 0 / measured scrape rate."""
+        now = time.monotonic() if now is None else now
+        with self._posts_count_lock:
+            samples = list(self._posts_count_samples)
+        if len(samples) < 2:
+            return None
+        latest_at, latest_total = samples[-1]
+        # Latest sample too old: indexing/counting has stalled.
+        if now - latest_at > max(
+                30.0, 2 * self.posts_count_refresh_seconds):
+            return 0.0
+        start = latest_at - window
+        if samples[0][0] >= start:
+            base_at, base_total = samples[0]
+        else:
+            base_at, base_total = start, float(latest_total)
+            for (t0, c0), (t1, c1) in zip(samples, samples[1:]):
+                if t0 <= start <= t1:
+                    base_total = c0 if t1 == t0 else \
+                        c0 + (c1 - c0) * (start - t0) / (t1 - t0)
+                    break
+        span = latest_at - base_at
+        if span < 1.0:
+            return None
+        return max(0.0, (latest_total - base_total) / span)
 
     def posts_count_status(
             self, refresh_if_missing: bool = False) -> dict:
@@ -769,6 +838,7 @@ class Database:
             "stale": stale,
             "error": error,
             "refresh_seconds": self.posts_count_refresh_seconds,
+            "posts_per_second": self.posts_per_second(),
         }
 
     @staticmethod

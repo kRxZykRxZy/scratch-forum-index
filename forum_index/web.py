@@ -310,6 +310,7 @@ class App:
             cached["posts_count_error"] = count["error"]
             cached["posts_count_refresh_seconds"] = \
                 count["refresh_seconds"]
+            cached["posts_per_second"] = count.get("posts_per_second")
         return cached
 
     def cached_categories(self, force: bool = False) -> list:
@@ -885,6 +886,19 @@ def make_handler(app: App):
                             ).get("total") or 0
                     return self.send_bytes(
                         str(int(total)).encode(),
+                        "text/plain; charset=utf-8")
+                if path == "/api/posts-per-second":
+                    # Plain-text indexed posts/sec for phone
+                    # notifications / widgets: just the number,
+                    # count delta over a rolling 60s window from
+                    # the cached all-accounts samples. 0 until two
+                    # samples exist (~15s after boot).
+                    rate = None
+                    if hasattr(app.db, "posts_per_second"):
+                        rate = app.db.posts_per_second()
+                    text = f"{rate or 0.0:.2f}".rstrip("0").rstrip(".")
+                    return self.send_bytes(
+                        (text or "0").encode(),
                         "text/plain; charset=utf-8")
                 if path == "/api/stats":
                     stats = app.cached_stats()
