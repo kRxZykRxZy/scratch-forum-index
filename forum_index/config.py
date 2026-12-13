@@ -1,0 +1,72 @@
+"""Configuration from environment variables. No secrets in code."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+@dataclass
+class Config:
+    host: str = os.environ.get("HOST", "0.0.0.0")
+    port: int = _int("PORT", 8000)
+
+    # Turso / libSQL. If both are set, Turso is used; otherwise local SQLite.
+    turso_url: str = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    turso_token: str = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+    database_path: str = os.environ.get("DATABASE_PATH", "data/forum-index.db")
+
+    # Latest-posts in-memory cache (hard-capped, RAM-safe on Render free).
+    cache_size: int = max(100, min(_int("CACHE_SIZE", 10_000), 10_000))
+    cache_body_chars: int = _int("CACHE_BODY_CHARS", 2_000)
+
+    # Scraper politeness: clamped to 0.2..10 requests/second TOTAL across
+    # all fetch workers (one shared rate limiter, see scraper.RateLimiter).
+    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 5.0), 10.0))
+    # Parallel fetch workers. They overlap network/parse/write latency;
+    # they do NOT raise the request rate above SCRAPE_RPS. 8 workers can
+    # saturate 10 req/s even at ~800 ms page latency. Clamped for the
+    # 512 MB / 0.1 CPU Render free tier.
+    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 8), 32))
+    # Concurrent Turso write pipelines (libSQL supports concurrent
+    # writes). A global semaphore in db.Database caps in-flight Turso
+    # pipelines at this number no matter how many writer threads run.
+    # Local SQLite is single-writer, so it effectively uses 1.
+    write_concurrency: int = max(1, min(_int("WRITE_CONCURRENCY", 4), 16))
+    # Rows per multi-row upsert statement (50 posts x 9 cols = 450 bind
+    # params, safely under SQLite/libSQL limits).
+    write_batch_rows: int = max(1, min(_int("WRITE_BATCH_ROWS", 50), 100))
+    # Bounded fetch->write queue: when full, fetch workers block instead
+    # of accumulating parsed pages in RAM (backpressure).
+    scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
+    scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)
+    scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
+    # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
+    scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()
+    # Admin panel password (env only, never in code/README). Unset = admin disabled.
+    admin_password: str = os.environ.get("ADMIN_PASSWORD", "")
+    admin_session_secret: str = os.environ.get("ADMIN_SESSION_SECRET", "").strip()
+    user_agent: str = os.environ.get(
+        "SCRAPER_USER_AGENT",
+        "ScratchForumIndex/1.0 (+https://scratch.mit.edu/discuss/; polite indexer)",
+    )
+
+    @property
+    def using_turso(self) -> bool:
+        return bool(self.turso_url and self.turso_token)
+
+
+CONFIG = Config()

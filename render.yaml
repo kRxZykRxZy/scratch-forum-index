@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: scratch-forum-index
+    runtime: python
+    plan: free
+    buildCommand: "cd frontend && npm install && npm run build"
+    startCommand: python3 app.py
+    healthCheckPath: /health
+    envVars:
+      - key: TURSO_DATABASE_URL
+        sync: false        # set in Render dashboard
+      - key: TURSO_AUTH_TOKEN
+        sync: false        # set in Render dashboard (secret)
+      - key: SCRAPE_ON_START
+        value: "1"
+      - key: SCRAPE_INTERVAL_MINUTES
+        value: "30"
+      - key: SCRAPE_RPS
+        value: "5"
+      - key: SCRAPE_WORKERS
+        value: "8"
+      - key: WRITE_CONCURRENCY
+        value: "4"
+      - key: SCRAPE_QUEUE_SIZE
+        value: "32"
+      - key: ADMIN_PASSWORD
+        sync: false        # set in Render dashboard (secret, never commit)
+      - key: CACHE_SIZE
+        value: "10000"

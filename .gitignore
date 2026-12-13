@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+data/*.db
+data/*.db-wal
+data/*.db-shm
+frontend/node_modules/
+frontend/dist/
+.env.*
+!.env.example

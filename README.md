@@ -1,0 +1,195 @@
+# Scratch Forum Index
+
+A searchable index of the public [Scratch discussion forums](https://scratch.mit.edu/discuss/):
+a polite scraper (categories → topics → posts), Turso (libSQL) storage with a
+local SQLite fallback, an in-memory cache of the **latest 10,000 posts**, and a
+clean dark website for browsing/searching.
+
+**Zero third-party dependencies** — Python 3.10+ standard library only. That
+keeps it tiny enough for Render's free tier (512 MB RAM, 0.1 CPU). Turso is
+spoken to over its SQL-over-HTTP pipeline endpoint, so no SDK is needed.
+
+## Run locally
+
+```bash
+cd scratch-forum-index
+python3 scraper.py sample     # tiny polite test scrape into data/forum-index.db
+python3 app.py                # http://localhost:8000
+```
+
+No Turso env vars set = local SQLite file at `data/forum-index.db`.
+
+## Scraper
+
+```bash
+python3 scraper.py sample                          # categories + 1 category + 3 topics
+python3 scraper.py latest                          # refresh newest posts in every category
+python3 scraper.py latest --topics 25 --category 7 # one category, more topics
+python3 scraper.py backfill                        # full resumable crawl
+python3 scraper.py backfill --max-category-pages 2 # partial backfill (testing)
+python3 scraper.py reset-cursors                   # forget backfill checkpoints
+python3 scraper.py stats
+```
+
+- **Latest-first:** topic lists are sorted by last activity; `latest` mode
+  refreshes the newest topics per category and each topic's last page.
+- **Parallel, but rate-limited in total:** `SCRAPE_WORKERS` fetch threads
+  (default 8) share ONE rate limiter, so requests to Scratch never exceed
+  `SCRAPE_RPS` (default 5, hard max 10) in total — workers only overlap
+  network/parse/write latency so the allowed rate is actually saturated.
+  Exponential backoff on 429/5xx honouring `Retry-After` (a 429 pauses
+  every worker), identifying User-Agent.
+- **Concurrent Turso writes:** parsed pages flow through a bounded queue
+  (`SCRAPE_QUEUE_SIZE`, default 32 — full queue blocks fetchers, so RAM
+  stays bounded) to `WRITE_CONCURRENCY` writer threads (default 4) issuing
+  multi-row upserts (`WRITE_BATCH_ROWS`, default 50) as concurrent libSQL
+  pipelines. A global semaphore caps in-flight Turso pipelines at
+  `WRITE_CONCURRENCY` across all threads. Local SQLite is single-writer
+  and automatically collapses to one writer.
+- **Resumable:** backfill checkpoints category-page and topic-page cursors in
+  the `scrape_state` table after every page. Kill it any time; re-running
+  continues where it stopped.
+- **Dedupe:** everything upserts by primary key (category/topic/post ID).
+- **RAM-safe:** at most ~2x workers pages in flight plus a bounded write
+  queue of parsed pages; checkpoints advance only after the writes they
+  cover succeed, and topic cursors track the contiguous completed page
+  prefix so out-of-order completion cannot skip pages.
+
+### How big is a full backfill?
+
+Measured from the live forum index (2026-12-13): **39 categories,
+752,542 topics, 8,160,969 posts**. Because most topics are short, a full
+crawl is roughly **0.9–1.1 million page requests** (topic lists + at least one
+page per topic). At 5 req/s that's **~50–60 hours** of crawling; at 10 req/s,
+half that. Parallel workers/writers do not change that maths — the request
+rate is the ceiling — they just make sure fetch+parse+Turso-write latency
+never leaves the allowed rate unused (the old single-threaded loop lost
+time on every Turso round-trip). Run `latest` mode on a schedule to stay current, and let
+`backfill` grind through history in the background — it resumes safely.
+
+Storage: post text + indexes for 8.16M posts may exceed Turso's free 5 GB
+depending on average post length. Watch usage in the Turso dashboard; if it
+fills up, index fewer categories or trim stored body text.
+
+## Latest-10,000-posts cache
+
+On startup the app loads the newest 10,000 posts from the DB into memory
+(bodies truncated to `CACHE_BODY_CHARS`, default 2,000 chars, so the cache is
+~20 MB worst case). The home feed, `/api/latest`, and search are served from
+the cache first; freshly scraped posts are merged in and the oldest evicted.
+Full text always stays in the database.
+
+## Website (React + Vite, HeroUI + shadcn-style, Tailwind)
+
+Production frontend in `frontend/` — dark, responsive, **no login** for the
+public site. Homepage hero + keyword search (posts/topics, author/category
+filters) + **forum ID lookup** (topic/post/category ID) + public stats
+(posts/topics/categories indexed, latest post time, cache size) + latest feed.
+Pages: `/`, `/search`, `/categories`, `/category/{id}`, `/topic/{id}`,
+`/post/{id}`, `/stats`, plus password-protected `/admin`.
+
+```bash
+cd frontend && npm install && npm run build   # -> frontend/dist
+cd .. && python3 app.py                        # serves dist + API on :8000
+# dev: npm run dev  (Vite proxies /api to localhost:8000)
+```
+
+`app.py` serves `frontend/dist` when present (SPA fallback for client
+routes); the old stdlib UI remains at `/classic`. Alternatively deploy
+`frontend/dist` as a Render **Static Site** and set `VITE_API_BASE` to the
+API service URL at build time (API sends CORS headers).
+
+| Route | What |
+|---|---|
+| `/api/latest`, `/api/search`, `/api/topics`, `/api/categories`, `/api/stats` | Public JSON (search supports `q`, `author`, `category`, `limit`, `offset`) |
+| `/api/topic/{id}`, `/api/post/{id}`, `/api/category/{id}` | Direct ID lookup (404 + Scratch URL if not indexed) |
+| `/health` | UptimeRobot ping target |
+| `POST /api/admin/login` | Admin login (password from `ADMIN_PASSWORD` env only) → HMAC session token |
+| `/api/admin/stats`, `/api/admin/config`, `/api/admin/scraper`, `/api/admin/cache/refresh` | Admin-only: all stats, change req/s, start latest/backfill, pause, cache/DB stats |
+| `POST /admin/scrape` | Legacy trigger (header `X-Scrape-Token`, needs `SCRAPE_TOKEN` env) |
+
+### Admin panel
+
+`/admin` — log in with the password set in the **`ADMIN_PASSWORD`**
+environment variable (never commit it; `.env.example` only has a placeholder).
+Change scraper req/s live, start latest/backfill, pause, view DB/cache/scraper
+stats and recent runs. Sessions are HMAC-signed tokens (12h), stored in
+sessionStorage; login attempts are rate-limited.
+
+## Turso setup (free, no credit card)
+
+1. Sign up at <https://turso.tech> (GitHub login works, no card for free tier).
+2. Create a database (dashboard or CLI: `turso db create scratch-forum-index`).
+3. Get the URL: `turso db show scratch-forum-index --url`
+   (looks like `libsql://scratch-forum-index-<org>.turso.io`).
+4. Create a token: `turso db tokens create scratch-forum-index`.
+5. Set env vars wherever the app/scraper runs:
+
+```bash
+export TURSO_DATABASE_URL="libsql://scratch-forum-index-<org>.turso.io"
+export TURSO_AUTH_TOKEN="<token>"
+python3 scraper.py latest   # now writes to Turso; schema auto-created
+python3 app.py              # website reads from Turso
+```
+
+Never commit the token. `.env.example` lists every variable.
+
+## Deploy on Render free + UptimeRobot
+
+1. Push this folder to a GitHub repo.
+2. Render → **New → Web Service** → connect the repo.
+   - Runtime: Python 3
+   - Build command: `cd frontend && npm install && npm run build`
+   - Start command: `python3 app.py`  (serves frontend/dist + API)
+   - Instance: **Free**
+   - (Or use the included `render.yaml` blueprint.)
+3. Environment variables on Render:
+   - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
+   - `SCRAPE_ON_START=1` — scrape latest posts on boot
+   - `SCRAPE_INTERVAL_MINUTES=30` — keep the index fresh automatically
+   - `SCRAPE_RPS=5`, `SCRAPE_WORKERS=8`, `WRITE_CONCURRENCY=4`
+   - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
+   - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
+4. **UptimeRobot** (free): add an HTTP monitor for
+   `https://<your-service>.onrender.com/health` every 5 minutes. This stops
+   Render free from sleeping after 15 idle minutes, which also keeps the
+   in-memory cache warm and the auto-scrape timer running.
+
+Notes: Render free has no persistent disk, which is exactly why data lives in
+Turso and the cache rebuilds from Turso on every boot. One free service
+running 24/7 fits inside Render's 750 free hours/month.
+
+## Configuration
+
+See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
+`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_SIZE` (max 10000),
+`CACHE_BODY_CHARS`, `SCRAPE_RPS` (max 10, total across workers),
+`SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
+`SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,
+`SCRAPE_INTERVAL_MINUTES`, `SCRAPE_TOKEN`, `SCRAPER_USER_AGENT`, `ADMIN_PASSWORD`.
+
+## Layout
+
+```
+app.py                  website entry point (+ optional auto-scrape)
+scraper.py              scraper CLI
+forum_index/
+  config.py             env configuration
+  db.py                 Turso HTTP client + SQLite fallback, schema, queries
+  parser.py             forum HTML parsers (categories/topics/posts, dates)
+  scraper.py            parallel fetch + concurrent-write crawler
+  cache.py              latest-10,000-posts in-memory cache
+  web.py                dark UI + JSON API (stdlib http.server)
+frontend/               React+Vite+HeroUI/shadcn-style+Tailwind website (dist served by app.py)
+tests/                  parser/db/cache + concurrency unit tests
+data/forum-index.db     local SQLite (created on first run, gitignored)
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Unofficial project. Only public forum pages are indexed, at a polite rate,
+with links back to the original posts.

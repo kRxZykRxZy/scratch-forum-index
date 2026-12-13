@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html { scroll-behavior: smooth; }
+body { background:#070a12; color:#e6ebf5; font-family:Inter,ui-sans-system,system-ui,sans-serif; }
+::selection { background:rgba(77,163,255,.35); }
+mark { background:rgba(255,184,77,.28); color:#ffe9a8; border-radius:3px; padding:0 1px; }
+.hero-bg {
+  background:
+    radial-gradient(900px 420px at 15% -10%, rgba(77,163,255,.22), transparent 60%),
+    radial-gradient(800px 400px at 90% 0%, rgba(255,184,77,.13), transparent 55%),
+    linear-gradient(180deg,#0a0f1c,#070a12);
+}
+.glass { background:rgba(16,22,37,.72); backdrop-filter:blur(14px); }
+.post-body { white-space:pre-wrap; word-break:break-word; }
+.scrollbar-thin::-webkit-scrollbar{width:6px;height:6px}
+.scrollbar-thin::-webkit-scrollbar-thumb{background:#2a3752;border-radius:99px}
+@keyframes fadeUp { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
+.fade-up { animation:fadeUp .35s ease both; }
