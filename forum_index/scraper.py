@@ -13,7 +13,7 @@ Speed design (Turso concurrent writes):
   * SCRAPE_WORKERS fetch threads (default 8) overlap network latency,
     HTML parsing and write latency. They share ONE RateLimiter, so the
     total request rate to Scratch never exceeds SCRAPE_RPS (default 10,
-    hard max 10) no matter how many workers run. Retries also consume
+    admin max 50; default 10) no matter how many workers run. Retries also consume
     rate slots, and a 429 pauses every worker for Retry-After.
   * Parsed pages go through a bounded write queue
     (SCRAPE_QUEUE_SIZE, default 32) to WRITE_CONCURRENCY writer
@@ -60,7 +60,7 @@ POSTS_PER_PAGE = 20  # Scratch forum pagination
 
 
 def _clamp_rps(rps: float) -> float:
-    return max(0.2, min(float(rps), 10.0))
+    return max(0.2, min(float(rps), 50.0))
 
 
 class RateLimiter:
@@ -282,7 +282,7 @@ class Scraper:
                                CONFIG.user_agent)
         self.workers = max(1, min(
             workers if workers is not None
-            else getattr(CONFIG, "scrape_workers", 8), 32))
+            else getattr(CONFIG, "scrape_workers", 32), 128))
         wanted_writers = max(1, min(
             write_concurrency if write_concurrency is not None
             else getattr(CONFIG, "write_concurrency", 4), 16))
@@ -339,11 +339,17 @@ class Scraper:
         memory. After stop(), no new tasks start; in-flight ones drain.
         """
         iterator = iter(items)
-        max_inflight = max(1, self.workers * 2)
+        # Fetch latency (~0.5-1s/page) is the bottleneck, not the
+        # limiter: with 4 workers the ceiling was ~5 req/s however
+        # high SCRAPE_RPS was set. Size the pool for the configured
+        # rate (2.5 workers per req/s) so measured reaches configured.
+        effective_workers = max(1, min(128, max(
+            self.workers, math.ceil(self.fetcher.limiter.rps * 2.5) + 4)))
+        max_inflight = max(1, effective_workers * 2)
         inflight: dict[concurrent.futures.Future, object] = {}
         exhausted = False
         with concurrent.futures.ThreadPoolExecutor(
-                max_workers=self.workers,
+                max_workers=effective_workers,
                 thread_name_prefix="scrape-fetch") as pool:
             while inflight or not exhausted:
                 while not exhausted and not self._stop.is_set() \

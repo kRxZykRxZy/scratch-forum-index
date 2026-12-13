@@ -40,12 +40,12 @@ class Config:
 
     # Scraper politeness: clamped to 0.2..10 requests/second TOTAL across
     # all fetch workers (one shared rate limiter, see scraper.RateLimiter).
-    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 10.0), 10.0))
+    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 10.0), 50.0))
     # Parallel fetch workers. They overlap network/parse/write latency;
     # they do NOT raise the request rate above SCRAPE_RPS. 8 workers can
     # saturate 10 req/s even at ~800 ms page latency. Clamped for the
     # 512 MB / 0.1 CPU Render free tier.
-    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 8), 32))
+    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 32), 128))
     # Concurrent Turso write pipelines (libSQL supports concurrent
     # writes). A global semaphore in db.Database caps in-flight Turso
     # pipelines at this number no matter how many writer threads run.

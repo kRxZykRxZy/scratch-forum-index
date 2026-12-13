@@ -24,7 +24,7 @@ services:
       - key: SCRAPE_RPS
         value: "10"
       - key: SCRAPE_WORKERS
-        value: "4"  # 0.1 CPU free tier: fewer workers = site stays fast
+        value: "32"  # fetch latency bound: 4 workers capped ~5 req/s; threads mostly wait on network
       - key: WRITE_CONCURRENCY
         value: "4"
       - key: DB_FLUSH_SECONDS
@@ -34,7 +34,7 @@ services:
       - key: DB_BUFFER_MAX_BYTES
         value: "67108864"
       - key: SCRAPE_QUEUE_SIZE
-        value: "32"
+        value: "128"
       - key: ADMIN_PASSWORD
         sync: false        # set in Render dashboard (secret, never commit)
       - key: CACHE_MB

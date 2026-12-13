@@ -590,7 +590,7 @@ function AdminPage() {
   // once, then confirm with the server's response (which carries
   // the effective + persisted state).
   const applyRps = async (value) => {
-    const v = Math.max(0.2, Math.min(10, Number(value)))
+    const v = Math.max(0.2, Math.min(50, Number(value)))
     if (!Number.isFinite(v)) { setError('Enter a number between 0.2 and 10'); return }
     setRpsDraft(null); setRpsInput('')
     setStats((s) => (s ? { ...s, rps: v, rps_configured: v } : s))
@@ -641,7 +641,7 @@ function AdminPage() {
             <h2 className="flex items-center gap-2 font-bold"><Gauge size={18} className="text-primary" /> Scraper rate</h2>
             <p className="mt-1 text-sm text-slate-400">Requests per second (polite cap 10). Applies immediately to the running scraper and is saved across restarts.</p>
             <div className="mt-5 flex items-center gap-4">
-              <Slider aria-label="Requests per second" minValue={0.2} maxValue={10} step={0.2}
+              <Slider aria-label="Requests per second" minValue={0.2} maxValue={50} step={0.2}
                 value={rpsDraft ?? s.rps ?? 10} className="flex-1"
                 onChange={(v) => setRpsDraft(Array.isArray(v) ? v[0] : v)}
                 onChangeEnd={(v) => applyRps(Array.isArray(v) ? v[0] : v)} />
@@ -650,16 +650,17 @@ function AdminPage() {
             <form className="mt-4 flex flex-wrap items-center gap-2"
               onSubmit={(e) => { e.preventDefault(); applyRps(rpsInput === '' ? s.rps : rpsInput) }}>
               <Input aria-label="Requests per second value" type="number" inputMode="decimal"
-                min={0.2} max={10} step={0.2} className="w-36"
+                min={0.2} max={50} step={0.2} className="w-36"
                 placeholder={Number(s.rps ?? 10).toFixed(1)}
                 value={rpsInput} onValueChange={setRpsInput} />
               <Button color="primary" type="submit" isLoading={busy === 'rps'} className="font-semibold">Apply req/s</Button>
-              {[1, 2, 5, 10].map((v) => (
+              {[1, 5, 10, 20, 50].map((v) => (
                 <Button key={v} variant="flat" isDisabled={busy === 'rps'}
                   onPress={() => applyRps(v)}>{v} req/s</Button>
               ))}
             </form>
             <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-400">
+              <p className="w-full text-xs text-warning-500">Above 10 req/s Scratch may rate-limit (429) — backoff still protects, but measured rate may drop.</p>
               <Chip size="sm" variant="flat">effective {Number(s.rps ?? 10).toFixed(1)} req/s{s.rps_source ? ` (${s.rps_source === 'admin' ? 'admin setting' : 'default'})` : ''}</Chip>
               <Chip size="sm" color={s.scraping ? 'success' : 'default'} variant="flat">
                 measured {Number(s.rps_measured ?? 0).toFixed(1)} req/s (10s)</Chip>

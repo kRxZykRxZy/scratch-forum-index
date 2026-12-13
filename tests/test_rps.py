@@ -118,7 +118,7 @@ class AdminRpsPersistenceTests(unittest.TestCase):
 
     def test_set_rps_clamps_to_polite_cap(self):
         app = App(self.db, self.cache)
-        self.assertEqual(app.set_rps(100)["rps"], 10.0)
+        self.assertEqual(app.set_rps(100)["rps"], 50.0)
         self.assertEqual(app.set_rps(0)["rps"], 0.2)
         self.assertEqual(self.db.get_state("admin_rps"), "0.2")
 

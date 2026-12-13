@@ -35,7 +35,7 @@ python3 scraper.py stats
   refreshes the newest topics per category and each topic's last page.
 - **Parallel, but rate-limited in total:** `SCRAPE_WORKERS` fetch threads
   (default 8) share ONE rate limiter, so requests to Scratch never exceed
-  `SCRAPE_RPS` (default 10, hard max 10) in total — workers only overlap
+  `SCRAPE_RPS` (default 10, admin max 50, default 10) in total — workers only overlap
   network/parse/write latency so the allowed rate is actually saturated.
   Exponential backoff on 429/5xx honouring `Retry-After` (a 429 pauses
   every worker), identifying User-Agent.
@@ -233,7 +233,7 @@ Never commit the token. `.env.example` lists every variable.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=4` (0.1 CPU free tier), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`
+   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -249,7 +249,7 @@ running 24/7 fits inside Render's 750 free hours/month.
 
 See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_MB` (default 100, byte budget only — no post-count cap),
-`CACHE_BODY_CHARS`, `SCRAPE_RPS` (max 10, total across workers),
+`CACHE_BODY_CHARS`, `SCRAPE_RPS` (default 10, admin max 50, total across workers),
 `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
 `DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,
 `DB_FLUSH_SLICE_ROWS`, `WRITE_PIPELINE_MAX_BYTES`,

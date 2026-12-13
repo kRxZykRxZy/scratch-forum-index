@@ -285,9 +285,9 @@ def _typed_arg(value: Any) -> dict:
     if value is None:
         return {"type": "null"}
     if isinstance(value, bool):
-        return {"type": "integer", "value": str(int(value))}
+        return {"type": "integer", "value": str(max(-2**63, min(int(value), 2**63 - 1)))}
     if isinstance(value, int):
-        return {"type": "integer", "value": str(value)}
+        return {"type": "integer", "value": str(max(-2**63, min(value, 2**63 - 1)))}
     if isinstance(value, float):
         return {"type": "float", "value": repr(value)}
     return {"type": "text", "value": str(value)}

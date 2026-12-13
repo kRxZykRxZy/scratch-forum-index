@@ -115,7 +115,7 @@ class App:
             if db.get_state("admin_rps_version", "") == "2":
                 saved = db.get_state("admin_rps", "")
                 if saved:
-                    self.rps = max(0.2, min(float(saved), 10.0))
+                    self.rps = max(0.2, min(float(saved), 50.0))
                     self.rps_source = "admin"
         except Exception:
             pass
@@ -147,7 +147,7 @@ class App:
         scraper/lifecycle phase is constructed with. Persisted to
         scrape_state so it survives restarts/redeploys.
         """
-        self.rps = max(0.2, min(float(rps), 10.0))
+        self.rps = max(0.2, min(float(rps), 50.0))
         self.rps_source = "admin"
         if self.current_scraper is not None:
             self.current_scraper.fetcher.limiter.set_rps(self.rps)
@@ -479,7 +479,7 @@ class App:
         stats.update({
             **self.cache.stats(),
             **self.rps_status(),
-            "scrape_workers": getattr(CONFIG, "scrape_workers", 8),
+            "scrape_workers": getattr(CONFIG, "scrape_workers", 32),
             "write_concurrency": getattr(
                 self.db, "effective_write_concurrency",
                 getattr(CONFIG, "write_concurrency", 4)),

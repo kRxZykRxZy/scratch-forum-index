@@ -69,7 +69,7 @@ class RateLimiterTests(unittest.TestCase):
     def test_set_rps_and_pause(self):
         limiter = RateLimiter(5)
         limiter.set_rps(100)  # clamped to hard max 10
-        self.assertEqual(limiter.rps, 10)
+        self.assertEqual(limiter.rps, 50)
         limiter.pause(0.3)
         started = time.monotonic()
         limiter.wait()
