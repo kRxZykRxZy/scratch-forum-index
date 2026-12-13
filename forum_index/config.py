@@ -51,14 +51,21 @@ class Config:
     # pipelines at this number no matter how many writer threads run.
     # Local SQLite is single-writer, so it effectively uses 1.
     write_concurrency: int = max(1, min(_int("WRITE_CONCURRENCY", 4), 16))
-    # Rows per multi-row upsert statement (50 posts x 9 cols = 450 bind
-    # params, safely under SQLite/libSQL limits).
+    # Rows per multi-row upsert statement (50 posts x 10 cols = 500
+    # bind params, safely under SQLite/libSQL limits).
     write_batch_rows: int = max(1, min(_int("WRITE_BATCH_ROWS", 50), 100))
+    # Estimated-byte cap per Turso pipeline (also capped at 25
+    # statements / 3,000 bind args in db.py). 25 statements x 50 post
+    # rows = 1,250 rows/pipeline timed out live; 128 KiB keeps a
+    # pipeline to roughly 100-300 posts. Failed pipelines split and
+    # retry smaller; committed chunks are never re-sent.
+    write_pipeline_max_bytes: int = max(
+        16_384, min(_int("WRITE_PIPELINE_MAX_BYTES", 131_072), 1_048_576))
     # Bounded fetch->write queue: when full, fetch workers block instead
     # of accumulating parsed pages in RAM (backpressure).
     scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
     # Scraped categories/topics/posts (and scrape_state checkpoints) are
-    # buffered in memory and flushed to Turso/SQLite in one batch every
+    # buffered in memory and flushed to Turso/SQLite in slices every
     # DB_FLUSH_SECONDS (default 60) instead of writing every page as it
     # arrives. The latest-posts cache still updates immediately, so the
     # UI sees new posts at once. 0 = write through immediately.
@@ -73,6 +80,13 @@ class Config:
     db_buffer_max_bytes: int = max(
         1_048_576, min(_int("DB_BUFFER_MAX_BYTES", 67_108_864),
                        536_870_912))
+    # Rows per timer/cap flush slice. A 60s buffer at 10 req/s is
+    # ~12k posts; flushing it as one snapshot monopolised the flush
+    # lock (cap flushes stalled writers/fetchers). Slices of 2,000
+    # drain back-to-back ~1s apart; admin/pause/shutdown still drain
+    # everything at once.
+    db_flush_slice_rows: int = max(
+        100, min(_int("DB_FLUSH_SLICE_ROWS", 2_000), 20_000))
     scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)
     # Lifecycle: backfill everything -> wait -> incremental reindex from
     # the newest end (new topics/posts) -> wait -> loop forever.

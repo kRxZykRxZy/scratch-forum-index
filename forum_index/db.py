@@ -14,17 +14,29 @@ statements (WRITE_BATCH_ROWS rows each), so a 20-post page is ONE
 statement in ONE pipeline instead of 20 statements. Local SQLite is
 single-writer and stays serialised behind a lock.
 
+Pipelines are bounded by statement count, total bind args AND
+estimated bytes (WRITE_PIPELINE_MAX_BYTES), not just statement count:
+25 statements x 50 post rows = 1,250 rows per pipeline timed out
+against Turso at ~88k posts (2026-12-13), and the old all-or-nothing
+flush then merged the whole 60s snapshot back and retried it as one
+giant batch, collapsing the scrape rate. Now a failed pipeline is
+split in half and retried (bounded depth, plus one backoff retry for
+a lone statement), chunks that commit stay committed, and only the
+rows in failed chunks merge back into the buffer for the next flush.
+
 Write buffering: scraped categories/topics/posts and scrape_state
 checkpoints are buffered in memory (deduped by ID, last scrape wins)
-and flushed to the database in one batch every DB_FLUSH_SECONDS
-(default 60) instead of writing every page as it arrives. Flush also
-happens early if the buffer hits its RAM caps (DB_BUFFER_MAX_ROWS /
-DB_BUFFER_MAX_BYTES), on pause/shutdown/admin request, and before any
-direct write (record_run, reset-cursors, schema) so a checkpoint can
-never persist ahead of the rows it covers. The scraper updates the
-latest-posts cache immediately, and reads below merge buffered rows,
-so the UI sees new data at once; only durability lags up to a minute.
-DB_FLUSH_SECONDS=0 disables buffering (write through immediately).
+and flushed to the database every DB_FLUSH_SECONDS (default 60)
+instead of writing every page as it arrives. Timer and RAM-cap
+flushes write one slice (DB_FLUSH_SLICE_ROWS) at a time and schedule
+the next slice promptly, so one flush cannot monopolise the writers;
+a cap flush never blocks a writer behind an in-progress flush.
+Pause/shutdown/admin/direct-write flushes still drain everything.
+Checkpoints only persist once every buffered row they could cover
+has committed. The scraper updates the latest-posts cache
+immediately, and reads below merge buffered rows, so the UI sees new
+data at once; only durability lags. DB_FLUSH_SECONDS=0 disables
+buffering (write through immediately).
 
 Set TURSO_DATABASE_URL (libsql://... or https://...) and
 TURSO_AUTH_TOKEN to use Turso. Leave them unset for a local SQLite
@@ -47,6 +59,48 @@ from typing import Any, Iterable, Sequence
 from .config import CONFIG
 from .searching import (fts_match_expr, is_token_query, like_pattern,
                         matches_query, query_tokens)
+
+# One Turso pipeline is bounded by ALL of: statement count, total bind
+# args (a proxy for row work incl. FTS-trigger/index maintenance:
+# 3,000 args = six 50-row post upserts = 300 posts) and estimated
+# bytes (WRITE_PIPELINE_MAX_BYTES, default 128 KiB). Whichever hits
+# first ends the pipeline; a single oversized statement goes alone.
+_PIPELINE_MAX_STATEMENTS = 25
+_PIPELINE_MAX_ARGS = 3_000
+# A failed multi-statement pipeline splits in half, at most this deep
+# (a 300-post pipeline drills to ~19-post pieces); a lone statement
+# gets one retry after each delay here. Splitting is what rescues a
+# size-related timeout: the halves are small enough to commit.
+_PIPELINE_MAX_SPLIT_DEPTH = 4
+_PIPELINE_RETRY_DELAYS = (0.5,)
+# Circuit breaker: this many pipeline failures with zero successes in
+# one batch means Turso is down, not that chunks are too big -- stop
+# splitting/retrying/starting chunks and fail the batch fast so the
+# flush lock is released and only failed rows retry next flush.
+_PIPELINE_OUTAGE_FAILURES = 8
+
+
+class BatchWriteError(RuntimeError):
+    """Some statements in a batch did not commit.
+
+    ``failed_indices`` are positions in the statement list passed to
+    _batch_direct; every other statement committed. Callers map the
+    indices back to rows/keys so only failed work is retried."""
+
+    def __init__(self, message: str, failed_indices: Sequence[int] = ()):
+        super().__init__(message)
+        self.failed_indices = tuple(failed_indices)
+
+
+class PartialWriteError(RuntimeError):
+    """Some rows/keys in an upsert did not commit; the rest did.
+
+    ``failed_keys`` are the row IDs (or scrape_state keys) to merge
+    back into the write buffer; committed rows are never re-sent."""
+
+    def __init__(self, message: str, failed_keys: Iterable[Any] = ()):
+        super().__init__(message)
+        self.failed_keys = frozenset(failed_keys)
 
 SCHEMA = [
     """
@@ -332,6 +386,13 @@ class Database:
             1, min(int(getattr(config, "write_concurrency", 4) or 4), 16))
         self.write_batch_rows = max(
             1, min(int(getattr(config, "write_batch_rows", 50) or 50), 100))
+        self.write_pipeline_max_bytes = max(
+            16_384, min(int(getattr(config, "write_pipeline_max_bytes",
+                                    131_072) or 131_072), 1_048_576))
+        # Rows per timer/cap flush slice (see flush_buffer).
+        self.flush_slice_rows = max(
+            1, int(getattr(config, "db_flush_slice_rows", 2_000) or 2_000))
+        self._retry_delays = _PIPELINE_RETRY_DELAYS
         # Caps simultaneous Turso pipelines across ALL caller threads
         # (scraper writers + batch chunking + web reads of writes).
         self._pipeline_semaphore = threading.BoundedSemaphore(
@@ -367,7 +428,13 @@ class Database:
         self._last_flush_at = ""
         self._last_flush_reason = ""
         self._last_flush_error = ""
-        self._last_cap_attempt = 0.0
+        # Cap-flush failure backoff: writers do not retry a failing
+        # cap flush until this monotonic time (timer still retries).
+        self._cap_retry_after = 0.0
+        # Past 2x cap a writer may wait this long for the flush lock
+        # (bounded backpressure, never indefinite); at cap it does
+        # not wait at all.
+        self._cap_hard_wait_seconds = 2.0
         self._flush_deadline = time.monotonic() + self.flush_seconds
         self._flush_stop = threading.Event()
         self._flush_wake = threading.Event()
@@ -441,8 +508,11 @@ class Database:
 
     def _buffer_add(self, table: str, rows: Iterable[dict]) -> int:
         """Buffer rows deduped by ID (last scrape wins). Returns the
-        number of distinct IDs accepted. Flushes early, synchronously
-        in the caller (natural backpressure), if a RAM cap is hit."""
+        number of distinct IDs accepted. If a RAM cap is hit, flushes
+        one slice early -- but never blocks behind an in-progress
+        flush (that stalled every writer, filled the write queue and
+        collapsed the fetch rate when a flush timed out); the timer
+        keeps slicing the remainder down."""
         rows = list(rows)
         if not rows:
             return 0
@@ -478,20 +548,25 @@ class Database:
             hard_over = (self._buffered_count_locked()
                          >= self.buffer_max_rows * 2
                          or self._buffer_bytes >= self.buffer_max_bytes * 2)
-        if over_cap:
-            # Throttle cap-flush retries after a failure so a Turso
-            # outage is not hammered by every writer thread; the timer
-            # and explicit flushes still retry. Past 2x cap, failing
-            # loudly beats OOM on the 512 MB free tier.
-            now = time.monotonic()
-            if hard_over or now - self._last_cap_attempt >= min(
-                    5.0, self.flush_seconds):
-                self._last_cap_attempt = now
-                try:
-                    self.flush_buffer(reason="cap")
-                except Exception:
-                    if hard_over:
-                        raise
+        if over_cap and time.monotonic() >= self._cap_retry_after:
+            # One bounded slice, non-blocking at cap: if another
+            # flush holds the lock this returns at once and the
+            # in-progress flush + timer continuation drain the rest.
+            # Past 2x cap, wait briefly for the lock (bounded
+            # backpressure against OOM on the 512 MB free tier) --
+            # but never raise into the writer and never wait
+            # indefinitely: rows stay buffered, the error is in
+            # buffer_stats, and the timer retries the failed slice.
+            try:
+                self.flush_buffer(
+                    reason="cap", max_rows=self.flush_slice_rows,
+                    wait_timeout=(self._cap_hard_wait_seconds
+                                  if hard_over else 0.0))
+            except Exception:
+                # Throttle cap-flush retries after a failure so a
+                # Turso outage is not hammered by every writer.
+                self._cap_retry_after = time.monotonic() + min(
+                    5.0, self.flush_seconds)
         return len(accepted)
 
     def _buffer_add_states(self, states: dict[str, str]) -> None:
@@ -509,74 +584,165 @@ class Database:
                     str(value).encode()) + 64
                 self._buffer_bytes += sizes[key]
 
-    def flush_buffer(self, reason: str = "manual") -> dict:
-        """Write every buffered row/state to the DB in one batch.
+    def flush_buffer(self, reason: str = "manual",
+                     max_rows: int | None = None,
+                     wait_timeout: float | None = None) -> dict:
+        """Write buffered rows/states to the DB, keeping progress.
 
-        Snapshot-swap: rows scraped while a flush is in flight land in
-        a fresh buffer and are never lost or double-written. On
-        failure the snapshot merges back (newer buffered rows win) and
-        the error propagates; the timer retries next interval.
+        max_rows=None (admin/pause/shutdown/direct-write) drains the
+        whole buffer. A sliced flush (timer/cap) takes at most
+        max_rows oldest rows, leaves the rest buffered and schedules
+        the next slice ~1s later, so no single flush monopolises the
+        flush lock or Turso while fetchers keep scraping.
+        wait_timeout bounds waiting for the flush lock (None = wait
+        forever); on timeout this returns current stats at once --
+        the in-progress flush is already draining the buffer.
+
+        Partial failure: tables/chunks that committed stay committed
+        (and count in flush_count/flushed_rows_total); only failed
+        rows merge back (newer buffered rows win) and the first error
+        propagates. Checkpoints are written only when every row in
+        the slice committed AND no rows remain buffered, so a cursor
+        can never persist ahead of the rows it covers. A failed flush
+        retries via the timer in ~10s, not a full interval later.
         Returns buffer stats after the flush."""
         if not self.buffering_enabled:
             return self.buffer_stats()
-        with self._flush_lock:
-            with self._buffer_lock:
-                snapshot = (self._buf_categories, self._buf_topics,
-                            self._buf_posts, self._buf_states,
-                            self._buf_sizes)
-                self._buf_categories, self._buf_topics = {}, {}
-                self._buf_posts, self._buf_states = {}, {}
-                self._buf_sizes = {"categories": {}, "topics": {},
-                                   "posts": {}, "states": {}}
-                self._buffer_bytes = 0
-                self._flushing = True
-            categories, topics, posts, states, _sizes = snapshot
-            rows = (len(categories) + len(topics) + len(posts)
-                    + len(states))
+        if wait_timeout is None:
+            self._flush_lock.acquire()
+        elif not self._flush_lock.acquire(timeout=max(0.0, wait_timeout)):
+            return self.buffer_stats()  # another flush is draining
+        try:
+            return self._flush_locked(reason, max_rows)
+        finally:
+            self._flush_lock.release()
+
+    def _flush_locked(self, reason: str,
+                      max_rows: int | None) -> dict:
+        budget = None if max_rows is None else max(0, int(max_rows))
+        with self._buffer_lock:
+            snapshot: dict[str, dict] = {}
+            for table in ("categories", "topics", "posts"):
+                buffer = self._buffer_table(table)
+                sizes = self._buf_sizes[table]
+                keys = list(buffer)
+                if budget is not None:
+                    keys = keys[:budget]
+                    budget -= len(keys)
+                snapshot[table] = {}
+                for key in keys:
+                    snapshot[table][key] = buffer.pop(key)
+                    self._buffer_bytes -= sizes.pop(key, 0)
+            remaining_rows = (len(self._buf_categories)
+                              + len(self._buf_topics)
+                              + len(self._buf_posts))
+            states: dict[str, str] = {}
+            if remaining_rows == 0:
+                # Slice covers every buffered row: checkpoints may
+                # ride along (up to the remaining slice budget).
+                keys = list(self._buf_states)
+                if budget is not None:
+                    keys = keys[:budget]
+                for key in keys:
+                    states[key] = self._buf_states.pop(key)
+                    self._buffer_bytes -= self._buf_sizes[
+                        "states"].pop(key, 0)
+            self._flushing = True
+        attempted = (sum(len(snap) for snap in snapshot.values())
+                     + len(states))
+        failures: list[tuple[str, dict, BaseException]] = []
+        committed = attempted
+        writers = (("categories", self._write_categories),
+                   ("topics", self._write_topics),
+                   ("posts", self._write_posts))
+        fatal: BaseException | None = None
+        for table, writer in writers:
+            snap = snapshot[table]
+            if not snap:
+                continue
+            if fatal is not None:
+                # Unattempted after a fatal error: merge back whole.
+                failures.append((table, snap, fatal))
+                committed -= len(snap)
+                continue
             try:
-                if categories:
-                    self._write_categories(list(categories.values()))
-                if topics:
-                    self._write_topics(list(topics.values()))
-                if posts:
-                    self._write_posts(list(posts.values()))
-                if states:
-                    self._write_states(states)
+                writer(list(snap.values()))
             except BaseException as exc:
-                with self._buffer_lock:
-                    for table, snap in (("categories", categories),
-                                        ("topics", topics),
-                                        ("posts", posts)):
-                        buffer = self._buffer_table(table)
-                        sizes = self._buf_sizes[table]
-                        for key, row in snap.items():
-                            if key not in buffer:
-                                buffer[key] = row
-                                sizes[key] = self._row_bytes(row)
-                                self._buffer_bytes += sizes[key]
-                    for key, value in states.items():
+                failed = self._failed_keys(exc, snap)
+                failures.append((table, snap, exc))
+                committed -= len(failed)
+                if not isinstance(exc, Exception):
+                    fatal = exc  # KeyboardInterrupt etc: stop here
+        if states and not failures:
+            try:
+                self._write_states(states)
+            except BaseException as exc:
+                failures.append(("states", states, exc))
+                committed -= len(self._failed_keys(exc, states))
+        held_states = states if failures else {}
+        if held_states:
+            # Held, not failed: checkpoints must not persist ahead
+            # of the rows that just failed. Merge back unattempted.
+            committed -= len(held_states)
+        with self._buffer_lock:
+            for table, snap, exc in failures:
+                if table == "states":
+                    keys = self._failed_keys(exc, snap)
+                    for key in keys:
                         if key not in self._buf_states:
-                            self._buf_states[key] = value
+                            self._buf_states[key] = snap[key]
                             size = len(key.encode()) + len(
-                                str(value).encode()) + 64
+                                str(snap[key]).encode()) + 64
                             self._buf_sizes["states"][key] = size
                             self._buffer_bytes += size
-                    self._flushing = False
-                    self._last_flush_error = str(exc)
-                raise
-            with self._buffer_lock:
-                self._flushing = False
+                    continue
+                buffer = self._buffer_table(table)
+                sizes = self._buf_sizes[table]
+                for key in self._failed_keys(exc, snap):
+                    if key not in buffer:
+                        buffer[key] = snap[key]
+                        sizes[key] = self._row_bytes(snap[key])
+                        self._buffer_bytes += sizes[key]
+            for key, value in held_states.items():
+                if key not in self._buf_states:
+                    self._buf_states[key] = value
+                    size = len(key.encode()) + len(
+                        str(value).encode()) + 64
+                    self._buf_sizes["states"][key] = size
+                    self._buffer_bytes += size
+            self._flushing = False
+            if committed > 0 or not failures:
                 self._flush_count += 1
-                self._flushed_rows_total += rows
-                self._last_flush_rows = rows
+                self._flushed_rows_total += committed
+                self._last_flush_rows = committed
                 self._last_flush_at = utcnow()
                 self._last_flush_reason = reason
-                self._last_flush_error = ""
-            # Next timer flush is one interval after this one, however
-            # it was triggered (timer/cap/pause/admin/shutdown).
-            self._flush_deadline = time.monotonic() + self.flush_seconds
-            self._flush_wake.set()
-            return self.buffer_stats()
+            self._last_flush_error = (
+                str(failures[0][2]) if failures else "")
+            remaining = self._buffered_count_locked()
+        now = time.monotonic()
+        if failures:
+            self._flush_deadline = now + min(
+                10.0, max(1.0, self.flush_seconds / 6))
+        elif max_rows is not None and remaining:
+            # Sliced flush with backlog left: next slice promptly.
+            self._flush_deadline = now + min(
+                1.0, max(0.05, self.flush_seconds / 60))
+        else:
+            self._flush_deadline = now + self.flush_seconds
+        self._flush_wake.set()
+        if failures:
+            raise failures[0][2]
+        return self.buffer_stats()
+
+    @staticmethod
+    def _failed_keys(exc: BaseException, snap: dict) -> list:
+        """Snapshot keys that did not commit. A PartialWriteError
+        names them exactly; any other error fails the whole table."""
+        failed = getattr(exc, "failed_keys", None)
+        if failed is None:
+            return list(snap)
+        return [key for key in snap if key in failed]
 
     def _flush_timer(self) -> None:
         while not self._flush_stop.is_set():
@@ -586,15 +752,21 @@ class Database:
             if self._flush_stop.is_set():
                 return
             if time.monotonic() < self._flush_deadline:
-                continue  # woken early by a manual flush; re-time
-            self._flush_deadline = time.monotonic() + self.flush_seconds
+                continue  # woken early by another flush; re-time
             with self._buffer_lock:
                 pending = self._buffered_count_locked()
-            if pending:
-                try:
-                    self.flush_buffer(reason="timer")
-                except Exception as exc:
-                    print(f"db buffer flush failed (will retry): {exc}")
+            if not pending:
+                self._flush_deadline = (time.monotonic()
+                                        + self.flush_seconds)
+                continue
+            try:
+                # One slice; _flush_locked sets the next deadline
+                # (prompt continuation, failure retry, or full
+                # interval once drained).
+                self.flush_buffer(reason="timer",
+                                  max_rows=self.flush_slice_rows)
+            except Exception as exc:
+                print(f"db buffer flush failed (will retry): {exc}")
 
     def _flush_at_exit(self) -> None:
         try:
@@ -652,6 +824,8 @@ class Database:
             "buffer_approx_bytes": approx_bytes,
             "buffer_max_rows": self.buffer_max_rows,
             "buffer_max_bytes": self.buffer_max_bytes,
+            "flush_slice_rows": self.flush_slice_rows,
+            "write_pipeline_max_bytes": self.write_pipeline_max_bytes,
             "flushing": flushing,
             "flush_count": self._flush_count,
             "flushed_rows_total": self._flushed_rows_total,
@@ -697,41 +871,142 @@ class Database:
         # Direct writes (record_run, reset-cursors, schema) flush the
         # buffer first so they can never persist ahead of buffered
         # rows/checkpoints or be overwritten by a later flush.
+        # retry=False: a lone direct write (e.g. record_run INSERT)
+        # is not necessarily idempotent, so no split/retry for it.
         self.flush_buffer(reason="direct-write")
-        self._batch_direct([(sql, list(args))])
+        self._batch_direct([(sql, list(args))], retry=False)
 
     def batch(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
         self.flush_buffer(reason="direct-write")
         self._batch_direct(statements)
 
-    def _batch_direct(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
-        """Batch writes with concurrent Turso pipelines.
+    @staticmethod
+    def _statement_bytes(sql: str, args: Sequence[Any]) -> int:
+        return len(sql.encode("utf-8", "ignore")) + sum(
+            len(str(arg).encode("utf-8", "ignore")) + 16 for arg in args)
 
-        Statements are chunked (25/pipeline, modest request bodies) and
-        the chunks are sent in parallel, bounded by the global pipeline
-        semaphore. If one chunk fails the others may already have
-        committed; every write here is an idempotent upsert and the
-        scraper only checkpoints after batch() returns, so a retry is
-        safe. SQLite runs one serialised transaction instead.
-        """
+    def _pipeline_chunks(
+            self, statements: Sequence[tuple[str, Sequence[Any]]]
+    ) -> list[list[tuple[int, tuple[str, list]]]]:
+        """Group statements into bounded pipelines, keeping indices.
+
+        A pipeline ends at whichever bound hits first: statement
+        count, total bind args (row-work proxy) or estimated bytes.
+        A single statement over a bound goes alone (it cannot be
+        split further here; _run_pipeline_chunk handles failure)."""
+        chunks: list[list[tuple[int, tuple[str, list]]]] = []
+        chunk: list[tuple[int, tuple[str, list]]] = []
+        chunk_args = 0
+        chunk_bytes = 0
+        for index, (sql, args) in enumerate(statements):
+            args = list(args)
+            size = self._statement_bytes(sql, args)
+            if chunk and (len(chunk) >= _PIPELINE_MAX_STATEMENTS
+                          or chunk_args + len(args)
+                          > _PIPELINE_MAX_ARGS
+                          or chunk_bytes + size
+                          > self.write_pipeline_max_bytes):
+                chunks.append(chunk)
+                chunk, chunk_args, chunk_bytes = [], 0, 0
+            chunk.append((index, (sql, args)))
+            chunk_args += len(args)
+            chunk_bytes += size
+        if chunk:
+            chunks.append(chunk)
+        return chunks
+
+    def _run_pipeline_chunk(
+            self, chunk: list[tuple[int, tuple[str, list]]],
+            state: dict, retry: bool = True,
+            depth: int = 0) -> list[tuple[int, Exception]]:
+        """Run one pipeline; on failure split/retry, keep progress.
+
+        Returns [(statement_index, error)] for statements that did
+        not commit; [] means the whole chunk committed. A failed
+        multi-statement chunk splits in half (bounded depth) so a
+        size-related timeout commits as smaller pipelines and a
+        single bad statement is isolated from its neighbours; a
+        lone statement retries with backoff. Every write routed
+        here with retry=True is an idempotent upsert/DDL, so
+        re-sending after a read timeout (server may have committed)
+        is safe. ``state`` is the per-batch circuit breaker: many
+        failures with zero successes = outage, fail fast instead
+        of splitting every chunk against a dead Turso."""
+        with state["lock"]:
+            outage = (state["successes"] == 0 and state["failures"]
+                      >= _PIPELINE_OUTAGE_FAILURES)
+        if outage:
+            error = state["last_error"] or RuntimeError("Turso outage")
+            return [(index, error) for index, _ in chunk]
+        attempts = len(self._retry_delays) + 1 if retry else 1
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                self._pipeline([stmt for _, stmt in chunk])
+            except Exception as exc:
+                last_error = exc
+                with state["lock"]:
+                    state["failures"] += 1
+                    state["last_error"] = exc
+                    outage = (state["successes"] == 0
+                              and state["failures"]
+                              >= _PIPELINE_OUTAGE_FAILURES)
+                if outage:
+                    break
+                if retry and len(chunk) > 1 \
+                        and depth < _PIPELINE_MAX_SPLIT_DEPTH:
+                    mid = len(chunk) // 2
+                    return (self._run_pipeline_chunk(
+                                chunk[:mid], state, retry, depth + 1)
+                            + self._run_pipeline_chunk(
+                                chunk[mid:], state, retry, depth + 1))
+                if attempt < attempts - 1:
+                    time.sleep(self._retry_delays[attempt])
+                continue
+            with state["lock"]:
+                state["successes"] += 1
+            return []
+        assert last_error is not None
+        return [(index, last_error) for index, _ in chunk]
+
+    def _batch_direct(self, statements: Sequence[tuple[str, Sequence[Any]]],
+                      retry: bool = True) -> None:
+        """Batch writes with concurrent, bounded Turso pipelines.
+
+        Chunks (see _pipeline_chunks) run in parallel, bounded by
+        the global pipeline semaphore, and ALL chunks are awaited:
+        committed chunks stay committed even if a sibling fails.
+        Failures raise BatchWriteError naming the exact statement
+        indices that did not commit, so callers retry only those
+        rows -- never the whole snapshot. SQLite runs one serialised
+        transaction instead (all-or-nothing, every index failed)."""
         if not statements:
             return
         if self.turso:
-            chunks = [
-                [(sql, list(args)) for sql, args in statements[i:i + 25]]
-                for i in range(0, len(statements), 25)
-            ]
+            chunks = self._pipeline_chunks(statements)
+            state = {"lock": threading.Lock(), "failures": 0,
+                     "successes": 0, "last_error": None}
+            failures: list[tuple[int, Exception]] = []
             if len(chunks) == 1:
-                self._pipeline(chunks[0])
-                return
-            workers = min(self.write_concurrency, len(chunks))
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=workers,
-                    thread_name_prefix="turso-write") as pool:
-                futures = [pool.submit(self._pipeline, chunk)
-                           for chunk in chunks]
-                for future in concurrent.futures.as_completed(futures):
-                    future.result()  # raise first failure; rest drained
+                failures = self._run_pipeline_chunk(
+                    chunks[0], state, retry=retry)
+            else:
+                workers = min(self.write_concurrency, len(chunks))
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=workers,
+                        thread_name_prefix="turso-write") as pool:
+                    futures = [pool.submit(self._run_pipeline_chunk,
+                                           chunk, state, retry)
+                               for chunk in chunks]
+                    for future in concurrent.futures.as_completed(
+                            futures):
+                        failures.extend(future.result())
+            if failures:
+                failures.sort(key=lambda item: item[0])
+                raise BatchWriteError(
+                    f"{len(failures)} of {len(statements)} write "
+                    f"statements failed: {failures[0][1]}",
+                    [index for index, _ in failures])
             return
         with self._lock:
             try:
@@ -739,9 +1014,12 @@ class Database:
                 for sql, args in statements:
                     self._sqlite.execute(sql, list(args))
                 self._sqlite.commit()
-            except Exception:
+            except Exception as exc:
                 self._sqlite.rollback()
-                raise
+                raise BatchWriteError(
+                    f"{len(statements)} of {len(statements)} write "
+                    f"statements failed: {exc}",
+                    range(len(statements))) from exc
 
     # -- multi-row upserts ------------------------------------------------
     def _upsert_rows(self, table: str, columns: Sequence[str],
@@ -761,6 +1039,7 @@ class Database:
         cols = ",".join(columns)
         one = "(" + ",".join("?" * len(columns)) + ")"
         statements = []
+        statement_ids: list[list[Any]] = []
         for i in range(0, len(unique), self.write_batch_rows):
             chunk = unique[i:i + self.write_batch_rows]
             sql = (f"INSERT INTO {table} ({cols}) VALUES "
@@ -770,7 +1049,15 @@ class Database:
             for row in chunk:
                 args.extend(row)
             statements.append((sql, args))
-        self._batch_direct(statements)
+            statement_ids.append([row[0] for row in chunk])
+        try:
+            self._batch_direct(statements)
+        except BatchWriteError as exc:
+            # Only the failed statements' rows merge back into the
+            # buffer; committed chunks are never re-sent.
+            failed = [row_id for index in exc.failed_indices
+                      for row_id in statement_ids[index]]
+            raise PartialWriteError(str(exc), failed) from exc
         return len(unique)
 
     def init_schema(self) -> None:
@@ -1019,12 +1306,19 @@ class Database:
         if not states:
             return
         now = utcnow()
-        self._batch_direct([
-            ("""INSERT INTO scrape_state(key,value,updated_at) VALUES(?,?,?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value,
-                updated_at=excluded.updated_at""", [key, value, now])
-            for key, value in states.items()
-        ])
+        keys = list(states)
+        try:
+            self._batch_direct([
+                ("""INSERT INTO scrape_state(key,value,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                    updated_at=excluded.updated_at""",
+                 [key, states[key], now])
+                for key in keys
+            ])
+        except BatchWriteError as exc:
+            raise PartialWriteError(
+                str(exc),
+                [keys[index] for index in exc.failed_indices]) from exc
 
     def topics_with_posts(self, topic_ids: Sequence[int]) -> set[int]:
         """Which of these topics already have indexed posts (one query)."""

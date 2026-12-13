@@ -41,10 +41,17 @@ python3 scraper.py stats
   every worker), identifying User-Agent.
 - **Batched Turso writes:** scraped posts/topics/categories (and
   scrape checkpoints) buffer in memory — deduped by ID — and flush to
-  Turso in one batch every `DB_FLUSH_SECONDS` (default **60s**), not
-  page by page. Early flush on RAM caps (`DB_BUFFER_MAX_ROWS` /
-  `DB_BUFFER_MAX_BYTES`), pause, shutdown, run end, or the admin
-  **Flush now** button; admin shows buffered counts, last/next flush.
+  Turso every `DB_FLUSH_SECONDS` (default **60s**), not page by page.
+  Timer/RAM-cap flushes write one slice (`DB_FLUSH_SLICE_ROWS`,
+  default 2,000 rows) at a time and schedule the next slice ~1s
+  later, so a ~12k-post minute cannot monopolise the flush lock or
+  stall writers/fetchers; pause, shutdown, run end and the admin
+  **Flush now** button still drain everything. Pipelines are bounded
+  by statements/args/estimated bytes (`WRITE_PIPELINE_MAX_BYTES`,
+  default 128 KiB); a failed pipeline splits and retries smaller,
+  committed chunks stay committed, and only failed rows merge back
+  for the next flush (checkpoints wait until their rows commit).
+  Admin shows buffered counts, last/next flush.
   The latest-posts cache and read APIs merge buffered rows, so the UI
   sees new posts immediately — only durability lags up to a minute,
   and checkpoints never persist ahead of the rows they cover.
@@ -245,6 +252,7 @@ See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (max 10, total across workers),
 `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
 `DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,
+`DB_FLUSH_SLICE_ROWS`, `WRITE_PIPELINE_MAX_BYTES`,
 `SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,
 `SCRAPE_INTERVAL_MINUTES`, `SCRAPE_MODE`, `SCRAPE_LIFECYCLE`,
 `REINDEX_INTERVAL_MINUTES`, `REINDEX_TOPICS_PER_CATEGORY`,
