@@ -652,6 +652,15 @@ class App:
             "reindex_interval_minutes": getattr(
                 CONFIG, "reindex_interval_minutes", 30),
             "db_buffer": self.db.buffer_stats(),
+            # Turso rollover: active/total account + switch reason
+            # (admin only; never URLs/tokens).
+            "turso_rollover": (self.db.rollover_stats()
+                               if hasattr(self.db, "rollover_stats")
+                               else {"enabled": False,
+                                     "active_account": 0,
+                                     "total_accounts": 0,
+                                     "switch_reason": "",
+                                     "switched_at": ""}),
         })
         try:
             runs, state = self.db.query_many([

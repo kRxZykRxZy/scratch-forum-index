@@ -236,6 +236,29 @@ python3 app.py              # website reads from Turso
 
 Never commit the token. `.env.example` lists every variable.
 
+#### Multiple Turso accounts (rollover)
+
+Only when **`TURSO_ROLLOVER=1`**: the primary
+`TURSO_DATABASE_URL`/`TURSO_AUTH_TOKEN` account is used first, and on a
+quota/limit error (storage, rows read/written, requests, 429, or a 403
+limit message) reads **and** writes switch to the next account, the
+schema is created there, the failed operation retries there, and
+buffered rows are never lost. The active account + switch reason
+persist across restarts (local state file next to `DATABASE_PATH`,
+plus a marker in the active DB) and show in `/admin`. With rollover
+off (default), secondaries are ignored completely.
+
+```bash
+TURSO_ROLLOVER=1
+# Semicolon-separated alternating URL/token pairs:
+SECONDARY_TURSO_ACCOUNTS="turso://second-<org>.turso.io;<token>;turso://third-<org>.turso.io;<token>"
+```
+
+Data is **not** migrated between accounts: after a switch, reads serve
+the new account and the scraper refills it (checkpoints buffered at
+switch time carry over). Accounts are used in order and never switch
+back automatically.
+
 ## Deploy on Render free + UptimeRobot
 
 1. Push this folder to a GitHub repo.
@@ -264,7 +287,9 @@ running 24/7 fits inside Render's 750 free hours/month.
 ## Configuration
 
 See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
-`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_MB` (default 100, byte budget only — no post-count cap),
+`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `TURSO_ROLLOVER`
+(default 0; 1 enables multi-account rollover), `SECONDARY_TURSO_ACCOUNTS`
+(semicolon URL/token pairs, only used when rollover is on), `CACHE_MB` (default 100, byte budget only — no post-count cap),
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (default 10, admin max 50, total across workers),
 `SCRAPE_CPU_FRACTION` (default 1.0, backfill),
 `SCRAPE_CPU_FRACTION_AFTER_BACKFILL` (default 0.7), `SCRAPE_PROCESSES`,

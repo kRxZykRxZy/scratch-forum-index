@@ -47,6 +47,20 @@ buffering (write through immediately).
 Set TURSO_DATABASE_URL (libsql://... or https://...) and
 TURSO_AUTH_TOKEN to use Turso. Leave them unset for a local SQLite
 file at DATABASE_PATH (default data/forum-index.db).
+
+Multi-account rollover (only when TURSO_ROLLOVER=1): the primary
+account is used first; SECONDARY_TURSO_ACCOUNTS holds semicolon-
+separated alternating URL/token pairs. A quota/limit error
+(storage/rows/requests, 429, 403-with-limit-message) switches
+reads AND writes to the next account at the pipeline layer: the
+schema is created there, the failed pipeline retries there, and
+buffered rows are never lost (a flush slice simply commits to the
+new account). The active index/reason persist in a local state
+file plus a scrape_state marker in the active DB, so restarts
+resume on the rolled-over account. With rollover off, secondaries
+are ignored completely. Data is NOT migrated between accounts:
+after a switch, reads serve the new account (the scraper refills
+it; checkpoints buffered at switch time carry over).
 """
 from __future__ import annotations
 
@@ -55,6 +69,7 @@ import concurrent.futures
 import inspect
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -215,6 +230,10 @@ _FTS_TRIGGERS = ("posts_fts_ai", "posts_fts_ad", "posts_fts_au",
 # a silently incomplete index.
 _FTS_MARKER_KEY = "fts_backfill_v1"
 _FTS_MARKER_DONE = "done"
+# scrape_state keys recording Turso rollover state in the active DB.
+_ROLLOVER_INDEX_KEY = "turso_rollover_active_index"
+_ROLLOVER_REASON_KEY = "turso_rollover_switch_reason"
+_ROLLOVER_AT_KEY = "turso_rollover_switched_at"
 
 
 def _fts_schema(detail_none: bool) -> list[str]:
@@ -463,9 +482,28 @@ class Database:
         # True = ready, False = unavailable -> LIKE fallback.
         self._fts_available: bool | None = None
         self._fts_error = ""
+        # --- Turso multi-account rollover (TURSO_ROLLOVER=1 only) ---
+        self._turso_rollover = bool(
+            getattr(config, "turso_rollover", False))
+        self._turso_clients: list = []
+        self._turso_active_index = 0
+        self._turso_switch_reason = ""
+        self._turso_switched_at = ""
+        self._turso_last_switch_error = ""
+        self._turso_switch_lock = threading.RLock()
+        self._turso_local = threading.local()
+        self._turso_state_loaded = False
         if config.using_turso:
-            self.turso = TursoClient(config.turso_url, config.turso_token)
-            self.turso.timeout = self.pipeline_timeout
+            accounts = getattr(config, "turso_accounts", None)
+            if not accounts:
+                accounts = [(config.turso_url, config.turso_token)]
+            self._turso_clients = [
+                TursoClient(url, token) for url, token in accounts]
+            for client in self._turso_clients:
+                client.timeout = self.pipeline_timeout
+            if self._turso_rollover and len(self._turso_clients) > 1:
+                self._load_turso_rollover_state()
+            self.turso = self._turso_clients[self._turso_active_index]
             self.backend = "turso"
         else:
             path = config.database_path
@@ -497,6 +535,242 @@ class Database:
     def effective_write_concurrency(self) -> int:
         """SQLite is single-writer; only Turso writes run in parallel."""
         return self.write_concurrency if self.turso else 1
+
+    # -- Turso multi-account rollover -----------------------------------
+    # Only active when TURSO_ROLLOVER=1 and secondaries are configured
+    # (config.turso_accounts already enforces that). Switching happens
+    # at the pipeline layer, so every read/write -- including a
+    # buffered flush slice mid-flight -- retries on the next account
+    # instead of failing; buffered rows are never dropped.
+
+    def rollover_stats(self) -> dict:
+        """Admin-facing rollover state (never includes URLs/tokens)."""
+        total = len(self._turso_clients) if self.turso else 0
+        return {
+            "enabled": bool(self._turso_rollover and total > 1),
+            "active_index": self._turso_active_index if total else 0,
+            "active_account": (self._turso_active_index + 1
+                               if total else 0),
+            "total_accounts": total,
+            "switch_reason": self._turso_switch_reason,
+            "switched_at": self._turso_switched_at,
+            "last_switch_error": self._turso_last_switch_error,
+        }
+
+    @staticmethod
+    def _is_turso_limit_error(exc: BaseException) -> bool:
+        """Quota/limit errors worth rolling over for: storage, rows
+        read/written, requests, plan/billing limits, 429 rate/quota
+        limits, and 403s whose message says limit/quota (a plain 403
+        auth failure must NOT switch accounts)."""
+        text = str(exc).lower()
+        if "turso http 429" in text or "too many requests" in text \
+                or "rate limit" in text or "rate-limit" in text:
+            return True
+        patterns = (
+            r"quota", r"limit (?:exceeded|reached|hit)",
+            r"exceeded[^.]{0,40}limit", r"storage[^.]{0,30}(?:limit|full|exceeded)",
+            r"database (?:is )?full", r"disk full", r"no space left",
+            r"rows? (?:read|written|write)[^.]{0,30}limit",
+            r"request[^.]{0,30}limit", r"monthly[^.]{0,30}limit",
+            r"usage[^.]{0,30}limit", r"plan[^.]{0,30}limit",
+            r"billing", r"subscription[^.]{0,30}(?:limit|expired|inactive)",
+            r"account[^.]{0,30}(?:suspended|limit)",
+        )
+        if any(re.search(pattern, text) for pattern in patterns):
+            return True
+        if "turso http 403" in text and (
+                "limit" in text or "quota" in text
+                or "storage" in text or "rows" in text
+                or "requests" in text):
+            return True
+        return False
+
+    def _turso_rollover_state_file(self) -> str:
+        configured = str(getattr(
+            self.config, "turso_rollover_state_path", "") or "").strip()
+        if configured:
+            return configured
+        base = str(getattr(self.config, "database_path", "")
+                   or "data/forum-index.db")
+        return base + ".turso-rollover.json"
+
+    def _load_turso_rollover_state(self) -> None:
+        try:
+            with open(self._turso_rollover_state_file(),
+                      encoding="utf-8") as handle:
+                state = json.load(handle)
+            index = int(state.get("active_index", 0))
+        except Exception:
+            return
+        if 0 <= index < len(self._turso_clients):
+            self._turso_active_index = index
+            self._turso_switch_reason = str(
+                state.get("switch_reason", ""))[:300]
+            self._turso_switched_at = str(state.get("switched_at", ""))
+            self._turso_state_loaded = True
+
+    def _persist_turso_rollover_state(self) -> None:
+        """Best-effort local record; the DB marker is the backup for
+        hosts without a persistent disk."""
+        path = self._turso_rollover_state_file()
+        try:
+            directory = os.path.dirname(os.path.abspath(path))
+            os.makedirs(directory, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "active_index": self._turso_active_index,
+                    "switch_reason": self._turso_switch_reason,
+                    "switched_at": self._turso_switched_at,
+                }, handle)
+            os.replace(tmp, path)
+            self._turso_state_loaded = True
+        except OSError:
+            pass
+
+    def _sanitise_rollover_reason(self, text: str) -> str:
+        reason = str(text)
+        for client in self._turso_clients:
+            token = getattr(client, "token", "")
+            if token:
+                reason = reason.replace(token, "[redacted]")
+        return reason[:300]
+
+    def _initialise_turso_client(self, client) -> None:
+        """Create schema (+migration) on a rollover candidate and
+        record the rollover marker there, before it becomes active.
+        Direct pipelines: no semaphore, no nested rollover."""
+        for i in range(0, len(SCHEMA), 25):
+            client.pipeline([(sql, []) for sql in SCHEMA[i:i + 25]])
+        try:
+            cols = {row.get("name") for row in client.pipeline(
+                [("PRAGMA table_info(posts)", [])])[0]}
+        except Exception:
+            cols = set()
+        if "body_bbcode" not in cols:
+            try:
+                client.pipeline([(
+                    "ALTER TABLE posts ADD COLUMN "
+                    "body_bbcode TEXT DEFAULT ''", [])])
+            except Exception as exc:
+                if "duplicate" not in str(exc).lower():
+                    raise
+
+    def _switch_turso_account(self, failed_index: int,
+                              exc: BaseException) -> bool:
+        """Move to the next account after a limit error on
+        ``failed_index``. Concurrent failures on the same account
+        switch once; the rest retry on the new active account.
+        Candidates that fail (limit, bad token, down) are skipped.
+        Returns False when no account remains."""
+        with self._turso_switch_lock:
+            if self._turso_active_index != failed_index:
+                return True  # another thread already switched
+            reason = self._sanitise_rollover_reason(
+                f"account {failed_index + 1} limit: {exc}")
+            last_error: Exception | None = None
+            for index in range(failed_index + 1,
+                               len(self._turso_clients)):
+                client = self._turso_clients[index]
+                switched_at = utcnow()
+                try:
+                    self._initialise_turso_client(client)
+                    client.pipeline([(
+                        "INSERT INTO scrape_state (key, value, "
+                        "updated_at) VALUES (?, ?, ?), (?, ?, ?), "
+                        "(?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, "
+                        "updated_at=excluded.updated_at",
+                        [_ROLLOVER_INDEX_KEY, str(index), switched_at,
+                         _ROLLOVER_REASON_KEY, reason, switched_at,
+                         _ROLLOVER_AT_KEY, switched_at, switched_at])])
+                except Exception as candidate_exc:
+                    last_error = candidate_exc
+                    continue
+                self._turso_active_index = index
+                self.turso = client
+                self._turso_switch_reason = reason
+                self._turso_switched_at = switched_at
+                self._turso_last_switch_error = ""
+                self._fts_available = None
+                self._fts_error = ""
+                self._persist_turso_rollover_state()
+                print(f"Turso rollover: switched to account "
+                      f"{index + 1}/{len(self._turso_clients)} "
+                      f"({reason})")
+                # FTS on the new account, best-effort; suppress
+                # nested rollover so a limit here surfaces on the
+                # next real read/write instead of recursing.
+                self._turso_local.suppress_rollover = True
+                try:
+                    self._init_fts()
+                except Exception:
+                    pass
+                finally:
+                    self._turso_local.suppress_rollover = False
+                return True
+            if last_error is not None:
+                self._turso_last_switch_error = \
+                    self._sanitise_rollover_reason(str(last_error))
+            return False
+
+    def _pipeline_with_rollover(self, statements):
+        """One pipeline on the active account; on a quota/limit
+        error switch to the next account and retry the SAME
+        statements there (reads and upsert/DDL writes are
+        idempotent, as the existing split/retry already assumes)."""
+        while True:
+            client = self.turso
+            index = self._turso_active_index
+            try:
+                return client.pipeline(statements)
+            except Exception as exc:
+                if getattr(self._turso_local,
+                           "suppress_rollover", False) \
+                        or not self._turso_rollover \
+                        or len(self._turso_clients) <= 1 \
+                        or not self._is_turso_limit_error(exc):
+                    raise
+                if not self._switch_turso_account(index, exc):
+                    raise
+                # Retry on the new active account.
+
+    def _restore_turso_rollover_marker(self) -> None:
+        """No local state file (e.g. Render redeploy): probe each
+        account's scrape_state marker and resume on the highest
+        rolled-over account instead of the exhausted primary."""
+        if not self._turso_rollover \
+                or len(self._turso_clients) <= 1 \
+                or self._turso_active_index != 0 \
+                or self._turso_state_loaded:
+            return
+        best: tuple[int, str, str] | None = None
+        for index, client in enumerate(self._turso_clients):
+            try:
+                rows = client.pipeline([(
+                    "SELECT key, value FROM scrape_state WHERE key "
+                    "IN (?, ?, ?)",
+                    [_ROLLOVER_INDEX_KEY, _ROLLOVER_REASON_KEY,
+                     _ROLLOVER_AT_KEY])])[0]
+            except Exception:
+                continue  # no schema yet / quota / down: no marker
+            values = {row.get("key"): row.get("value") for row in rows}
+            try:
+                marker = int(values.get(_ROLLOVER_INDEX_KEY, ""))
+            except (TypeError, ValueError):
+                continue
+            if marker == index and index > 0:
+                best = (index,
+                        str(values.get(_ROLLOVER_REASON_KEY, ""))[:300],
+                        str(values.get(_ROLLOVER_AT_KEY, "")))
+        if best is not None:
+            index, reason, switched_at = best
+            self._turso_active_index = index
+            self.turso = self._turso_clients[index]
+            self._turso_switch_reason = reason
+            self._turso_switched_at = switched_at
+            self._persist_turso_rollover_state()
 
     # -- write buffer ----------------------------------------------------
     # Fields a later scrape may legitimately leave empty; the buffered
@@ -973,7 +1247,7 @@ class Database:
     def _pipeline(self, statements):
         """One Turso pipeline, counted against the concurrency budget."""
         with self._pipeline_semaphore:
-            return self.turso.pipeline(statements)
+            return self._pipeline_with_rollover(statements)
 
     @staticmethod
     def _is_transient(exc: BaseException) -> bool:
@@ -994,7 +1268,7 @@ class Database:
         delays = getattr(self, "_retry_delays", _PIPELINE_RETRY_DELAYS)
         for attempt in range(len(delays) + 1):
             try:
-                return self.turso.pipeline(statements)
+                return self._pipeline_with_rollover(statements)
             except Exception as exc:
                 if attempt >= len(delays) or not self._is_transient(exc):
                     raise
@@ -1225,6 +1499,10 @@ class Database:
         return len(unique)
 
     def init_schema(self) -> None:
+        # Resume on a rolled-over account (DB marker) before touching
+        # the primary; a limit error during schema creation itself
+        # also switches + retries via the pipeline layer.
+        self._restore_turso_rollover_marker()
         self.batch([(sql, []) for sql in SCHEMA])
         self._migrate()
         self._init_fts()

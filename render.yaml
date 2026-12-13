@@ -11,6 +11,10 @@ services:
         sync: false        # set in Render dashboard
       - key: TURSO_AUTH_TOKEN
         sync: false        # set in Render dashboard (secret)
+      - key: TURSO_ROLLOVER
+        value: "0"         # 1 = roll over to secondary Turso accounts on quota/limit errors
+      - key: SECONDARY_TURSO_ACCOUNTS
+        sync: false        # turso://host;token;turso://host2;token2 (secret, only used when TURSO_ROLLOVER=1)
       - key: SCRAPE_ON_START
         value: "1"
       - key: SCRAPE_INTERVAL_MINUTES

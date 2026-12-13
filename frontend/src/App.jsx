@@ -730,6 +730,13 @@ function AdminPage() {
                 {s.db_buffer?.flush_progress?.reason ? `, ${s.db_buffer.flush_progress.reason}` : ''})</Chip>}
               {!!s.db_buffer?.flush_queued_requests && <Chip size="sm" variant="flat">{fmt(s.db_buffer.flush_queued_requests)} flush queued</Chip>}
               {s.db_buffer?.last_flush_error && <Chip size="sm" color="danger" variant="flat">last error: {s.db_buffer.last_flush_error}</Chip>}
+              {!!s.turso_rollover?.total_accounts && <Chip size="sm" color={s.turso_rollover.enabled ? 'primary' : 'default'} variant="flat">
+                Turso account {fmt(s.turso_rollover.active_account)}/{fmt(s.turso_rollover.total_accounts)}
+                {s.turso_rollover.enabled ? ' · rollover on' : ' · rollover off'}</Chip>}
+              {s.turso_rollover?.switch_reason && <Chip size="sm" color="warning" variant="flat">
+                switched{s.turso_rollover.switched_at ? ` ${s.turso_rollover.switched_at} UTC` : ''}: {s.turso_rollover.switch_reason}</Chip>}
+              {s.turso_rollover?.last_switch_error && <Chip size="sm" color="danger" variant="flat">
+                rollover failed: {s.turso_rollover.last_switch_error}</Chip>}
             </div>
             {s.db_buffer?.flushing && (
               <div className="mt-3 h-2 w-full overflow-hidden rounded bg-slate-800" role="progressbar"

@@ -45,6 +45,23 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+def parse_secondary_turso_accounts(
+        raw: str | None) -> list[tuple[str, str]]:
+    """Parse SECONDARY_TURSO_ACCOUNTS.
+
+    Format is semicolon-separated alternating URL/token pairs:
+    ``turso://host;token;turso://host2;token2``. Whitespace around
+    every part is trimmed. Empty/incomplete trailing pairs are
+    ignored rather than crashing startup on a typo."""
+    parts = [part.strip() for part in str(raw or "").split(";")]
+    accounts: list[tuple[str, str]] = []
+    for i in range(0, len(parts) - 1, 2):
+        url, token = parts[i], parts[i + 1]
+        if url and token:
+            accounts.append((url, token))
+    return accounts
+
+
 @dataclass
 class Config:
     host: str = os.environ.get("HOST", "0.0.0.0")
@@ -53,6 +70,24 @@ class Config:
     # Turso / libSQL. If both are set, Turso is used; otherwise local SQLite.
     turso_url: str = os.environ.get("TURSO_DATABASE_URL", "").strip()
     turso_token: str = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+    # Optional multi-account rollover, ONLY when TURSO_ROLLOVER=1.
+    # The primary account above is always first; secondaries are
+    # semicolon-separated alternating URL/token pairs:
+    # SECONDARY_TURSO_ACCOUNTS=turso://host;token;turso://host2;token2
+    # On a quota/limit error reads+writes switch to the next account
+    # (schema created there) and stay there. Rollover off (default)
+    # ignores SECONDARY_TURSO_ACCOUNTS completely.
+    turso_rollover: bool = os.environ.get(
+        "TURSO_ROLLOVER", "").strip() == "1"
+    secondary_turso_accounts: str = os.environ.get(
+        "SECONDARY_TURSO_ACCOUNTS", "")
+    # Local record of the active account index/reason so a restart
+    # resumes on the rolled-over account instead of the exhausted
+    # primary. Default: next to DATABASE_PATH. A marker is also
+    # written into the active Turso DB itself (scrape_state), which
+    # covers hosts with no persistent disk.
+    turso_rollover_state_path: str = os.environ.get(
+        "TURSO_ROLLOVER_STATE_PATH", "").strip()
     database_path: str = os.environ.get("DATABASE_PATH", "data/forum-index.db")
 
     # Latest-posts in-memory cache: limited ONLY by a byte budget
@@ -174,6 +209,20 @@ class Config:
     @property
     def using_turso(self) -> bool:
         return bool(self.turso_url and self.turso_token)
+
+    @property
+    def turso_accounts(self) -> list[tuple[str, str]]:
+        """All Turso accounts in rollover order (primary first).
+
+        Secondaries are included ONLY when TURSO_ROLLOVER=1; with
+        rollover off they are ignored completely."""
+        if not self.using_turso:
+            return []
+        accounts = [(self.turso_url, self.turso_token)]
+        if self.turso_rollover:
+            accounts.extend(parse_secondary_turso_accounts(
+                self.secondary_turso_accounts))
+        return accounts
 
     @property
     def cache_max_bytes(self) -> int:
