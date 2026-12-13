@@ -111,13 +111,40 @@ the byte budget fills: `CACHE_MB` (default **100 MB**). There is **no
 post-count cap** — as many latest posts as fit in 100 MB are kept
 (bodies truncated to `CACHE_BODY_CHARS`, default 2,000 chars; each post
 is charged its string bytes plus a per-post overhead allowance, so the
-estimate tracks real RAM). The home feed, `/api/latest`, and search are
-served from the cache first; freshly scraped posts are merged in and
+estimate tracks real RAM). The home feed and `/api/latest` are served
+from the cache first; freshly scraped posts are merged in and
 the oldest evicted first when over budget. Full text always stays in
 the database. RAM guard: Render free has 512 MB total — 100 MB cache +
 <=64 MB write buffer + interpreter leaves comfortable headroom, and
 `CACHE_MB` is clamped to 256 max. Admin/public stats show cached post
 count and cache MB / budget MB.
+
+## Search
+
+Search always covers **cache + write buffer + the entire DB**, merged
+and deduped newest-first, so pagination (`limit`/`offset`) is
+consistent and older DB-only posts are never hidden behind a full
+cache page. Keyword semantics (one definition in
+`forum_index/searching.py`, shared by cache, buffer and DB): a query
+of words matches posts where **every word is a prefix of a word** in
+the body, BBCode, author or topic title — `platfor` finds
+"platformer", `coyote time` finds both words anywhere, but mid-word
+`form` does not match "platformer". Queries with other punctuation
+(`[scratchblocks]`, a URL) keep literal substring matching.
+
+Token queries run on an **FTS5 full-text index** (`posts_fts` over
+body/BBCode/author, `topics_fts` over title/author; external-content
++ `detail='none'`, so only a compact inverted index is stored, and
+triggers keep it updated on every upsert/flush). It is created and
+backfilled once, idempotently, at startup; if FTS5 is unavailable on
+the database (e.g. a Turso/libSQL build without it) creation fails
+softly, the triggers are dropped, and search falls back to the old
+`LIKE` scan — slower, never broken. `/api/stats` reports
+`search_fts` so the live mode is visible. A rare-term search that
+took ~4.4s live with `LIKE` over ~35k posts is an index lookup with
+FTS5; very common terms still materialise their match set to sort
+newest-first, so they are the slowest FTS case (still far under the
+old rare-term scan).
 
 ## Website (React + Vite, HeroUI + shadcn-style, Tailwind)
 
@@ -235,6 +262,7 @@ forum_index/
   bbcode.py             safe BBCode->HTML renderer (classic UI)
   scraper.py            parallel fetch + concurrent-write crawler
   cache.py              latest-posts cache, 100 MB byte budget, no count cap
+  searching.py          shared keyword-search semantics (token-prefix)
   web.py                dark UI + JSON API (stdlib http.server)
 frontend/               React+Vite+HeroUI/shadcn-style+Tailwind website (dist served by app.py)
 tests/                  parser/db/cache + concurrency unit tests

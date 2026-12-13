@@ -127,11 +127,17 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(
             self.db.get_states(["category_page:7", "missing"]),
             {"category_page:7": "3"})
-        self.assertEqual(raw_count(self.db, "scrape_state"), 0)
+        # (scrape_state also holds the FTS backfill marker written by
+        # init_schema, so count only the checkpoint keys here.)
+        checkpoints = lambda: self.db.query(
+            "SELECT COUNT(*) AS n FROM scrape_state "
+            "WHERE key IN ('topic_page:100', 'category_page:7')"
+        )[0]["n"]
+        self.assertEqual(checkpoints(), 0)
         self.assertEqual(raw_count(self.db, "posts"), 0)
         self.db.flush_buffer()
         self.assertEqual(raw_count(self.db, "posts"), 1)
-        self.assertEqual(raw_count(self.db, "scrape_state"), 2)
+        self.assertEqual(checkpoints(), 2)
 
     def test_record_run_flushes_first(self):
         self.db.upsert_posts([post(1)])

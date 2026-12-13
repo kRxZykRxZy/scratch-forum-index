@@ -2,7 +2,7 @@
 
 Routes:
   /                     latest feed + stats + categories
-  /search?q=&author=&category=   search posts (cache first, then DB)
+  /search?q=&author=&category=   search posts (cache + buffer + DB merged)
   /topics?q=            search topics
   /categories           browse categories
   /category/{id}        topics in a category
@@ -211,6 +211,38 @@ class App:
             if retained == 0 or len(posts) < 5_000:
                 break  # budget full of newer posts, or DB exhausted
         return self.cache.adopt(fresh, refreshed_at=utcnow())
+
+    def search_posts(self, q: str = "", author: str = "",
+                     category_id: int = 0, limit: int = 50,
+                     offset: int = 0) -> list[dict]:
+        """Search cache + write buffer + entire DB, merged/deduped,
+        newest first, with consistent pagination.
+
+        The DB (which itself merges the write buffer) is ALWAYS
+        searched -- previously a cache page full of matches
+        short-circuited it, hiding older DB-only posts and making
+        offset pages (DB-only) inconsistent with page 1. Fetching
+        the top (limit+offset) from each source is sufficient: any
+        post in the merged top N ranks in the top N of its source.
+        DB copies win dedupe (cache bodies are truncated). When the
+        DB fills the page, the cache scan stops at that page's
+        oldest post, which cannot be displaced by older cache rows.
+        """
+        need = limit + offset
+        db_posts = self.db.search_posts(q, author, category_id, need, 0)
+        cutoff = None
+        if need > 0 and len(db_posts) >= need:
+            oldest = db_posts[-1]
+            cutoff = (oldest.get("created_at") or "", int(oldest["id"]))
+        cached = self.cache.search(q, author, category_id, need,
+                                   stop_before_key=cutoff)
+        by_id = {int(p["id"]): p for p in cached}
+        by_id.update({int(p["id"]): p for p in db_posts})
+        merged = sorted(
+            by_id.values(),
+            key=lambda p: (p.get("created_at") or "", int(p["id"])),
+            reverse=True)
+        return merged[offset:offset + limit]
 
     def _lifecycle_progress(self, stats: dict) -> dict:
         backfill = self.lifecycle.get("backfill") or {}
@@ -628,9 +660,8 @@ def make_handler(app: App):
                     category_id = self.int_param(query, "category", 0)
                     limit = min(200, max(1, self.int_param(query, "limit", 50)))
                     offset = max(0, self.int_param(query, "offset", 0))
-                    cached = app.cache.search(q, author, category_id, limit) if offset == 0 else []
-                    posts = cached if len(cached) >= limit else \
-                        app.db.search_posts(q, author, category_id, limit, offset)
+                    posts = app.search_posts(q, author, category_id,
+                                             limit, offset)
                     topics = app.db.search_topics(q, 20) if q and offset == 0 else []
                     return self.send_json({"posts": posts, "topics": topics, "query": q})
                 if path == "/api/trending":
@@ -830,9 +861,7 @@ def make_handler(app: App):
             q = self.param(query, "q")
             author = self.param(query, "author")
             category_id = self.int_param(query, "category", 0)
-            cached = app.cache.search(q, author, category_id, 50)
-            posts = cached if len(cached) >= 50 else \
-                app.db.search_posts(q, author, category_id, 50)
+            posts = app.search_posts(q, author, category_id, 50)
             topics = app.db.search_topics(q, 20) if q else []
             topic_cards = "".join(
                 f'<div class="card"><span class="badge">{esc(t.get("category_name"))}</span>'

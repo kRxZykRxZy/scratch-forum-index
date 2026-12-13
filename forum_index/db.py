@@ -45,6 +45,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 from .config import CONFIG
+from .searching import (fts_match_expr, is_token_query, like_pattern,
+                        matches_query, query_tokens)
 
 SCHEMA = [
     """
@@ -119,6 +121,102 @@ SCHEMA = [
     )
     """,
 ]
+
+# --------------------------------------------------------------------------
+# Full-text search (FTS5), optional: created best-effort by init_schema.
+#
+# External-content tables (content='posts'/'topics') store only the
+# inverted index, never a second copy of the text, and detail='none'
+# drops term positions (we only need term/prefix AND queries, never
+# phrase/NEAR) -- together that keeps the index a small fraction of
+# the posts table, which matters against Turso's free 5 GB. Triggers
+# maintain the index on every insert/update/delete, so buffered
+# flushes, write-through upserts and direct SQL all stay indexed with
+# no write-path code; the UPDATE triggers' WHEN clauses skip the
+# delete+reinsert when a re-scrape changed no indexed text.
+#
+# posts_fts covers body_text + body_bbcode + author; topics_fts
+# (title + author) preserves the old "search also matches topic
+# titles" behaviour without denormalising titles into every post.
+#
+# If FTS5 is unavailable (unknown on Turso/libSQL until deployed) or
+# creation/backfill fails for any reason, init_schema drops the
+# triggers (so post writes can never fail on a half-built index),
+# marks FTS unavailable, and search falls back to LIKE -- slower,
+# never broken. See Database._init_fts / search_posts.
+# --------------------------------------------------------------------------
+
+_FTS_TABLES = ("posts_fts", "topics_fts")
+_FTS_TRIGGERS = ("posts_fts_ai", "posts_fts_ad", "posts_fts_au",
+                 "topics_fts_ai", "topics_fts_ad", "topics_fts_au")
+# scrape_state marker: set only after a successful backfill rebuild,
+# so a crash mid-backfill retries on next startup instead of serving
+# a silently incomplete index.
+_FTS_MARKER_KEY = "fts_backfill_v1"
+_FTS_MARKER_DONE = "done"
+
+
+def _fts_schema(detail_none: bool) -> list[str]:
+    """CREATE statements for the FTS tables + maintenance triggers.
+
+    Preferred variant uses detail='none' + diacritic folding; the
+    plain variant is the retry if a libSQL build rejects either
+    option but supports basic FTS5."""
+    options = (", tokenize='unicode61 remove_diacritics 2', "
+               "detail='none'") if detail_none else ""
+    return [
+        f"""CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(
+            body_text, body_bbcode, author,
+            content='posts', content_rowid='id'{options})""",
+        f"""CREATE VIRTUAL TABLE IF NOT EXISTS topics_fts USING fts5(
+            title, author,
+            content='topics', content_rowid='id'{options})""",
+        """CREATE TRIGGER IF NOT EXISTS posts_fts_ai
+           AFTER INSERT ON posts BEGIN
+             INSERT INTO posts_fts(rowid, body_text, body_bbcode, author)
+             VALUES (new.id, new.body_text, new.body_bbcode, new.author);
+           END""",
+        """CREATE TRIGGER IF NOT EXISTS posts_fts_ad
+           AFTER DELETE ON posts BEGIN
+             INSERT INTO posts_fts(posts_fts, rowid, body_text,
+                                   body_bbcode, author)
+             VALUES ('delete', old.id, old.body_text, old.body_bbcode,
+                     old.author);
+           END""",
+        """CREATE TRIGGER IF NOT EXISTS posts_fts_au
+           AFTER UPDATE ON posts
+           WHEN old.body_text IS NOT new.body_text
+             OR old.body_bbcode IS NOT new.body_bbcode
+             OR old.author IS NOT new.author
+           BEGIN
+             INSERT INTO posts_fts(posts_fts, rowid, body_text,
+                                   body_bbcode, author)
+             VALUES ('delete', old.id, old.body_text, old.body_bbcode,
+                     old.author);
+             INSERT INTO posts_fts(rowid, body_text, body_bbcode, author)
+             VALUES (new.id, new.body_text, new.body_bbcode, new.author);
+           END""",
+        """CREATE TRIGGER IF NOT EXISTS topics_fts_ai
+           AFTER INSERT ON topics BEGIN
+             INSERT INTO topics_fts(rowid, title, author)
+             VALUES (new.id, new.title, new.author);
+           END""",
+        """CREATE TRIGGER IF NOT EXISTS topics_fts_ad
+           AFTER DELETE ON topics BEGIN
+             INSERT INTO topics_fts(topics_fts, rowid, title, author)
+             VALUES ('delete', old.id, old.title, old.author);
+           END""",
+        """CREATE TRIGGER IF NOT EXISTS topics_fts_au
+           AFTER UPDATE ON topics
+           WHEN old.title IS NOT new.title
+             OR old.author IS NOT new.author
+           BEGIN
+             INSERT INTO topics_fts(topics_fts, rowid, title, author)
+             VALUES ('delete', old.id, old.title, old.author);
+             INSERT INTO topics_fts(rowid, title, author)
+             VALUES (new.id, new.title, new.author);
+           END""",
+    ]
 
 
 def utcnow() -> str:
@@ -275,6 +373,11 @@ class Database:
         self._flush_wake = threading.Event()
         self._flush_thread: threading.Thread | None = None
         self._closed = False
+        # FTS5 search index: None = not probed yet (init_schema not
+        # called; search tries FTS and falls back on error),
+        # True = ready, False = unavailable -> LIKE fallback.
+        self._fts_available: bool | None = None
+        self._fts_error = ""
         if config.using_turso:
             self.turso = TursoClient(config.turso_url, config.turso_token)
             self.backend = "turso"
@@ -673,6 +776,90 @@ class Database:
     def init_schema(self) -> None:
         self.batch([(sql, []) for sql in SCHEMA])
         self._migrate()
+        self._init_fts()
+
+    def _init_fts(self) -> None:
+        """Create the FTS5 index + triggers and backfill existing rows.
+
+        Best-effort and idempotent; never raises, because search must
+        keep working (via LIKE) even where FTS5 is unavailable:
+
+        - Tables/triggers are CREATE ... IF NOT EXISTS, sent as one
+          batch (one Turso pipeline, statements run in order).
+        - Backfill is a single atomic 'rebuild' per table, run only
+          when the tables were just created or the scrape_state
+          marker is not 'done' (first deploy, crash mid-backfill, or
+          a previous failure). At ~35k posts that is well under a
+          second locally; it is a one-time cost, not per-boot, and
+          an interrupted rebuild simply retries next startup.
+        - On any failure the triggers are dropped again -- a trigger
+          pointing at a broken/missing FTS table would make every
+          post write fail -- the marker is cleared so a later
+          success rebuilds from scratch, and search uses LIKE.
+        """
+        try:
+            existing = {row.get("name") for row in self.query(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('posts_fts', 'topics_fts')")}
+            marker = self.get_state(_FTS_MARKER_KEY, "")
+            last_error: Exception | None = None
+            for detail_none in (True, False):
+                try:
+                    self._batch_direct(
+                        [(sql, []) for sql in _fts_schema(detail_none)])
+                    break
+                except Exception as exc:
+                    if "already exists" in str(exc).lower():
+                        # Concurrent init_schema in another process
+                        # won the CREATE race; the objects exist.
+                        break
+                    last_error = exc
+                    self._drop_fts_triggers()
+                    # A half-created table from the failed variant
+                    # would block the plainer retry (IF NOT EXISTS
+                    # would keep the broken definition).
+                    self._drop_fts_tables()
+            else:
+                raise last_error or RuntimeError("FTS5 unavailable")
+            if existing != set(_FTS_TABLES) or marker != _FTS_MARKER_DONE:
+                self._batch_direct([
+                    ("INSERT INTO posts_fts(posts_fts) VALUES('rebuild')",
+                     []),
+                    ("INSERT INTO topics_fts(topics_fts) "
+                     "VALUES('rebuild')", []),
+                ])
+                self.set_state(_FTS_MARKER_KEY, _FTS_MARKER_DONE,
+                               immediate=True)
+            self._fts_available = True
+            self._fts_error = ""
+        except Exception as exc:
+            self._fts_available = False
+            self._fts_error = str(exc)
+            print(f"FTS5 search index unavailable, using LIKE "
+                  f"fallback: {exc}")
+            self._drop_fts_triggers()
+            try:
+                # Rows written while triggers are dropped are not
+                # indexed; force a rebuild if FTS later succeeds.
+                self.set_state(_FTS_MARKER_KEY, "", immediate=True)
+            except Exception:
+                pass
+
+    def _drop_fts_triggers(self) -> None:
+        try:
+            self._batch_direct([
+                (f"DROP TRIGGER IF EXISTS {name}", [])
+                for name in _FTS_TRIGGERS])
+        except Exception:
+            pass
+
+    def _drop_fts_tables(self) -> None:
+        try:
+            self._batch_direct([
+                (f"DROP TABLE IF EXISTS {name}", [])
+                for name in _FTS_TABLES])
+        except Exception:
+            pass
 
     def _migrate(self) -> None:
         """Additive migrations for databases created before a column
@@ -964,70 +1151,202 @@ class Database:
             [int(limit), int(offset)],
         )
 
-    def search_posts(self, q: str = "", author: str = "", category_id: int = 0,
-                     limit: int = 50, offset: int = 0) -> list[dict]:
-        needle = q.lower()
-        with self._buffer_lock:
-            titles = {tid: (t.get("title") or "")
-                      for tid, t in self._buf_topics.items()}
-        buffered = []
-        for post in self.buffered_rows("posts"):
-            if author and post.get("author") != author:
-                continue
-            if category_id and int(post.get("category_id") or 0) != category_id:
-                continue
-            if needle and needle not in (
-                    (post.get("body_text") or "") + " "
-                    + (post.get("body_bbcode") or "") + " "
-                    + titles.get(post.get("topic_id"), "")).lower():
-                continue
-            buffered.append(post)
+    # -- search ---------------------------------------------------------
+    # Semantics are defined once in forum_index/searching.py: token
+    # queries match every token as a word prefix across body_text,
+    # body_bbcode, author and topic title; other queries are literal
+    # substrings. Token queries use the FTS5 index when available and
+    # fall back to per-token LIKE (a superset: also mid-word) when it
+    # is not, so search never breaks. Results always merge the write
+    # buffer over the DB, newest first, and pagination slices the
+    # merged list -- fetching the top (limit+offset) from each source
+    # is sufficient, because any post in the merged top N ranks in
+    # the top N of its own source.
+    @staticmethod
+    def _fts_missing(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(s in msg for s in (
+            "no such table: posts_fts", "no such table: topics_fts",
+            "no such module", "fts5", "unable to use function match"))
+
+    def _search_posts_db(self, q, author, category_id, fetch):
+        """Top `fetch` matching DB rows, newest first (no buffer)."""
+        filters, filter_args = [], []
+        if author:
+            filters.append("p.author = ?")
+            filter_args.append(author)
+        if category_id:
+            filters.append("p.category_id = ?")
+            filter_args.append(category_id)
+        if q and is_token_query(q) and self._fts_available is not False:
+            # Per token: the token may match the post itself or its
+            # topic title/author, so multi-token queries can span
+            # fields ("platformer coyote": title + body).
+            where, args = [], []
+            for token in query_tokens(q):
+                expr = fts_match_expr([token])
+                where.append(
+                    "(p.id IN (SELECT rowid FROM posts_fts "
+                    "WHERE posts_fts MATCH ?) "
+                    "OR p.topic_id IN (SELECT rowid FROM topics_fts "
+                    "WHERE topics_fts MATCH ?))")
+                args += [expr, expr]
+            try:
+                # Narrow inner query first (ids only, sorted, limited)
+                # so a common term matching most of the table does
+                # not materialise body_text/body_bbcode for every
+                # match before LIMIT; wide columns join only for the
+                # page. ~2x faster on common terms in local bench.
+                return self.query(
+                    f"""SELECT {self._POST_COLS} FROM (
+                            SELECT p.id AS pid FROM posts p
+                            WHERE {' AND '.join(where + filters)}
+                            ORDER BY p.created_at DESC, p.id DESC
+                            LIMIT ?) s
+                        JOIN posts p ON p.id=s.pid
+                        LEFT JOIN topics t ON t.id=p.topic_id
+                        LEFT JOIN categories c ON c.id=p.category_id
+                        ORDER BY p.created_at DESC, p.id DESC""",
+                    args + filter_args + [fetch])
+            except Exception as exc:
+                if self._fts_missing(exc):
+                    self._fts_available = False
+                    self._fts_error = str(exc)
+                print(f"FTS search failed, LIKE fallback: {exc}")
+                # fall through to LIKE below
         where, args = [], []
         if q:
-            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("(p.body_text LIKE ? ESCAPE '\\' OR p.body_bbcode LIKE ? ESCAPE '\\' OR t.title LIKE ? ESCAPE '\\')")
-            args += [like, like, like]
-        if author:
-            where.append("p.author = ?")
-            args.append(author)
-        if category_id:
-            where.append("p.category_id = ?")
-            args.append(category_id)
-        clause = ("WHERE " + " AND ".join(where)) if where else ""
-        rows = self.query(
+            if is_token_query(q):
+                for token in query_tokens(q):
+                    like = like_pattern(token)
+                    where.append(
+                        "(p.body_text LIKE ? ESCAPE '\\' "
+                        "OR p.body_bbcode LIKE ? ESCAPE '\\' "
+                        "OR p.author LIKE ? ESCAPE '\\' "
+                        "OR t.title LIKE ? ESCAPE '\\')")
+                    args += [like, like, like, like]
+            else:
+                like = like_pattern(q)
+                where.append(
+                    "(p.body_text LIKE ? ESCAPE '\\' "
+                    "OR p.body_bbcode LIKE ? ESCAPE '\\' "
+                    "OR p.author LIKE ? ESCAPE '\\' "
+                    "OR t.title LIKE ? ESCAPE '\\')")
+                args += [like, like, like, like]
+        clause = ("WHERE " + " AND ".join(where + filters)) \
+            if (where or filters) else ""
+        return self.query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
                 {clause}
                 ORDER BY p.created_at DESC, p.id DESC LIMIT ?""",
-            args + [limit + offset + len(buffered)],
-        )
+            args + filter_args + [fetch])
+
+    def search_posts(self, q: str = "", author: str = "",
+                     category_id: int = 0, limit: int = 50,
+                     offset: int = 0) -> list[dict]:
+        q = (q or "").strip()
+        need = limit + offset
+        rows = self._search_posts_db(q, author, category_id, need)
+        # Buffered (not yet flushed) matches, newest first. If the DB
+        # already filled the page, buffered posts at/older than its
+        # oldest row cannot enter the merged top `need` (there are
+        # already `need` newer unique DB posts), so stop scanning
+        # there instead of walking the whole buffer.
+        cutoff = self._post_sort_key(rows[-1]) if len(rows) >= need \
+            and need > 0 else None
+        with self._buffer_lock:
+            titles = {tid: (t.get("title") or "")
+                      for tid, t in self._buf_topics.items()}
+        buffered = []
+        candidates = sorted(self.buffered_rows("posts"),
+                            key=self._post_sort_key, reverse=True)
+        for post in candidates:
+            if cutoff is not None \
+                    and self._post_sort_key(post) <= cutoff:
+                break
+            if author and post.get("author") != author:
+                continue
+            if category_id and int(post.get("category_id") or 0) \
+                    != category_id:
+                continue
+            if q and not matches_query(
+                    q, post.get("body_text"), post.get("body_bbcode"),
+                    post.get("author"),
+                    titles.get(post.get("topic_id"), "")):
+                continue
+            buffered.append(post)
+            if len(buffered) >= need:
+                break
         merged = self._merge_posts(rows, buffered)
         merged.sort(key=self._post_sort_key, reverse=True)
         return merged[offset:offset + limit]
 
-    def search_topics(self, q: str = "", limit: int = 50, offset: int = 0) -> list[dict]:
-        needle = q.lower()
-        buffered = [t for t in self.buffered_rows("topics")
-                    if not needle
-                    or needle in (t.get("title") or "").lower()
-                    or needle in (t.get("author") or "").lower()]
-        fetch = limit + offset + len(buffered)
-        if not q:
-            rows = self.query(
-                """SELECT t.*, c.name AS category_name FROM topics t
-                   LEFT JOIN categories c ON c.id=t.category_id
-                   ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
-                [fetch])
-        else:
-            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            rows = self.query(
-                """SELECT t.*, c.name AS category_name FROM topics t
-                   LEFT JOIN categories c ON c.id=t.category_id
-                   WHERE t.title LIKE ? ESCAPE '\\' OR t.author LIKE ? ESCAPE '\\'
-                   ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
-                [like, like, fetch],
-            )
+    def search_topics(self, q: str = "", limit: int = 50,
+                      offset: int = 0) -> list[dict]:
+        q = (q or "").strip()
+        need = limit + offset
+        rows = None
+        if q and is_token_query(q) and self._fts_available is not False:
+            try:
+                rows = self.query(
+                    """SELECT t.*, c.name AS category_name FROM (
+                           SELECT t.id AS tid FROM topics t
+                           WHERE t.id IN (SELECT rowid FROM topics_fts
+                                          WHERE topics_fts MATCH ?)
+                           ORDER BY t.last_post_at DESC, t.id DESC
+                           LIMIT ?) s
+                       JOIN topics t ON t.id=s.tid
+                       LEFT JOIN categories c ON c.id=t.category_id
+                       ORDER BY t.last_post_at DESC, t.id DESC""",
+                    [fts_match_expr(query_tokens(q)), need])
+            except Exception as exc:
+                if self._fts_missing(exc):
+                    self._fts_available = False
+                    self._fts_error = str(exc)
+                print(f"FTS topic search failed, LIKE fallback: {exc}")
+                rows = None
+        if rows is None:
+            if not q:
+                rows = self.query(
+                    """SELECT t.*, c.name AS category_name FROM topics t
+                       LEFT JOIN categories c ON c.id=t.category_id
+                       ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
+                    [need])
+            else:
+                where, args = [], []
+                terms = query_tokens(q) if is_token_query(q) else [q]
+                for term in terms:
+                    like = like_pattern(term)
+                    where.append(
+                        "(t.title LIKE ? ESCAPE '\\' "
+                        "OR t.author LIKE ? ESCAPE '\\')")
+                    args += [like, like]
+                rows = self.query(
+                    f"""SELECT t.*, c.name AS category_name FROM topics t
+                        LEFT JOIN categories c ON c.id=t.category_id
+                        WHERE {' AND '.join(where)}
+                        ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
+                    args + [need])
+        cutoff = (rows[-1].get("last_post_at") or "",
+                  int(rows[-1]["id"])) if len(rows) >= need \
+            and need > 0 else None
+        buffered = []
+        candidates = sorted(
+            self.buffered_rows("topics"),
+            key=lambda t: (t.get("last_post_at") or "", int(t["id"])),
+            reverse=True)
+        for topic in candidates:
+            key = (topic.get("last_post_at") or "", int(topic["id"]))
+            if cutoff is not None and key <= cutoff:
+                break
+            if q and not matches_query(q, topic.get("title"),
+                                       topic.get("author")):
+                continue
+            buffered.append(topic)
+            if len(buffered) >= need:
+                break
         merged = self._merge_topics(rows, buffered)
         merged.sort(key=lambda t: (t.get("last_post_at") or "",
                                    int(t["id"])), reverse=True)
@@ -1172,4 +1491,7 @@ class Database:
             "newest_post_at": row.get("newest_post_at") or "",
             "oldest_post_at": row.get("oldest_post_at") or "",
             "last_run": last_run[0] if last_run else None,
+            # True once the FTS5 index is built; False means search
+            # is on the LIKE fallback (see _init_fts).
+            "search_fts": bool(self._fts_available),
         }

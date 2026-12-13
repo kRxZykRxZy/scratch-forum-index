@@ -18,6 +18,8 @@ from __future__ import annotations
 import bisect
 import threading
 
+from .searching import matches_query
+
 MB = 1_000_000
 DEFAULT_CACHE_MB = 100
 # Per-post allowance for dict/list/int/str object overhead beyond the
@@ -148,25 +150,36 @@ class LatestPostsCache:
                     for _c, pid in reversed(self._keys[start:end])]
 
     def search(self, q: str = "", author: str = "", category_id: int = 0,
-               limit: int = 50) -> list[dict]:
-        needle = q.lower()
+               limit: int = 50,
+               stop_before_key: tuple | None = None) -> list[dict]:
+        """Newest-first matches, same semantics as DB search
+        (forum_index/searching.py: token-prefix across body_text,
+        body_bbcode, author, topic title).
+
+        ``stop_before_key`` is a (created_at, id) cutoff: scanning
+        stops at the first post at/older than it. Callers merging
+        with a full DB page pass that page's oldest key -- older
+        cache matches cannot enter the merged page, so a byte-budget
+        cache holding tens of thousands of posts is not walked in
+        full for a common term."""
+        q = (q or "").strip()
         out = []
         with self._lock:
-            posts = [self._posts[pid]
-                     for _c, pid in reversed(self._keys)]
-        for post in posts:
+            keys = self._keys
+            if stop_before_key is not None:
+                keys = keys[bisect.bisect_right(keys, stop_before_key):]
+            posts = self._posts
+            snapshot = [posts[pid] for _c, pid in reversed(keys)
+                        if pid in posts]
+        for post in snapshot:
             if author and post.get("author") != author:
                 continue
             if category_id and int(post.get("category_id") or 0) != category_id:
                 continue
-            if needle:
-                haystack = (
-                    (post.get("body_text") or "") + " "
-                    + (post.get("body_bbcode") or "") + " "
-                    + (post.get("topic_title") or "")
-                ).lower()
-                if needle not in haystack:
-                    continue
+            if q and not matches_query(
+                    q, post.get("body_text"), post.get("body_bbcode"),
+                    post.get("author"), post.get("topic_title")):
+                continue
             out.append(post)
             if len(out) >= limit:
                 break
