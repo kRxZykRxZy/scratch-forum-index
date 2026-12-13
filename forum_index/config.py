@@ -153,28 +153,51 @@ class Config:
     # Bounded fetch->write queue: when full, fetch workers block instead
     # of accumulating parsed pages in RAM (backpressure).
     scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
+    # Posts per topic page. Scratch serves 20 and no page-size query
+    # parameter is known to work (investigated 2026-12-13: 20 posts /
+    # 25 topics per page, no documented per_page-style parameter), so
+    # 20 is the largest SAFE value. Only raise this together with
+    # SCRAPE_PAGE_SIZE_PARAM after Scraper.probe_posts_per_page()
+    # proves a parameter returns more posts -- and note existing
+    # topic_page cursors are in 20-per-page units.
+    scrape_posts_per_page: int = max(
+        1, min(_int("SCRAPE_POSTS_PER_PAGE", 20), 200))
+    scrape_page_size_param: str = os.environ.get(
+        "SCRAPE_PAGE_SIZE_PARAM", "").strip()
+    # Bounded shared HTTP connection pool per fetcher/process:
+    # persistent keepalive connections are reused across threads, so
+    # TLS handshakes are paid once per pooled connection, not once
+    # per fetch thread. Pool exhaustion waits instead of opening
+    # unbounded connections.
+    scrape_http_connections: int = max(
+        1, min(_int("SCRAPE_HTTP_CONNECTIONS", 64), 512))
+    # Prefetch pipeline window: fetch+parse jobs kept ahead of the
+    # consumer so workers never idle while writes/checkpoints run.
+    # 0 = auto (~2x worker capacity, hard-capped). Submission pauses
+    # when the DB write buffer nears its byte cap or the write queue
+    # is full (RAM backpressure).
+    scrape_prefetch_pages: int = max(
+        0, min(_int("SCRAPE_PREFETCH_PAGES", 0), 4096))
     # Scraped categories/topics/posts (and scrape_state checkpoints) are
-    # buffered in memory and flushed to Turso/SQLite in slices every
-    # DB_FLUSH_SECONDS (default 10) instead of writing every page as it
-    # arrives. The latest-posts cache still updates immediately, so the
-    # UI sees new posts at once. 0 = write through immediately.
-    # Flush also happens on pause/shutdown/admin button, at the end of
-    # a scrape run, and early if the buffer hits the RAM caps below
-    # (defaults sized for a full 60s at the 10 req/s hard cap:
-    # ~600 pages x 20 posts = ~12k posts, well under the caps).
+    # buffered in memory and flushed to Turso/SQLite every
+    # DB_FLUSH_SECONDS (default 600 = 10 minutes) instead of writing
+    # every page as it arrives. The latest-posts cache still updates
+    # immediately, so the UI sees new posts at once. 0 = write
+    # through immediately. There is NO row cap: the only early-flush
+    # trigger is the 100MB buffer byte cap below. Flush also happens
+    # on pause/shutdown, at the end of a scrape run, and via the
+    # admin panel's async Flush now button.
     db_flush_seconds: float = max(
-        0.0, min(_float("DB_FLUSH_SECONDS", 10.0), 3600.0))
-    db_buffer_max_rows: int = max(
-        100, min(_int("DB_BUFFER_MAX_ROWS", 20_000), 200_000))
+        0.0, min(_float("DB_FLUSH_SECONDS", 600.0), 3600.0))
     db_buffer_max_bytes: int = max(
-        1_048_576, min(_int("DB_BUFFER_MAX_BYTES", 67_108_864),
+        1_048_576, min(_int("DB_BUFFER_MAX_BYTES", 100_000_000),
                        536_870_912))
     # Rows per async flush slice. Flushing runs on a dedicated worker
-    # thread (never in a writer/fetcher), in small frequent slices:
-    # whenever the buffer holds a slice, slices drain back-to-back;
-    # DB_FLUSH_SECONDS is only the max lag at low rates. A slice that
-    # fails/times out merges only its failed rows back and retries
-    # after a short backoff. Admin/pause/shutdown drain everything.
+    # thread (never in a writer/fetcher): a timer/cap/admin drain
+    # writes 500-row slices back-to-back until done (cap drains stop
+    # once back under the byte cap). A slice that fails/times out
+    # merges only its failed rows back and retries after a short
+    # backoff instead of waiting another interval.
     db_flush_slice_rows: int = max(
         50, min(_int("DB_FLUSH_SLICE_ROWS", 500), 20_000))
     scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)

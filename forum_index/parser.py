@@ -9,6 +9,8 @@ import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
+from . import cpp_hot
+
 VOID = {"br", "img", "hr", "meta", "link", "input", "area", "base", "col",
         "embed", "source", "track", "wbr"}
 
@@ -112,7 +114,7 @@ _MONTHS = {m: i + 1 for i, m in enumerate(
      "jul", "aug", "sep", "oct", "nov", "dec"])}
 
 
-def normalize_date(text: str, now: datetime | None = None) -> str:
+def normalize_date_py(text: str, now: datetime | None = None) -> str:
     """Return 'YYYY-MM-DD HH:MM:SS' (UTC) or '' if unparseable."""
     if not text:
         return ""
@@ -147,7 +149,7 @@ def _by_author(text: str) -> str:
     return m.group(1) if m else ""
 
 
-def max_page(html: str) -> int:
+def max_page_py(html: str) -> int:
     pages = [int(n) for n in re.findall(r"[?&]page=(\d+)", html)]
     return max(pages) if pages else 1
 
@@ -163,7 +165,7 @@ KNOWN_GROUPS = (
 )
 
 
-def parse_categories(html: str) -> list[dict]:
+def parse_categories_py(html: str) -> list[dict]:
     root = parse_dom(html)
     categories: dict[int, dict] = {}
     group = ""
@@ -213,7 +215,7 @@ def parse_categories(html: str) -> list[dict]:
 # Topic list: /discuss/{category_id}/?page=N  (latest activity first)
 # --------------------------------------------------------------------------
 
-def parse_topic_list(html: str, category_id: int) -> list[dict]:
+def parse_topic_list_py(html: str, category_id: int) -> list[dict]:
     root = parse_dom(html)
     topics: dict[int, dict] = {}
     for row in root.find_all("tr"):
@@ -454,7 +456,7 @@ def html_to_bbcode(node: Node) -> str:
 # Topic posts: /discuss/topic/{id}/?page=N
 # --------------------------------------------------------------------------
 
-def parse_topic_title(html: str) -> str:
+def parse_topic_title_py(html: str) -> str:
     root = parse_dom(html)
     for tag in ("h1",):
         for node in root.find_all(tag):
@@ -492,7 +494,7 @@ def _ancestors(node: Node):
         parent = parent.parent
 
 
-def parse_posts(html: str, topic_id: int, category_id: int = 0,
+def parse_posts_py(html: str, topic_id: int, category_id: int = 0,
                 page: int = 1, per_page: int = 20) -> list[dict]:
     root = parse_dom(html)
     posts: dict[int, dict] = {}
@@ -573,3 +575,54 @@ def parse_posts(html: str, topic_id: int, category_id: int = 0,
         if not post["position"]:
             post["position"] = (page - 1) * per_page + index + 1
     return ordered
+
+
+# --------------------------------------------------------------------------
+# Public entry points: C++ hot components when built (cpp/forum_hot.cpp
+# via cpp_hot), original Python implementations above as fallback.
+# Outputs are identical (differential tests in tests/test_cpp_hot.py).
+# --------------------------------------------------------------------------
+
+def normalize_date(text: str, now: datetime | None = None) -> str:
+    result = cpp_hot.normalize_date(text, now)
+    return result if result is not None else normalize_date_py(text, now)
+
+
+def max_page(html: str) -> int:
+    result = cpp_hot.max_page(html)
+    return result if result is not None else max_page_py(html)
+
+
+def parse_categories(html: str) -> list[dict]:
+    result = cpp_hot.parse_categories(html)
+    return result if result is not None else parse_categories_py(html)
+
+
+def parse_topic_list(html: str, category_id: int) -> list[dict]:
+    result = cpp_hot.parse_topic_list(html, category_id)
+    return (result if result is not None
+            else parse_topic_list_py(html, category_id))
+
+
+def parse_topic_title(html: str) -> str:
+    result = cpp_hot.parse_topic_title(html)
+    return result if result is not None else parse_topic_title_py(html)
+
+
+def parse_posts(html: str, topic_id: int, category_id: int = 0,
+                page: int = 1, per_page: int = 20) -> list[dict]:
+    result = cpp_hot.parse_posts(html, topic_id, category_id, page,
+                                 per_page)
+    return (result if result is not None
+            else parse_posts_py(html, topic_id, category_id, page,
+                                per_page))
+
+
+def dedupe_rows(rows: list[dict], key: str = "id") -> list[dict]:
+    """Dedupe by key: first-insertion order, last value wins."""
+    # Python dict dedupe beats serialising rows into C++; the C++
+    # dedupe runs where data is already native (parser/cache).
+    by_key: dict = {}
+    for index, row in enumerate(rows):
+        by_key[row.get(key, ("__missing__", index))] = row
+    return list(by_key.values())

@@ -3,7 +3,7 @@ services:
     name: scratch-forum-index
     runtime: python
     plan: free
-    buildCommand: "cd frontend && npm install && npm run build"
+    buildCommand: "(python3 cpp/build.py || true) && cd frontend && npm install && npm run build"  # C++ hot parser if a compiler exists; Python fallback otherwise
     startCommand: python3 app.py
     healthCheckPath: /health
     envVars:
@@ -40,15 +40,17 @@ services:
       - key: WRITE_PIPELINE_TIMEOUT_SECONDS
         value: "10"
       - key: DB_FLUSH_SECONDS
-        value: "10"  # async flush worker, max 10s lag, 500-row slices
+        value: "600"  # flush to Turso every 10 minutes (500-row slices)
       - key: DB_FLUSH_SLICE_ROWS
         value: "500"
-      - key: DB_BUFFER_MAX_ROWS
-        value: "20000"  # early flush cap (RAM-safe)
       - key: DB_BUFFER_MAX_BYTES
-        value: "67108864"
+        value: "100000000"  # only early-flush trigger: 100MB buffer cap, no row cap
       - key: SCRAPE_QUEUE_SIZE
         value: "32"
+      - key: SCRAPE_HTTP_CONNECTIONS
+        value: "64"  # bounded keepalive pool, TLS reuse
+      - key: SCRAPE_PREFETCH_PAGES
+        value: "0"  # 0 = auto prefetch window
       - key: ADMIN_PASSWORD
         sync: false        # set in Render dashboard (secret, never commit)
       - key: POSTS_COUNT_REFRESH_SECONDS

@@ -49,10 +49,12 @@ python3 scraper.py stats
   User-Agent. Admin shows cores/processes/threads + measured req/s.
 - **Async batched Turso writes:** scraped posts/topics/categories (and
   scrape checkpoints) buffer in memory — deduped by ID — and a
-  dedicated flush worker thread drains them in small frequent slices
-  (`DB_FLUSH_SLICE_ROWS`, default 500) back-to-back whenever a slice
-  has accumulated; `DB_FLUSH_SECONDS` (default **10s**) is only the
-  max lag at low rates. Writers/fetchers never execute or wait on a
+  dedicated flush worker thread drains them every
+  `DB_FLUSH_SECONDS` (default **600s = 10 minutes**) in 500-row
+  slices (`DB_FLUSH_SLICE_ROWS`) back-to-back. There is no row cap:
+  the only early trigger is the **100MB** buffer byte cap
+  (`DB_BUFFER_MAX_BYTES`), which flushes early until back under the
+  cap. Writers/fetchers never execute or wait on a
   flush, however slow Turso is; tables flush in parallel, pipelines
   have a per-chunk timeout (`WRITE_PIPELINE_TIMEOUT_SECONDS`, default
   10s) with split/retry, and admin shows live flush progress
@@ -69,7 +71,7 @@ python3 scraper.py stats
   run recording is best-effort, and failed phases resume from
   checkpoints after a short backoff (admin shows retry count).
   The latest-posts cache and read APIs merge buffered rows, so the UI
-  sees new posts immediately — only durability lags up to a minute,
+  sees new posts immediately — only durability lags up to 10 minutes,
   and checkpoints never persist ahead of the rows they cover.
 - **Concurrent Turso writes:** parsed pages flow through a bounded queue
   (`SCRAPE_QUEUE_SIZE`, auto-sized to the worker pool — full queue
@@ -78,6 +80,48 @@ python3 scraper.py stats
   pipelines. A global semaphore caps in-flight Turso pipelines at
   `WRITE_CONCURRENCY` across all threads. Local SQLite is single-writer
   and automatically collapses to one writer.
+- **C++ hot components (optional):** forum HTML parsing,
+  HTML→BBCode/text conversion, in-page dedupe and the latest-posts
+  cache index are implemented in dependency-free C++17
+  (`cpp/forum_hot.cpp`, loaded via ctypes from `forum_index/cpp_hot.py`).
+  Build with `python3 cpp/build.py` (g++/clang++/MSVC; Render's build
+  command tries it non-fatally, Windows local works the same). If the
+  binary is missing or `FORUM_HOT=0`, everything falls back to the
+  original Python implementations with identical output (differential
+  tests in `tests/test_cpp_hot.py`). Measured locally
+  (`python3 cpp/bench.py`): ~9-10x faster topic-page parsing,
+  ~9x topic lists, ~4x cache insert, ~2.7x cache fill. Generic row
+  dedupe stays a Python dict (serialising rows into C++ is slower);
+  C++ dedupe runs where data is already native.
+- **Pagination:** Scratch serves **20 posts per topic page** (25
+  topics per category page) and no page-size query parameter is known
+  to work (investigated 2026-12-13), so 20 is the largest safe value —
+  guessing a parameter the server ignores would skip pages and lose
+  posts. `Scraper.probe_posts_per_page(topic_id, expected_posts)`
+  verifies candidate parameters (`per_page`, `posts_per_page`,
+  `page_size`, `limit`, `count`) through the rate limiter and only
+  reports one that really returns >20 posts. Raising
+  `SCRAPE_POSTS_PER_PAGE` + `SCRAPE_PAGE_SIZE_PARAM` afterwards also
+  invalidates existing `topic_page` cursors (20-per-page units).
+- **HTTP:** bounded shared keepalive connection pool per process
+  (`SCRAPE_HTTP_CONNECTIONS`, default 64) — threads check connections
+  out/in, TLS handshakes are paid once per pooled connection, stale
+  pooled connections retry transparently, redirects follow hop by hop
+  through the rate limiter. `Accept-Encoding: gzip, deflate` always,
+  plus `br` if brotli is installed and `zstd` on Python 3.14+ (never
+  required dependencies). HTTP/2 is deliberately not implemented:
+  stdlib has no HTTP/2 client and hand-rolling HPACK/flow control is
+  heavy/risky; persistent HTTP/1.1 + compression gets the practical
+  win. `python3 cpp/bench_http.py` benchmarks pool vs fresh
+  connections locally.
+- **Prefetch pipeline:** a producer thread keeps fetch+parse jobs
+  ahead of the consumer in a bounded result queue
+  (`SCRAPE_PREFETCH_PAGES`, default ~2x worker capacity), so workers
+  never idle while writes/checkpoints run; backfill also prefetches
+  the next topic-list page while the current page's topics scrape.
+  Submission pauses when the DB write buffer nears its 100MB cap
+  (requesting an async drain) or the write queue is full — RAM stays
+  bounded on Render free.
 - **Resumable:** backfill checkpoints category-page and topic-page cursors in
   the `scrape_state` table after every page. Kill it any time; re-running
   continues where it stopped.
@@ -273,7 +317,7 @@ marked stale instead of dropping.
 1. Push this folder to a GitHub repo.
 2. Render → **New → Web Service** → connect the repo.
    - Runtime: Python 3
-   - Build command: `cd frontend && npm install && npm run build`
+   - Build command: `(python3 cpp/build.py || true) && cd frontend && npm install && npm run build`
    - Start command: `python3 app.py`  (serves frontend/dist + API)
    - Instance: **Free**
    - (Or use the included `render.yaml` blueprint.)
@@ -281,7 +325,7 @@ marked stale instead of dropping.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=10`, `SCRAPE_CPU_FRACTION=0`, `SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0` (single-process on 0.1 CPU)
+   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=600`, `SCRAPE_CPU_FRACTION=0`, `SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0` (single-process on 0.1 CPU)
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -304,9 +348,13 @@ See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `SCRAPE_CPU_FRACTION_AFTER_BACKFILL` (default 0.7), `SCRAPE_PROCESSES`,
 `SCRAPE_THREADS_PER_PROCESS`, `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`
 (default 8), `WRITE_BATCH_ROWS`, `WRITE_PIPELINE_TIMEOUT_SECONDS`,
-`DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,
+`DB_FLUSH_SECONDS` (default 600), `DB_BUFFER_MAX_BYTES`
+(default 100000000, the only early-flush cap),
 `DB_FLUSH_SLICE_ROWS`, `WRITE_PIPELINE_MAX_BYTES`,
-`SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,
+`SCRAPE_QUEUE_SIZE`, `SCRAPE_POSTS_PER_PAGE` (default 20, see
+Pagination), `SCRAPE_PAGE_SIZE_PARAM`, `SCRAPE_HTTP_CONNECTIONS`
+(default 64), `SCRAPE_PREFETCH_PAGES` (default 0 = auto), `FORUM_HOT`
+(0 disables the C++ components), `FORUM_HOT_LIB`, `SCRAPE_ON_START`,
 `SCRAPE_INTERVAL_MINUTES`, `SCRAPE_MODE`, `SCRAPE_LIFECYCLE`,
 `REINDEX_INTERVAL_MINUTES`, `REINDEX_TOPICS_PER_CATEGORY`,
 `STATS_CACHE_SECONDS`, `POSTS_COUNT_REFRESH_SECONDS` (default 15),

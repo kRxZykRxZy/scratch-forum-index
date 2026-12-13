@@ -130,7 +130,7 @@ class PoolTests(unittest.TestCase):
 
 
 class AsyncFlushTests(unittest.TestCase):
-    def test_backlog_slices_drain_without_explicit_flush(self):
+    def test_backlog_stays_buffered_until_manual_flush(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = sqlite_db(tmp, flush_seconds=60)
             try:
@@ -140,6 +140,12 @@ class AsyncFlushTests(unittest.TestCase):
                      "body_text": f"p{i}",
                      "created_at": "2026-01-01", "position": i}
                     for i in range(1, 13)])
+                # No row cap / slice trigger: backlog alone (timer
+                # is 60s away) must not flush.
+                time.sleep(0.3)
+                self.assertEqual(db.buffer_stats()["buffered_total"], 12)
+                # Manual async flush drains it in slices.
+                db.request_flush_async("admin")
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     if db.buffer_stats()["buffered_total"] == 0:
@@ -169,8 +175,9 @@ class AsyncFlushTests(unittest.TestCase):
                     {"id": i, "topic_id": 1, "author": "a",
                      "body_text": "x", "created_at": "2026-01-01",
                      "position": i} for i in range(1, 5)])
-                # Returns at once; the 0.6s flush runs on the worker.
+                # Returns at once; flush runs async on the worker.
                 self.assertLess(time.monotonic() - started, 0.3)
+                db.request_flush_async("admin")
                 deadline = time.monotonic() + 5
                 saw_progress = False
                 while time.monotonic() < deadline:
@@ -198,15 +205,27 @@ class AsyncFlushTests(unittest.TestCase):
         self.assertEqual(db.buffer_stats()
                          ["write_pipeline_timeout_seconds"], 7)
 
-    def test_flush_seconds_default_10_everywhere(self):
-        self.assertEqual(CONFIG.db_flush_seconds, 10)
+    def test_flush_defaults_600s_100mb_no_row_cap(self):
+        # Local .env / Render dashboard can override; defaults and
+        # shipped templates must agree on 10 minutes / 100MB.
+        self.assertFalse(hasattr(CONFIG, "db_buffer_max_rows"))
         root = os.path.join(os.path.dirname(__file__), "..")
-        for name in (".env", ".env.example"):
-            with open(os.path.join(root, name)) as fh:
-                self.assertIn("DB_FLUSH_SECONDS=10", fh.read(), name)
+        with open(os.path.join(root, "forum_index", "config.py")) as fh:
+            source = fh.read()
+        self.assertIn('_float("DB_FLUSH_SECONDS", 600.0)', source)
+        self.assertIn('_int("DB_BUFFER_MAX_BYTES", 100_000_000)', source)
+        self.assertNotIn("DB_BUFFER_MAX_ROWS", source)
+        with open(os.path.join(root, ".env.example")) as fh:
+            example = fh.read()
+        self.assertIn("DB_FLUSH_SECONDS=600", example)
+        self.assertIn("DB_BUFFER_MAX_BYTES=100000000", example)
+        self.assertNotIn("DB_BUFFER_MAX_ROWS", example)
         with open(os.path.join(root, "render.yaml")) as fh:
             text = fh.read()
-        self.assertIn('key: DB_FLUSH_SECONDS\n        value: "10"', text)
+        self.assertIn('key: DB_FLUSH_SECONDS\n        value: "600"', text)
+        self.assertIn('key: DB_BUFFER_MAX_BYTES\n'
+                      '        value: "100000000"', text)
+        self.assertNotIn("DB_BUFFER_MAX_ROWS", text)
         self.assertIn('key: SCRAPE_CPU_FRACTION\n        value: "0"', text)
 
 

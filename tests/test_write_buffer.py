@@ -1,5 +1,7 @@
-"""Write-buffer tests: scraped rows flush to the DB in batches every
-DB_FLUSH_SECONDS (default 10), not page by page. Cache/UI reads see
+"""Write-buffer tests: scraped rows flush to the DB every
+DB_FLUSH_SECONDS (default 600 = 10 minutes), early only at the
+100MB byte cap (no row cap), or via async admin Flush now.
+Cache/UI reads see
 buffered rows immediately; checkpoints never persist ahead of rows."""
 import json
 import os
@@ -20,14 +22,12 @@ from forum_index.scraper import Scraper
 from forum_index.web import App, serve
 
 
-def buffered_db(tmp, flush_seconds=60, max_rows=20_000,
-                max_bytes=67_108_864):
+def buffered_db(tmp, flush_seconds=60, max_bytes=100_000_000):
     config = Config()
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
     config.db_flush_seconds = flush_seconds
-    config.db_buffer_max_rows = max_rows
     config.db_buffer_max_bytes = max_bytes
     db = Database(config)
     db.init_schema()
@@ -212,18 +212,25 @@ class TimerAndCapTests(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_row_cap_flushes_early(self):
+    def test_no_row_cap_rows_stay_buffered(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db = buffered_db(tmp, flush_seconds=60, max_rows=3)
+            db = buffered_db(tmp, flush_seconds=60)
             try:
-                db.upsert_posts([post(1), post(2)])
+                db.flush_slice_rows = 5
+                # Far past a slice and any old row cap: still buffered
+                # until the timer or a manual flush.
+                db.upsert_posts([post(i) for i in range(1, 2001)])
+                time.sleep(0.3)
                 self.assertEqual(raw_count(db, "posts"), 0)
-                db.upsert_posts([post(3)])  # hits cap -> async flush
+                self.assertEqual(db.buffer_stats()["buffered_posts"],
+                                 2000)
+                self.assertNotIn("buffer_max_rows", db.buffer_stats())
+                db.request_flush_async("admin")
                 self.assertTrue(wait_until(
-                    lambda: raw_count(db, "posts") == 3))
-                self.assertEqual(db.buffer_stats()["last_flush_reason"],
-                                 "cap")
+                    lambda: raw_count(db, "posts") == 2000))
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)
+                self.assertEqual(db.buffer_stats()["last_flush_reason"],
+                                 "admin")
             finally:
                 db.close()
 
@@ -508,8 +515,9 @@ class FlushResilienceTests(unittest.TestCase):
                 stats = db.buffer_stats()
                 self.assertEqual(stats["buffered_posts"], 15)
                 self.assertEqual(stats["buffered_states"], 1)
-                # Next slice is scheduled promptly, not in 60s.
-                self.assertLessEqual(stats["seconds_until_flush"], 1.1)
+                # A direct slice leaves the remainder for the next
+                # timer/admin drain (worker drains slices itself).
+                self.assertGreater(stats["seconds_until_flush"], 50)
                 db.flush_buffer(reason="timer", max_rows=10)
                 self.assertEqual(raw_count(db, "posts"), 20)
                 self.assertEqual(db.buffer_stats()["buffered_states"], 1)
@@ -539,22 +547,23 @@ class FlushResilienceTests(unittest.TestCase):
 
     def test_cap_flush_never_blocks_writer_behind_flush(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db = buffered_db(tmp, flush_seconds=60, max_rows=5)
+            db = buffered_db(tmp, flush_seconds=60, max_bytes=2000)
             try:
                 db._cap_hard_wait_seconds = 0.2
                 db._flush_lock.acquire()  # a flush is "in progress"
                 try:
                     started = time.monotonic()
-                    # Hits cap, then 2x cap: must return, not stall
-                    # behind the held flush lock or raise.
-                    db.upsert_posts([post(i) for i in range(1, 11)])
+                    # Byte cap hit many times over: must return, not
+                    # stall behind the held flush lock or raise.
+                    db.upsert_posts([post(i, body_text="x" * 500)
+                                     for i in range(1, 11)])
                     elapsed = time.monotonic() - started
                 finally:
                     db._flush_lock.release()
                 self.assertLess(elapsed, 1.5)
                 self.assertLessEqual(db.buffer_stats()["buffered_posts"], 10)
-                # Async worker slices the backlog down on its own.
-                db.upsert_posts([post(11)])
+                # Async worker drains back under the cap on its own.
+                db.upsert_posts([post(11, body_text="x" * 500)])
                 self.assertTrue(wait_until(
                     lambda: raw_count(db, "posts") == 11))
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)

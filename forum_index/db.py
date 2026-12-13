@@ -26,12 +26,14 @@ rows in failed chunks merge back into the buffer for the next flush.
 
 Write buffering: scraped categories/topics/posts and scrape_state
 checkpoints are buffered in memory (deduped by ID, last scrape wins)
-and flushed by a DEDICATED async worker thread in small frequent
-slices (DB_FLUSH_SLICE_ROWS, default 500): whenever a slice has
-accumulated it drains back-to-back with the next, DB_FLUSH_SECONDS
-(default 10) is only the max lag at low scrape rates, and writers/
-fetchers never execute or wait on a flush (RAM-cap hits just wake
-the worker). Tables flush in parallel, pipelines have a short
+and flushed by a DEDICATED async worker thread every
+DB_FLUSH_SECONDS (default 600 = 10 minutes), in 500-row slices
+(DB_FLUSH_SLICE_ROWS) drained back-to-back. There is no row cap:
+the only early trigger is the 100MB buffer byte cap
+(DB_BUFFER_MAX_BYTES), which flushes early until back under the
+cap. Writers/fetchers never execute or wait on a flush (cap hits
+just wake the worker); the admin Flush now button queues the same
+async drain. Tables flush in parallel, pipelines have a short
 per-chunk timeout (WRITE_PIPELINE_TIMEOUT_SECONDS, default 10) with
 split/retry, and live progress is in buffer_stats for admin.
 Pause/shutdown flushes still drain everything synchronously; the
@@ -451,18 +453,16 @@ class Database:
         # --- write buffer (see module docstring) ---
         # getattr default 0 keeps old Config-like test doubles on the
         # immediate-write behaviour they were written against; the real
-        # Config defaults DB_FLUSH_SECONDS to 10.
+        # Config defaults DB_FLUSH_SECONDS to 600.
         try:
             self.flush_seconds = max(
                 0.0, min(float(getattr(config, "db_flush_seconds", 0) or 0),
                          3600.0))
         except (TypeError, ValueError):
             self.flush_seconds = 0.0
-        self.buffer_max_rows = max(
-            1, int(getattr(config, "db_buffer_max_rows", 20_000) or 20_000))
         self.buffer_max_bytes = max(
-            1, int(getattr(config, "db_buffer_max_bytes", 67_108_864)
-                   or 67_108_864))
+            1, int(getattr(config, "db_buffer_max_bytes", 100_000_000)
+                   or 100_000_000))
         self._buffer_lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._buf_categories: dict[Any, dict] = {}
@@ -1086,7 +1086,7 @@ class Database:
     def _buffer_add(self, table: str, rows: Iterable[dict]) -> int:
         """Buffer rows deduped by ID (last scrape wins). Returns the
         number of distinct IDs accepted. Wakes the async flush
-        worker when a slice has accumulated or a RAM cap is hit;
+        worker only when the 100MB byte cap is hit (no row cap);
         never flushes or waits here (that stalled every writer,
         filled the write queue and collapsed the fetch rate when a
         flush timed out)."""
@@ -1121,19 +1121,15 @@ class Database:
                 self._buffer_bytes += sizes[key]
                 self._buffer_seq += 1
                 self._buf_seqs[table][key] = self._buffer_seq
-            buffered = self._buffered_count_locked()
-            over_cap = (buffered >= self.buffer_max_rows
-                        or self._buffer_bytes >= self.buffer_max_bytes)
-            extreme = (buffered >= self.buffer_max_rows * 8
-                       or self._buffer_bytes
-                       >= self.buffer_max_bytes * 8)
+            over_cap = self._buffer_bytes >= self.buffer_max_bytes
+            extreme = self._buffer_bytes >= self.buffer_max_bytes * 8
         # Never flush in the writer thread: just wake the async flush
-        # worker. A slice-worth of backlog (or a RAM-cap hit) drains
-        # immediately in small slices; fetchers/writers keep going
-        # however slow/failing Turso is. Only at 8x cap (flushes
-        # failing for a long time) does a writer pause briefly --
-        # bounded RAM backpressure, not flush execution.
-        if buffered >= self.flush_slice_rows or over_cap:
+        # worker on a byte-cap hit. Otherwise rows sit buffered until
+        # the 10-minute timer or an admin Flush now; fetchers/writers
+        # keep going however slow/failing Turso is. Only at 8x cap
+        # (flushes failing for a long time) does a writer pause
+        # briefly -- bounded RAM backpressure, not flush execution.
+        if over_cap:
             self._flush_wake.set()
         if extreme:
             time.sleep(0.1)
@@ -1155,6 +1151,14 @@ class Database:
                 self._buffer_bytes += sizes[key]
                 self._buffer_seq += 1
                 self._buf_state_seqs[key] = self._buffer_seq
+            over_cap = self._buffer_bytes >= self.buffer_max_bytes
+        if over_cap:
+            self._flush_wake.set()
+
+    def buffer_approx_bytes(self) -> int:
+        """Cheap buffer size for prefetch backpressure checks."""
+        with self._buffer_lock:
+            return self._buffer_bytes
 
     def flush_buffer(self, reason: str = "manual",
                      max_rows: int | None = None,
@@ -1162,10 +1166,11 @@ class Database:
         """Write buffered rows/states to the DB, keeping progress.
 
         max_rows=None (admin/pause/shutdown/direct-write) drains the
-        whole buffer. A sliced flush (timer/cap) takes at most
-        max_rows oldest rows, leaves the rest buffered and schedules
-        the next slice ~1s later, so no single flush monopolises the
-        flush lock or Turso while fetchers keep scraping.
+        whole buffer. A sliced flush (timer/cap/admin) takes at most
+        max_rows oldest rows and leaves the rest buffered; the worker
+        immediately takes the next slice (timer/admin until empty,
+        cap until back under the byte cap), so no single flush
+        monopolises the flush lock or Turso while fetchers scrape.
         wait_timeout bounds waiting for the flush lock (None = wait
         forever); on timeout this returns current stats at once --
         the in-progress flush is already draining the buffer.
@@ -1391,12 +1396,9 @@ class Database:
             remaining = self._buffered_count_locked()
         now = time.monotonic()
         if failures:
+            # Retry soon, not another full 10-minute interval.
             self._flush_deadline = now + min(
-                5.0, max(0.5, self.flush_seconds / 6))
-        elif max_rows is not None and remaining:
-            # Sliced flush with backlog left: next slice promptly.
-            self._flush_deadline = now + min(
-                1.0, max(0.05, self.flush_seconds / 60))
+                30.0, max(0.5, self.flush_seconds / 20))
         else:
             self._flush_deadline = now + self.flush_seconds
         self._flush_wake.set()
@@ -1414,14 +1416,18 @@ class Database:
         return [key for key in snap if key in failed]
 
     def _flush_worker(self) -> None:
-        """Dedicated async flush thread: small frequent slices.
+        """Dedicated async flush thread.
 
-        Drains back-to-back while a slice-worth of backlog exists or
-        an async drain was requested; at low rates DB_FLUSH_SECONDS
-        is the max lag. A failing slice backs off briefly instead of
-        spinning against a down Turso, and only its failed rows merge
-        back. Writers/fetchers never run or wait on this work.
+        Flushes every DB_FLUSH_SECONDS (default 600), early when the
+        buffer reaches the 100MB byte cap (draining slices until
+        back under it), or when an async drain is requested (admin
+        Flush now). No row cap and no slice-accumulation trigger: a
+        backlog alone never flushes. A failing slice backs off
+        briefly instead of spinning against a down Turso, and only
+        its failed rows merge back. Writers/fetchers never run or
+        wait on this work.
         """
+        timer_draining = False
         while not self._flush_stop.is_set():
             wait = max(0.05, min(
                 1.0, self._flush_deadline - time.monotonic()))
@@ -1433,8 +1439,7 @@ class Database:
                 request = self._pop_flush_request()
                 with self._buffer_lock:
                     pending = self._buffered_count_locked()
-                    over_cap = (pending >= self.buffer_max_rows
-                                or self._buffer_bytes
+                    over_cap = (self._buffer_bytes
                                 >= self.buffer_max_bytes)
                 due = time.monotonic() >= self._flush_deadline
                 if request is not None:
@@ -1449,16 +1454,22 @@ class Database:
                                 0, (reason, None))
                     elif max_rows is None:
                         max_rows = None  # final slice incl. checkpoints
-                elif pending >= self.flush_slice_rows or over_cap:
-                    reason = "cap" if over_cap else "backlog"
+                elif over_cap:
+                    reason = "cap"
                     max_rows = self.flush_slice_rows
-                elif due and pending:
+                elif (due or timer_draining) and pending:
+                    # Timer drain continues slice by slice until the
+                    # buffer is empty, then the next 10-minute
+                    # interval starts (flush_buffer set the deadline).
+                    timer_draining = True
                     reason, max_rows = "timer", self.flush_slice_rows
                 else:
+                    timer_draining = False
                     break
                 try:
                     self.flush_buffer(reason=reason, max_rows=max_rows)
                 except Exception as exc:
+                    timer_draining = False
                     print(f"db buffer flush failed (will retry): {exc}")
                     # _flush_locked set a retry deadline; wait for it
                     # (or a fresh wake) instead of hammering Turso.
@@ -1526,7 +1537,6 @@ class Database:
             **counts,
             "buffered_total": sum(counts.values()),
             "buffer_approx_bytes": approx_bytes,
-            "buffer_max_rows": self.buffer_max_rows,
             "buffer_max_bytes": self.buffer_max_bytes,
             "flush_slice_rows": self.flush_slice_rows,
             "write_pipeline_max_bytes": self.write_pipeline_max_bytes,

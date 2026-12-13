@@ -34,8 +34,9 @@ Speed design (Turso concurrent writes):
     in flight + queue-size pages waiting to write.
   * Writers hand parsed pages to the Database write buffer, which
     dedupes by ID and flushes to Turso/SQLite in one batch every
-    DB_FLUSH_SECONDS (default 10; early on RAM caps, pause, shutdown,
-    admin request, or run end). The latest-posts cache updates the
+    DB_FLUSH_SECONDS (default 600 = 10 minutes; early only at the
+    100MB buffer cap, on pause/shutdown, admin Flush now, or run
+    end; no row cap). The latest-posts cache updates the
     moment a page is scraped, so the UI never waits for a flush.
     Flushes issue multi-row upserts as concurrent libSQL pipelines;
     db.Database caps in-flight Turso pipelines at WRITE_CONCURRENCY
@@ -58,6 +59,9 @@ import multiprocessing
 import os
 import queue
 import signal
+import socket
+import ssl
+import zlib
 import random
 import threading
 import time
@@ -72,7 +76,6 @@ from .config import CONFIG
 from .db import Database, utcnow
 
 BASE = "https://scratch.mit.edu"
-POSTS_PER_PAGE = 20  # Scratch forum pagination
 
 
 def _clamp_rps(rps: float) -> float:
@@ -286,53 +289,278 @@ class ScrapeStats:
                 setattr(self, name, getattr(self, name) + amount)
 
 
+# --- pagination -------------------------------------------------------
+# Scratch serves 20 posts per topic page (25 topics per category
+# page) and no page-size query parameter is known to work
+# (investigated 2026-12-13). 20 is therefore the largest SAFE value:
+# guessing a parameter the server ignores would make the scraper
+# skip pages and lose posts, and existing topic_page cursors are in
+# 20-per-page units. Scraper.probe_posts_per_page() can verify a
+# candidate parameter against a big topic before anyone raises
+# SCRAPE_POSTS_PER_PAGE + SCRAPE_PAGE_SIZE_PARAM.
+POSTS_PER_PAGE = 20
+_PAGE_SIZE_CANDIDATES = ("per_page", "posts_per_page", "page_size",
+                         "limit", "count")
+
+
+def topic_page_path(topic_id, page: int, per_page: int = POSTS_PER_PAGE,
+                    page_size_param: str = "") -> str:
+    path = f"/discuss/topic/{topic_id}/?page={page}"
+    if page_size_param and per_page != POSTS_PER_PAGE:
+        path += f"&{page_size_param}={per_page}"
+    return path
+
+
+def _valid_page_size_param(name: str) -> str:
+    name = (name or "").strip()
+    return name if name and all(
+        c.isalnum() or c == "_" for c in name) else ""
+
+
+# --- HTTP -------------------------------------------------------------
+# Optional compression decoders: gzip/deflate are stdlib; brotli is
+# used only if already installed (never a required dependency), and
+# zstd only where the stdlib provides it (Python 3.14+). HTTP/2 is
+# deliberately not implemented: the stdlib has no HTTP/2 client and
+# hand-rolling HPACK/flow-control/multiplexing is heavy and risky;
+# a bounded persistent HTTP/1.1 pool + compression + TLS reuse gets
+# the practical win without a heavy dependency.
+try:
+    import brotli as _brotli
+except Exception:  # pragma: no cover - optional dependency
+    _brotli = None
+try:
+    from compression import zstd as _zstd
+except Exception:  # pragma: no cover - Python < 3.14
+    _zstd = None
+
+
+def _accept_encoding() -> str:
+    encodings = ["gzip", "deflate"]
+    if _brotli is not None:
+        encodings.append("br")
+    if _zstd is not None:
+        encodings.append("zstd")
+    return ", ".join(encodings)
+
+
+def _decode_body(raw: bytes, content_encoding: str) -> bytes:
+    """Decode Content-Encoding (possibly stacked, applied in order)."""
+    for encoding in reversed(
+            [e.strip().lower() for e in content_encoding.split(",")
+             if e.strip()]):
+        if encoding in ("identity", ""):
+            continue
+        if encoding == "gzip":
+            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
+        elif encoding == "deflate":
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+        elif encoding == "br" and _brotli is not None:
+            raw = _brotli.decompress(raw)
+        elif encoding == "zstd" and _zstd is not None:
+            raw = _zstd.decompress(raw)
+        else:
+            raise ValueError(f"unsupported Content-Encoding {encoding!r}")
+    return raw
+
+
+class _Redirect(Exception):
+    def __init__(self, location: str):
+        super().__init__(location)
+        self.location = location
+
+
 class Fetcher:
-    """Thread-safe fetcher; every attempt passes the shared limiter."""
+    """Thread-safe fetcher; every attempt passes the shared limiter.
+
+    Connections live in a bounded shared pool (keepalive): threads
+    check a connection out and return it after fully reading the
+    response, so TLS handshakes are paid once per pooled connection
+    (<= max_connections per process) instead of once per fetch
+    thread. gzip/deflate always; br/zstd when a decoder exists.
+    Redirects are followed hop by hop through the rate limiter.
+    """
+
+    _IDLE_SECONDS = 60.0
 
     def __init__(self, rps: float, user_agent: str,
-                 limiter: RateLimiter | None = None):
+                 limiter: RateLimiter | None = None,
+                 max_connections: int = 64):
         self.limiter = limiter if limiter is not None else RateLimiter(rps)
         self.user_agent = user_agent
-        self._local = threading.local()  # persistent HTTPS conn/thread
+        self.max_connections = max(1, int(max_connections))
+        self._pool_cond = threading.Condition()
+        self._idle: dict[tuple, list] = {}
+        self._pool_total = 0
+        self._ssl_context = None
+        self._stats = {"requests": 0, "connections_created": 0,
+                       "connections_reused": 0,
+                       "connections_discarded": 0, "redirects": 0,
+                       "compressed_bytes": 0, "decoded_bytes": 0}
+        self._encodings: dict[str, int] = {}
 
-    def _fetch_once(self, url: str) -> str:
-        """One GET on a reused connection: no TLS handshake per page
-        (that dominated fetch latency and CPU on Render free)."""
-        parts = urllib.parse.urlsplit(url)
-        conn = getattr(self._local, "conn", None)
-        if conn is None or getattr(self._local, "host", None) != parts.netloc:
-            if conn is not None:
-                conn.close()
-            conn = http.client.HTTPSConnection(parts.netloc, timeout=20)
-            self._local.conn, self._local.host = conn, parts.netloc
-        path = parts.path + ("?" + parts.query if parts.query else "")
+    # -- pool ---------------------------------------------------------
+    def _checkout(self, key, force_new: bool = False):
+        """Return (connection, reused). Waits when the pool is full."""
+        deadline = time.monotonic() + 60
+        with self._pool_cond:
+            while True:
+                now = time.monotonic()
+                idle = self._idle.get(key, [])
+                while idle and not force_new:
+                    conn, last_used = idle.pop()
+                    if now - last_used <= self._IDLE_SECONDS:
+                        self._stats["connections_reused"] += 1
+                        return conn, True
+                    self._discard_locked(conn)
+                if self._pool_total < self.max_connections:
+                    self._pool_total += 1
+                    self._stats["connections_created"] += 1
+                    break
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise TimeoutError("HTTP connection pool exhausted")
+                self._pool_cond.wait(timeout=min(remaining, 1.0))
+        scheme, host, port = key
         try:
-            conn.request("GET", path, headers={
-                "User-Agent": self.user_agent, "Accept": "text/html",
-                "Accept-Encoding": "gzip", "Connection": "keep-alive"})
-            resp = conn.getresponse()
-            raw = resp.read()
+            if scheme == "https":
+                if self._ssl_context is None:
+                    context = ssl.create_default_context()
+                    try:
+                        context.set_alpn_protocols(["http/1.1"])
+                    except Exception:
+                        pass
+                    self._ssl_context = context
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=20, context=self._ssl_context)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=20)
+            # Connect now (TLS handshake once per pooled connection)
+            # and disable Nagle: small GET + delayed ACK otherwise
+            # adds ~40ms to every reused-connection request.
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.setsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except BaseException:
-            self._local.conn = None
-            try:
-                conn.close()
-            except Exception:
-                pass
+            with self._pool_cond:
+                self._pool_total -= 1
+                self._pool_cond.notify()
             raise
-        if resp.status >= 400:
-            raise urllib.error.HTTPError(url, resp.status, resp.reason,
-                                         resp.headers, None)
-        if resp.getheader("Content-Encoding") == "gzip":
-            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
-        return raw.decode("utf-8", errors="replace")
+        return conn, False
+
+    def _discard_locked(self, conn) -> None:
+        self._pool_total -= 1
+        self._stats["connections_discarded"] += 1
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _checkin(self, key, conn, reusable: bool) -> None:
+        with self._pool_cond:
+            if reusable:
+                self._idle.setdefault(key, []).append(
+                    (conn, time.monotonic()))
+            else:
+                self._discard_locked(conn)
+            self._pool_cond.notify()
+
+    def close(self) -> None:
+        with self._pool_cond:
+            for idle in self._idle.values():
+                for conn, _last in idle:
+                    self._discard_locked(conn)
+            self._idle.clear()
+            self._pool_cond.notify_all()
+
+    def stats(self) -> dict:
+        with self._pool_cond:
+            return {**self._stats,
+                    "pool_max_connections": self.max_connections,
+                    "pool_total": self._pool_total,
+                    "pool_idle": sum(len(v) for v in self._idle.values()),
+                    "encodings": dict(self._encodings),
+                    "accept_encoding": _accept_encoding()}
+
+    # -- fetching -------------------------------------------------------
+    def _fetch_once(self, url: str) -> str:
+        """One GET (no redirect following; raises _Redirect)."""
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme or "https"
+        host = parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
+        key = (scheme, host, port)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        force_new = False
+        for stale_retry in range(2):
+            conn, reused = self._checkout(key, force_new=force_new)
+            try:
+                conn.request("GET", path, headers={
+                    "User-Agent": self.user_agent, "Accept": "text/html",
+                    "Accept-Encoding": _accept_encoding(),
+                    "Connection": "keep-alive"})
+                resp = conn.getresponse()
+                raw = resp.read()
+            except (http.client.RemoteDisconnected, BrokenPipeError,
+                    ConnectionResetError) as exc:
+                self._checkin(key, conn, reusable=False)
+                # Server closed an idle pooled connection: retry once
+                # on a fresh one inside the same limiter grant (GET
+                # is idempotent). A fresh connection failing is real.
+                if reused and stale_retry == 0:
+                    force_new = True
+                    continue
+                raise
+            except BaseException:
+                self._checkin(key, conn, reusable=False)
+                raise
+            self._checkin(key, conn, reusable=not resp.will_close)
+            encoding = resp.getheader("Content-Encoding") or "identity"
+            with self._pool_cond:
+                self._stats["requests"] += 1
+                self._stats["compressed_bytes"] += len(raw)
+                self._encodings[encoding] = \
+                    self._encodings.get(encoding, 0) + 1
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
+                if location:
+                    with self._pool_cond:
+                        self._stats["redirects"] += 1
+                    raise _Redirect(
+                        urllib.parse.urljoin(url, location))
+            if resp.status >= 400:
+                raise urllib.error.HTTPError(
+                    url, resp.status, resp.reason, resp.headers, None)
+            decoded = _decode_body(raw, encoding)
+            with self._pool_cond:
+                self._stats["decoded_bytes"] += len(decoded)
+            return decoded.decode("utf-8", errors="replace")
+        raise RuntimeError(f"fetch failed {url}")  # pragma: no cover
 
     def get(self, path: str, retries: int = 3) -> str:
         url = path if path.startswith("http") else BASE + path
         last_error: Exception | None = None
-        for attempt in range(retries + 1):
+        redirects = 0
+        attempt = 0
+        while attempt <= retries:
             self.limiter.wait()
             try:
                 return self._fetch_once(url)
+            except _Redirect as redirect:
+                # Each hop consumes its own limiter grant (loop top)
+                # and does not count as a failure retry.
+                redirects += 1
+                if redirects > 3:
+                    raise urllib.error.HTTPError(
+                        url, 310, "too many redirects", None, None)
+                url = redirect.location
+                continue
             except urllib.error.HTTPError as exc:
                 last_error = exc
                 if exc.code == 404:
@@ -352,11 +580,12 @@ class Fetcher:
                 else:
                     time.sleep(delay)
             except (urllib.error.URLError, TimeoutError, OSError,
-                    http.client.HTTPException) as exc:  # incl. IncompleteRead
+                    http.client.HTTPException, ValueError) as exc:
                 last_error = exc
                 if attempt == retries:
                     raise
                 time.sleep(0.2 * (attempt + 1))  # transient: do not stall workers
+            attempt += 1
         raise RuntimeError(f"fetch failed {url}: {last_error}")
 
 
@@ -447,13 +676,14 @@ def _run_job(fetcher: Fetcher, kind: str, payload: dict):
     pages = 0
     try:
         if kind == "posts":
-            html = fetcher.get(
-                f"/discuss/topic/{payload['topic_id']}/"
-                f"?page={payload['page']}")
+            per_page = payload.get("per_page", POSTS_PER_PAGE)
+            html = fetcher.get(topic_page_path(
+                payload["topic_id"], payload["page"], per_page,
+                payload.get("page_size_param", "")))
             pages = 1
             return parser.parse_posts(
                 html, payload["topic_id"], payload.get("category_id", 0),
-                page=payload["page"], per_page=POSTS_PER_PAGE), pages
+                page=payload["page"], per_page=per_page), pages
         if kind == "topics":
             html = fetcher.get(f"/discuss/{payload['category_id']}/")
             pages = 1
@@ -465,7 +695,8 @@ def _run_job(fetcher: Fetcher, kind: str, payload: dict):
 
 
 def _mp_worker_main(job_queue, result_queue, limiter_state,
-                    user_agent: str, threads: int) -> None:
+                    user_agent: str, threads: int,
+                    http_connections: int = 64) -> None:
     """Worker-process entry point (spawn).
 
     Internal fetch threads overlap network latency so this process's
@@ -476,7 +707,8 @@ def _mp_worker_main(job_queue, result_queue, limiter_state,
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns Ctrl-C
     fetcher = Fetcher(10.0, user_agent,
-                      limiter=RateLimiter(10.0, state=limiter_state))
+                      limiter=RateLimiter(10.0, state=limiter_state),
+                      max_connections=http_connections)
 
     def execute(job):
         job_id, kind, payload = job
@@ -514,9 +746,11 @@ class _MpFetchPool:
     _MAX_RESPAWNS = 20
 
     def __init__(self, processes: int, threads_per_process: int,
-                 limiter_state: _LimiterState, user_agent: str, log=print):
+                 limiter_state: _LimiterState, user_agent: str, log=print,
+                 http_connections: int = 64):
         self.processes = max(1, processes)
         self.threads_per_process = max(1, threads_per_process)
+        self.http_connections = http_connections
         self._limiter_state = limiter_state
         self._user_agent = user_agent
         self.log = log
@@ -545,7 +779,7 @@ class _MpFetchPool:
             target=_mp_worker_main,
             args=(self._job_queue, self._result_queue,
                   self._limiter_state, self._user_agent,
-                  self.threads_per_process),
+                  self.threads_per_process, self.http_connections),
             name="scrape-worker", daemon=True)
         proc.start()
         self._workers.append(proc)
@@ -665,9 +899,28 @@ class Scraper:
             initial_rps,
             ctx=multiprocessing.get_context("spawn")
             if self.multiprocess else None)
+        self.posts_per_page = max(1, min(
+            int(getattr(CONFIG, "scrape_posts_per_page", POSTS_PER_PAGE)
+                or POSTS_PER_PAGE), 200))
+        self.page_size_param = _valid_page_size_param(
+            getattr(CONFIG, "scrape_page_size_param", ""))
+        if self.posts_per_page != POSTS_PER_PAGE \
+                and not self.page_size_param:
+            self.log(
+                f"SCRAPE_POSTS_PER_PAGE={self.posts_per_page} without "
+                "SCRAPE_PAGE_SIZE_PARAM: Scratch serves "
+                f"{POSTS_PER_PAGE}/page, pages would be skipped; "
+                "using 20 (probe first, see probe_posts_per_page)")
+            self.posts_per_page = POSTS_PER_PAGE
+        self.http_connections = max(1, min(
+            int(getattr(CONFIG, "scrape_http_connections", 64) or 64),
+            512))
+        self.prefetch_pages = max(0, int(
+            getattr(CONFIG, "scrape_prefetch_pages", 0) or 0))
         self.fetcher = Fetcher(
             initial_rps, CONFIG.user_agent,
-            limiter=RateLimiter(initial_rps, state=self._limiter_state))
+            limiter=RateLimiter(initial_rps, state=self._limiter_state),
+            max_connections=self.http_connections)
         self._pool: _MpFetchPool | None = None
         self._job_seq = 0
         self.workers = max(1, min(
@@ -737,6 +990,10 @@ class Scraper:
             "scrape_fetch_threads": (
                 self.process_workers * self.threads_per_process
                 if self.multiprocess else self.workers),
+            "posts_per_page": self.posts_per_page,
+            "page_size_param": self.page_size_param,
+            "prefetch_pages": self.prefetch_pages,
+            "http": self.fetcher.stats(),
         }
 
     @property
@@ -768,30 +1025,114 @@ class Scraper:
             future.set_exception(exc)
         return future
 
-    # -- bounded parallel fetch+parse -------------------------------------
+    # -- bounded parallel fetch+parse + prefetch pipeline -------------
+    def _effective_workers(self) -> int:
+        cap = 16 if self.cpu_cores < 2 else 128
+        return max(1, min(cap, max(
+            self.workers, math.ceil(self.fetcher.limiter.rps * 1.2) + 2)))
+
+    def _job_capacity(self) -> int:
+        if self.multiprocess:
+            return self.process_workers * (self.threads_per_process + 2)
+        return self._effective_workers() * 2
+
+    def _prefetch_gate_open(self) -> bool:
+        """RAM/buffer backpressure for submitting new prefetch jobs.
+
+        Pauses submission when the DB write buffer nears its 100MB
+        cap (flush worker drains it independently) or the write
+        queue is full. Inflight results are still collected.
+        """
+        try:
+            approx = self.db.buffer_approx_bytes()
+            cap = getattr(self.db, "buffer_max_bytes", 0) or 0
+            if cap and approx >= cap * 0.9:
+                # Cap flush alone stops just under 100MB, which
+                # would leave this gate shut until the timer; ask
+                # for a full async drain (throttled) instead.
+                now = time.monotonic()
+                if now - getattr(self, "_gate_flush_at", 0) > 30:
+                    self._gate_flush_at = now
+                    request = getattr(
+                        self.db, "request_flush_async", None)
+                    if request is not None:
+                        request("prefetch-backpressure")
+                return False
+        except Exception:
+            pass
+        if self._pipeline is not None \
+                and self.write_queue_depth >= self.queue_size:
+            return False
+        return True
+
     def _parallel_jobs(self, items, kind: str, payload_fn):
         """Yield (item, result, error) as fetch+parse jobs complete.
 
-        Items are pulled lazily and in-flight jobs are bounded, so
-        generators over huge topic/page ranges stay O(1) memory.
-        After stop(), no new jobs start; in-flight ones drain.
-        Multiprocess: jobs run on the worker pool (100% of cores
-        in backfill, 70% after).
-        Fallback: threads in this process (Render/small CPU/tests).
+        Prefetch pipeline: a producer thread pulls the inner
+        fetch+parse generator and queues results in a bounded queue,
+        so job submission/collection never stalls behind the
+        consumer (write submission, checkpoint bookkeeping) -- fetch
+        workers keep fetching next pages while current pages are
+        parsed/written. The queue window (SCRAPE_PREFETCH_PAGES,
+        default ~2x worker capacity) bounds parsed pages in RAM;
+        submission additionally pauses at the write-buffer/write-
+        queue backpressure gate. Items are pulled lazily, so huge
+        topic/page ranges stay O(window) memory. After stop(), no
+        new jobs start; in-flight ones drain.
         """
-        if self.multiprocess:
-            yield from self._parallel_mp(items, kind, payload_fn)
-        else:
-            yield from self._parallel_threads(items, kind, payload_fn)
+        inner = (self._parallel_mp(items, kind, payload_fn)
+                 if self.multiprocess
+                 else self._parallel_threads(items, kind, payload_fn))
+        window = self.prefetch_pages or min(
+            self._job_capacity() * 2, 2048)
+        results: queue.Queue = queue.Queue(maxsize=max(1, window))
+        stop_producer = threading.Event()
+        done = object()
+
+        def producer():
+            try:
+                for entry in inner:
+                    while not stop_producer.is_set():
+                        try:
+                            results.put(entry, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop_producer.is_set():
+                        break
+            except BaseException as exc:  # catastrophic inner failure
+                if not stop_producer.is_set():
+                    results.put((done, None, exc))
+            finally:
+                close = getattr(inner, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                results.put(done)
+
+        thread = threading.Thread(
+            target=producer, name="scrape-prefetch", daemon=True)
+        thread.start()
+        try:
+            while True:
+                entry = results.get()
+                if entry is done:
+                    break
+                item, result, error = entry
+                if item is done:  # producer-side catastrophic failure
+                    raise error
+                yield item, result, error
+        finally:
+            stop_producer.set()
 
     def _parallel_threads(self, items, kind: str, payload_fn):
         iterator = iter(items)
         # Fetch latency (~0.5-1s/page) is the bottleneck, not the
         # limiter: size threads for the configured rate so measured
         # reaches configured. Cap protects a <2-core box's website.
-        cap = 16 if self.cpu_cores < 2 else 128
-        effective_workers = max(1, min(cap, max(
-            self.workers, math.ceil(self.fetcher.limiter.rps * 1.2) + 2)))
+        effective_workers = self._effective_workers()
         max_inflight = max(1, effective_workers * 2)
         inflight: dict[concurrent.futures.Future, object] = {}
         exhausted = False
@@ -801,6 +1142,11 @@ class Scraper:
             while inflight or not exhausted:
                 while not exhausted and not self._stop.is_set() \
                         and len(inflight) < max_inflight:
+                    if not self._prefetch_gate_open():
+                        if inflight:
+                            break  # collect inflight, submit later
+                        time.sleep(0.05)  # wait for buffer/queue drain
+                        continue
                     try:
                         item = next(iterator)
                     except StopIteration:
@@ -830,7 +1176,8 @@ class Scraper:
         if self._pool is None:
             self._pool = _MpFetchPool(
                 self.process_workers, self.threads_per_process,
-                self._limiter_state, CONFIG.user_agent, log=self.log)
+                self._limiter_state, CONFIG.user_agent, log=self.log,
+                http_connections=self.http_connections)
             self._pool.start()
         pool = self._pool
         iterator = iter(items)
@@ -839,6 +1186,11 @@ class Scraper:
         while inflight or not exhausted:
             while not exhausted and not self._stop.is_set() \
                     and len(inflight) < pool.capacity:
+                if not self._prefetch_gate_open():
+                    if inflight:
+                        break  # collect inflight, submit later
+                    time.sleep(0.05)  # wait for buffer/queue drain
+                    continue
                 try:
                     item = next(iterator)
                 except StopIteration:
@@ -933,12 +1285,54 @@ class Scraper:
         self.log(f"categories: {len(categories)}")
         return categories
 
+    def _posts_payload(self, topic_id, category_id, page: int) -> dict:
+        return {"topic_id": topic_id, "category_id": category_id,
+                "page": page, "per_page": self.posts_per_page,
+                "page_size_param": self.page_size_param}
+
     def _fetch_topic_page(self, topic: dict, page: int) -> list[dict]:
-        html = self.fetcher.get(f"/discuss/topic/{topic['id']}/?page={page}")
+        html = self.fetcher.get(topic_page_path(
+            topic["id"], page, self.posts_per_page,
+            self.page_size_param))
         self.stats.inc(pages=1)
         return parser.parse_posts(
             html, topic["id"], topic.get("category_id", 0),
-            page=page, per_page=POSTS_PER_PAGE)
+            page=page, per_page=self.posts_per_page)
+
+    def probe_posts_per_page(self, topic_id: int,
+                             expected_posts: int,
+                             candidates=_PAGE_SIZE_CANDIDATES,
+                             size: int = 100) -> dict:
+        """Verify whether any page-size parameter actually works.
+
+        Fetches page 1 of a topic with >20 posts once per candidate
+        parameter (through the rate limiter) and reports a parameter
+        only if the page really returns more than 20 posts. Never
+        adopts anything itself: raising SCRAPE_POSTS_PER_PAGE also
+        invalidates existing topic_page cursors (20-per-page units),
+        so that stays a deliberate operator decision.
+        """
+        results = {}
+        if expected_posts <= POSTS_PER_PAGE:
+            return {"supported": None, "results": results,
+                    "note": "topic too small to prove a larger page"}
+        for param in candidates:
+            param = _valid_page_size_param(param)
+            if not param:
+                continue
+            try:
+                html = self.fetcher.get(topic_page_path(
+                    topic_id, 1, size, param))
+                count = len(parser.parse_posts(html, topic_id, 0))
+            except Exception as exc:
+                results[param] = f"error: {exc}"
+                continue
+            results[param] = count
+            if count > POSTS_PER_PAGE:
+                return {"supported": param, "posts_returned": count,
+                        "results": results}
+        return {"supported": None, "results": results,
+                "note": f"no parameter beat {POSTS_PER_PAGE} posts/page"}
 
     def _store_posts(self, posts: list[dict], topic: dict) -> None:
         """Buffer one page of posts for the next DB flush, and cache
@@ -961,10 +1355,9 @@ class Scraper:
         self._store_posts(posts, topic)
         return posts
 
-    @staticmethod
-    def _topic_pages(topic: dict) -> int:
+    def _topic_pages(self, topic: dict) -> int:
         total = int(topic.get("replies", 0)) + 1
-        return max(1, math.ceil(total / POSTS_PER_PAGE))
+        return max(1, math.ceil(total / self.posts_per_page))
 
     def scrape_topic_latest(self, topic: dict) -> None:
         """Newest posts of a topic: last page (plus first page if new)."""
@@ -977,10 +1370,9 @@ class Scraper:
             pending = []
             for _item, posts, error in self._parallel_jobs(
                     pages, "posts",
-                    lambda page: {"topic_id": topic["id"],
-                                  "category_id": topic.get(
-                                      "category_id", 0),
-                                  "page": page}):
+                    lambda page: self._posts_payload(
+                        topic["id"], topic.get("category_id", 0),
+                        page)):
                 if error is not None:
                     raise error
                 pending.append((self._submit_write(
@@ -1052,10 +1444,9 @@ class Scraper:
 
         for (state, page), posts, error in self._parallel_jobs(
                 jobs(), "posts",
-                lambda job: {"topic_id": job[0]["topic"]["id"],
-                             "category_id": job[0]["topic"].get(
-                                 "category_id", 0),
-                             "page": job[1]}):
+                lambda job: self._posts_payload(
+                    job[0]["topic"]["id"],
+                    job[0]["topic"].get("category_id", 0), job[1])):
             topic = state["topic"]
             if error is not None:
                 if isinstance(error, urllib.error.HTTPError) \
@@ -1174,10 +1565,9 @@ class Scraper:
 
             for (topic, page), posts, error in self._parallel_jobs(
                     jobs, "posts",
-                    lambda job: {"topic_id": job[0]["id"],
-                                 "category_id": job[0].get(
-                                     "category_id", 0),
-                                 "page": job[1]}):
+                    lambda job: self._posts_payload(
+                        job[0]["id"], job[0].get("category_id", 0),
+                        job[1])):
                 if error is not None:
                     self.stats.inc(errors=1)
                     self.log(f"topic {topic['id']} error: {error}")
@@ -1224,25 +1614,54 @@ class Scraper:
                 except ValueError:
                     page = 1
                 pages_done = 0
+                # Next list page prefetched in the background while
+                # this page's topics scrape, so workers never idle
+                # at list-page boundaries. Still rate-limited.
+                prefetched: dict = {}
+
+                def start_prefetch(next_page: int) -> None:
+                    def fetch() -> None:
+                        try:
+                            prefetched["html"] = self.fetcher.get(
+                                f"/discuss/{category['id']}/"
+                                f"?page={next_page}")
+                            self.stats.inc(pages=1)
+                        except BaseException as exc:
+                            prefetched["error"] = exc
+                    prefetched.clear()
+                    prefetched["page"] = next_page
+                    thread = threading.Thread(
+                        target=fetch, name="scrape-list-prefetch",
+                        daemon=True)
+                    prefetched["thread"] = thread
+                    thread.start()
+
                 while not self._stop.is_set():
                     if max_category_pages is not None \
                             and pages_done >= max_category_pages:
                         break
                     try:
-                        html = self.fetcher.get(
-                            f"/discuss/{category['id']}/?page={page}")
+                        if prefetched.get("page") == page:
+                            prefetched["thread"].join()
+                            if "error" in prefetched:
+                                raise prefetched["error"]
+                            html = prefetched["html"]
+                            prefetched.clear()
+                        else:
+                            html = self.fetcher.get(
+                                f"/discuss/{category['id']}/?page={page}")
+                            self.stats.inc(pages=1)
                     except urllib.error.HTTPError as exc:
                         if exc.code == 404:
                             self.db.set_state(key, "done")
                             break
                         raise
-                    self.stats.inc(pages=1)
                     topics = parser.parse_topic_list(html, category["id"])
                     if not topics:
                         self.db.set_state(key, "done")
                         break
                     # Dedupe topics repeated on one list page.
-                    topics = list({t["id"]: t for t in topics}.values())
+                    topics = parser.dedupe_rows(topics)
                     topic_write = self._submit_write(
                         lambda topics=topics: (
                             self.db.upsert_topics(topics),
@@ -1261,7 +1680,7 @@ class Scraper:
                             [t["id"] for t in topics])
                         full_pages = self.db.topic_full_pages(
                             [t["id"] for t in topics],
-                            per_page=POSTS_PER_PAGE)
+                            per_page=self.posts_per_page)
                     except Exception:
                         indexed = {}
                         full_pages = {}
@@ -1290,6 +1709,11 @@ class Scraper:
                             "skip_pages": full_pages.get(
                                 topic["id"], set()),
                         })
+                    if page < parser.max_page(html) \
+                            and not self._stop.is_set() and (
+                                max_category_pages is None
+                                or pages_done + 1 < max_category_pages):
+                        start_prefetch(page + 1)
                     self._scrape_topics_parallel(states)
                     topic_write.result()  # topics stored before advancing
 
