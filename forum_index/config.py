@@ -45,7 +45,7 @@ class Config:
     # they do NOT raise the request rate above SCRAPE_RPS. 8 workers can
     # saturate 10 req/s even at ~800 ms page latency. Clamped for the
     # 512 MB / 0.1 CPU Render free tier.
-    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 32), 128))
+    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 6), 128))
     # Concurrent Turso write pipelines (libSQL supports concurrent
     # writes). A global semaphore in db.Database caps in-flight Turso
     # pipelines at this number no matter how many writer threads run.
@@ -104,7 +104,7 @@ class Config:
         1, min(_int("REINDEX_TOPICS_PER_CATEGORY", 25), 100))
     # Public/admin stats + categories are served from a short in-memory
     # TTL cache so page loads never wait on a burst of Turso queries.
-    stats_cache_seconds: int = max(0, min(_int("STATS_CACHE_SECONDS", 15), 300))
+    stats_cache_seconds: int = max(0, min(_int("STATS_CACHE_SECONDS", 60), 300))
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()

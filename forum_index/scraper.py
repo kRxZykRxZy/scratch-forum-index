@@ -47,7 +47,9 @@ import queue
 import random
 import threading
 import time
+import http.client
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -161,23 +163,46 @@ class Fetcher:
     def __init__(self, rps: float, user_agent: str):
         self.limiter = RateLimiter(rps)
         self.user_agent = user_agent
+        self._local = threading.local()  # persistent HTTPS conn/thread
+
+    def _fetch_once(self, url: str) -> str:
+        """One GET on a reused connection: no TLS handshake per page
+        (that dominated fetch latency and CPU on Render free)."""
+        parts = urllib.parse.urlsplit(url)
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(self._local, "host", None) != parts.netloc:
+            if conn is not None:
+                conn.close()
+            conn = http.client.HTTPSConnection(parts.netloc, timeout=20)
+            self._local.conn, self._local.host = conn, parts.netloc
+        path = parts.path + ("?" + parts.query if parts.query else "")
+        try:
+            conn.request("GET", path, headers={
+                "User-Agent": self.user_agent, "Accept": "text/html",
+                "Accept-Encoding": "gzip", "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            raw = resp.read()
+        except BaseException:
+            self._local.conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(url, resp.status, resp.reason,
+                                         resp.headers, None)
+        if resp.getheader("Content-Encoding") == "gzip":
+            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
+        return raw.decode("utf-8", errors="replace")
 
     def get(self, path: str, retries: int = 3) -> str:
         url = path if path.startswith("http") else BASE + path
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             self.limiter.wait()
-            req = urllib.request.Request(url, headers={
-                "User-Agent": self.user_agent,
-                "Accept": "text/html",
-                "Accept-Encoding": "gzip",
-            })
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    raw = resp.read()
-                    if resp.headers.get("Content-Encoding") == "gzip":
-                        raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
-                    return raw.decode("utf-8", errors="replace")
+                return self._fetch_once(url)
             except urllib.error.HTTPError as exc:
                 last_error = exc
                 if exc.code == 404:
@@ -196,7 +221,8 @@ class Fetcher:
                     self.limiter.pause(delay)
                 else:
                     time.sleep(delay)
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException) as exc:  # incl. IncompleteRead
                 last_error = exc
                 if attempt == retries:
                     raise
@@ -343,8 +369,8 @@ class Scraper:
         # limiter: with 4 workers the ceiling was ~5 req/s however
         # high SCRAPE_RPS was set. Size the pool for the configured
         # rate (2.5 workers per req/s) so measured reaches configured.
-        effective_workers = max(1, min(128, max(
-            self.workers, math.ceil(self.fetcher.limiter.rps * 2.5) + 4)))
+        effective_workers = max(1, min(16, max(
+            self.workers, math.ceil(self.fetcher.limiter.rps * 1.2) + 2)))
         max_inflight = max(1, effective_workers * 2)
         inflight: dict[concurrent.futures.Future, object] = {}
         exhausted = False

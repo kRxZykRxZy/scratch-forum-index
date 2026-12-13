@@ -577,7 +577,7 @@ def make_handler(app: App):
                     and "gzip" in self.headers.get("Accept-Encoding", "")
                     and any(t in content_type for t in
                             ("text/", "json", "javascript", "svg"))):
-                body = gzip.compress(body, compresslevel=6)
+                body = gzip.compress(body, compresslevel=1)  # 0.1 CPU: level 6 starved site
                 encoding = "gzip"
             else:
                 encoding = ""

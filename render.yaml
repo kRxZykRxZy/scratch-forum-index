@@ -24,9 +24,9 @@ services:
       - key: SCRAPE_RPS
         value: "10"
       - key: SCRAPE_WORKERS
-        value: "32"  # fetch latency bound: 4 workers capped ~5 req/s; threads mostly wait on network
+        value: "6"  # 0.1 CPU: site first; persistent connections cut fetch latency
       - key: WRITE_CONCURRENCY
-        value: "4"
+        value: "2"
       - key: DB_FLUSH_SECONDS
         value: "60"  # buffer scraped rows, flush to Turso every 60s
       - key: DB_BUFFER_MAX_ROWS
@@ -34,7 +34,7 @@ services:
       - key: DB_BUFFER_MAX_BYTES
         value: "67108864"
       - key: SCRAPE_QUEUE_SIZE
-        value: "128"
+        value: "32"
       - key: ADMIN_PASSWORD
         sync: false        # set in Render dashboard (secret, never commit)
       - key: CACHE_MB

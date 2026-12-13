@@ -25,11 +25,16 @@ def main() -> None:
     cache = LatestPostsCache(CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
     app = App(db, cache, scraper_factory=lambda rps=None: Scraper(db, cache, rps=rps))
 
-    try:
-        loaded = app.refresh_cache()
-        print(f"cache: {loaded} latest posts loaded (backend: {db.backend})")
-    except Exception as exc:
-        print(f"cache warm-up failed (site still starts): {exc}")
+    # Cache warm-up pages ~60k posts from Turso: on 0.1 CPU that
+    # blocked the port for minutes (100% CPU, nothing loading).
+    # Serve first; warm in background, site reads DB meanwhile.
+    def _warm():
+        try:
+            loaded = app.refresh_cache()
+            print(f"cache: {loaded} latest posts loaded (backend: {db.backend})")
+        except Exception as exc:
+            print(f"cache warm-up failed (site still starts): {exc}")
+    threading.Thread(target=_warm, daemon=True, name="cache-warm").start()
 
     # Lifecycle (default when scraping is enabled): backfill everything,
     # wait REINDEX_INTERVAL_MINUTES, reindex from the newest end for new
