@@ -996,6 +996,17 @@ class Scraper:
         next_cursor only advances over the contiguous completed prefix.
         Cursors persist every 10 pages and at the end (bulk write).
         """
+        # Pages already fully indexed in the DB (restart frontier)
+        # count as completed: cursor advances over them and jobs
+        # skip them, so a restart resumes at new posts instead of
+        # re-fetching duplicates from page 1.
+        for state in states:
+            skip = state.get("skip_pages") or set()
+            state["completed"].update(
+                p for p in skip if p >= state["next_cursor"])
+            while state["next_cursor"] in state["completed"]:
+                state["completed"].discard(state["next_cursor"])
+                state["next_cursor"] += 1
         # Freeze start cursors: next_cursor mutates as writes land, and
         # the lazy job generator must not skip/duplicate pages.
         for state in states:
@@ -1011,7 +1022,9 @@ class Scraper:
                 for state in states:
                     page = state["start_cursor"] + offset
                     if page > state["pages"] or state["failed"] \
-                            or state["terminal_404"]:
+                            or state["terminal_404"] \
+                            or page in (state.get("skip_pages")
+                                        or set()):
                         continue
                     yield state, page
 
@@ -1246,8 +1259,12 @@ class Scraper:
                     try:
                         indexed = self.db.topic_post_counts(
                             [t["id"] for t in topics])
+                        full_pages = self.db.topic_full_pages(
+                            [t["id"] for t in topics],
+                            per_page=POSTS_PER_PAGE)
                     except Exception:
                         indexed = {}
+                        full_pages = {}
                     states = []
                     for topic in topics:
                         raw_cursor = cursors.get(
@@ -1270,6 +1287,8 @@ class Scraper:
                             "next_cursor": start, "completed": set(),
                             "failed": False, "terminal_404": 0,
                             "persisted": start, "done": False,
+                            "skip_pages": full_pages.get(
+                                topic["id"], set()),
                         })
                     self._scrape_topics_parallel(states)
                     topic_write.result()  # topics stored before advancing

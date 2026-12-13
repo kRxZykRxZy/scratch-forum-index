@@ -2074,6 +2074,33 @@ class Database:
                 out[topic_id] = len(post_ids)
         return out
 
+    def topic_full_pages(self, topic_ids: Sequence[int],
+                         per_page: int = 20) -> dict[int, set[int]]:
+        """Pages (1-based) already fully indexed per topic.
+
+        Huge topics are only ever partially indexed when a restart
+        loses the write buffer + cursors; without this, backfill
+        re-fetches every page from page 1 and flushed rows are all
+        duplicates until it passes the old frontier -- the posts
+        count looks frozen for many minutes. A page with a full
+        per_page posts in the DB needs no re-fetch (new posts
+        append to later pages; edits caught by reindex)."""
+        out: dict[int, set[int]] = {}
+        ids = list(dict.fromkeys(int(t) for t in topic_ids))
+        per_page = max(1, int(per_page))
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            marks = ",".join("?" * len(chunk))
+            for row in self.query(
+                    f"SELECT topic_id, (position - 1) / {per_page} "
+                    f"AS pg, COUNT(*) AS n FROM posts "
+                    f"WHERE topic_id IN ({marks}) AND position > 0 "
+                    f"GROUP BY topic_id, pg", chunk):
+                if int(row["n"]) >= per_page:
+                    out.setdefault(int(row["topic_id"]), set()).add(
+                        int(row["pg"]) + 1)
+        return out
+
     def record_run(self, mode: str, started: str, pages: int, topics: int,
                    posts: int, errors: int, note: str = "") -> None:
         # History only: never flush-first, retry transient timeouts

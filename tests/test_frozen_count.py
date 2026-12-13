@@ -100,6 +100,13 @@ class FrozenCountTests(unittest.TestCase):
             edited_at="2026-12-13 11:00:00")])
         self.db.flush_buffer()
         self.assertEqual(self.db.post(1)["body_text"], "changed")
+    def test_topic_full_pages(self):
+        # 45 posts in topic 100: pages 1-2 full, page 3 partial.
+        self.db.upsert_posts([post(i) for i in range(1, 46)])
+        self.db.flush_buffer()
+        self.assertEqual(
+            self.db.topic_full_pages([100, 101]), {100: {1, 2}})
+
     def test_posts_count_plain_text_endpoint(self):
         self.db.upsert_posts([post(i) for i in range(1, 4)])
         self.db.flush_buffer()
