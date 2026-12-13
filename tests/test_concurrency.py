@@ -173,7 +173,7 @@ class WritePipelineTests(unittest.TestCase):
 def make_scraper(db, get, workers=4):
     scraper = Scraper(db, cache=None, rps=10, workers=workers,
                       write_concurrency=2, queue_size=4,
-                      log=lambda *a: None)
+                      log=lambda *a: None, processes=1)
     scraper.fetcher.get = get
     scraper.fetcher.limiter.interval = 0.001  # test speed only
     return scraper

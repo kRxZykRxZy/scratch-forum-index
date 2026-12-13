@@ -25,10 +25,18 @@ services:
         value: "10"
       - key: SCRAPE_WORKERS
         value: "6"  # 0.1 CPU: site first; persistent connections cut fetch latency
+      - key: SCRAPE_CPU_FRACTION
+        value: "0"  # Render free 0.1 CPU: single-process fallback (local default 0.7)
+      - key: SCRAPE_PROCESSES
+        value: "1"
       - key: WRITE_CONCURRENCY
-        value: "2"
+        value: "4"
+      - key: WRITE_PIPELINE_TIMEOUT_SECONDS
+        value: "10"
       - key: DB_FLUSH_SECONDS
-        value: "60"  # buffer scraped rows, flush to Turso every 60s
+        value: "10"  # async flush worker, max 10s lag, 500-row slices
+      - key: DB_FLUSH_SLICE_ROWS
+        value: "500"
       - key: DB_BUFFER_MAX_ROWS
         value: "20000"  # early flush cap (RAM-safe)
       - key: DB_BUFFER_MAX_BYTES

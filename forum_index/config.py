@@ -72,11 +72,29 @@ class Config:
     # saturate 10 req/s even at ~800 ms page latency. Clamped for the
     # 512 MB / 0.1 CPU Render free tier.
     scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 6), 128))
+    # CPU budget for fetch+parse: spawn this fraction of all cores as
+    # worker PROCESSES (default 0.7 = 7/10 of cores; each process runs
+    # several fetch threads so network waits never idle its core, and
+    # HTML->BBCode parsing escapes the GIL). The remaining cores serve
+    # the website, write buffer/flush and cache. 0 = single-process
+    # threads only (Render free / small CPU fallback, see render.yaml).
+    # Effective cores honour CPU affinity + cgroup quota, so a 0.1-CPU
+    # container falls back automatically even if the host has many cores.
+    scrape_cpu_fraction: float = max(
+        0.0, min(_float("SCRAPE_CPU_FRACTION", 0.7), 1.0))
+    # Explicit worker-process count override; 0 = auto from
+    # SCRAPE_CPU_FRACTION. 1 forces the single-process fallback.
+    scrape_processes: int = max(0, min(_int("SCRAPE_PROCESSES", 0), 256))
+    # Fetch threads inside each worker process; 0 = auto (~96 total
+    # in-flight fetches spread over the processes, clamped 6..32 each)
+    # so page latency never starves the rate limiter at 50 req/s.
+    scrape_threads_per_process: int = max(
+        0, min(_int("SCRAPE_THREADS_PER_PROCESS", 0), 64))
     # Concurrent Turso write pipelines (libSQL supports concurrent
     # writes). A global semaphore in db.Database caps in-flight Turso
     # pipelines at this number no matter how many writer threads run.
     # Local SQLite is single-writer, so it effectively uses 1.
-    write_concurrency: int = max(1, min(_int("WRITE_CONCURRENCY", 4), 16))
+    write_concurrency: int = max(1, min(_int("WRITE_CONCURRENCY", 8), 32))
     # Rows per multi-row upsert statement (50 posts x 10 cols = 500
     # bind params, safely under SQLite/libSQL limits).
     write_batch_rows: int = max(1, min(_int("WRITE_BATCH_ROWS", 50), 100))
@@ -87,12 +105,17 @@ class Config:
     # retry smaller; committed chunks are never re-sent.
     write_pipeline_max_bytes: int = max(
         16_384, min(_int("WRITE_PIPELINE_MAX_BYTES", 131_072), 1_048_576))
+    # Per-pipeline HTTP timeout. A hung/slow Turso pipeline must fail
+    # fast, split and retry smaller -- at 30s one bad chunk held the
+    # flush (and, via backpressure, the fetchers) hostage.
+    write_pipeline_timeout_seconds: float = max(
+        2.0, min(_float("WRITE_PIPELINE_TIMEOUT_SECONDS", 10.0), 60.0))
     # Bounded fetch->write queue: when full, fetch workers block instead
     # of accumulating parsed pages in RAM (backpressure).
     scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
     # Scraped categories/topics/posts (and scrape_state checkpoints) are
     # buffered in memory and flushed to Turso/SQLite in slices every
-    # DB_FLUSH_SECONDS (default 60) instead of writing every page as it
+    # DB_FLUSH_SECONDS (default 10) instead of writing every page as it
     # arrives. The latest-posts cache still updates immediately, so the
     # UI sees new posts at once. 0 = write through immediately.
     # Flush also happens on pause/shutdown/admin button, at the end of
@@ -100,19 +123,20 @@ class Config:
     # (defaults sized for a full 60s at the 10 req/s hard cap:
     # ~600 pages x 20 posts = ~12k posts, well under the caps).
     db_flush_seconds: float = max(
-        0.0, min(_float("DB_FLUSH_SECONDS", 60.0), 3600.0))
+        0.0, min(_float("DB_FLUSH_SECONDS", 10.0), 3600.0))
     db_buffer_max_rows: int = max(
         100, min(_int("DB_BUFFER_MAX_ROWS", 20_000), 200_000))
     db_buffer_max_bytes: int = max(
         1_048_576, min(_int("DB_BUFFER_MAX_BYTES", 67_108_864),
                        536_870_912))
-    # Rows per timer/cap flush slice. A 60s buffer at 10 req/s is
-    # ~12k posts; flushing it as one snapshot monopolised the flush
-    # lock (cap flushes stalled writers/fetchers). Slices of 2,000
-    # drain back-to-back ~1s apart; admin/pause/shutdown still drain
-    # everything at once.
+    # Rows per async flush slice. Flushing runs on a dedicated worker
+    # thread (never in a writer/fetcher), in small frequent slices:
+    # whenever the buffer holds a slice, slices drain back-to-back;
+    # DB_FLUSH_SECONDS is only the max lag at low rates. A slice that
+    # fails/times out merges only its failed rows back and retries
+    # after a short backoff. Admin/pause/shutdown drain everything.
     db_flush_slice_rows: int = max(
-        100, min(_int("DB_FLUSH_SLICE_ROWS", 2_000), 20_000))
+        50, min(_int("DB_FLUSH_SLICE_ROWS", 500), 20_000))
     scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)
     # Lifecycle: backfill everything -> wait -> incremental reindex from
     # the newest end (new topics/posts) -> wait -> loop forever.

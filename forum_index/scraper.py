@@ -10,7 +10,17 @@ Modes:
   sample    Tiny polite run for testing (limits everywhere).
 
 Speed design (Turso concurrent writes):
-  * SCRAPE_WORKERS fetch threads (default 8) overlap network latency,
+  * CPU budget: SCRAPE_CPU_FRACTION (default 0.7) of all cores run as
+    worker PROCESSES -- max(1, round(0.7 * effective_cores)), where
+    effective cores honour affinity + cgroup quota. Each process runs
+    several fetch threads, so while some threads wait on the network
+    others parse HTML->BBCode on that core (no GIL ceiling); with
+    enough in-flight pages the scraper saturates ~7/10 of the machine
+    and the rest serves the website/writes/cache. One shared
+    cross-process RateLimiter still caps the TOTAL request rate.
+    Single-process thread fallback on Render/small CPU
+    (SCRAPE_CPU_FRACTION=0, SCRAPE_PROCESSES=1, or <2 effective cores).
+  * SCRAPE_WORKERS fetch threads overlap network latency,
     HTML parsing and write latency. They share ONE RateLimiter, so the
     total request rate to Scratch never exceeds SCRAPE_RPS (default 10,
     admin max 50; default 10) no matter how many workers run. Retries also consume
@@ -23,7 +33,7 @@ Speed design (Turso concurrent writes):
     in flight + queue-size pages waiting to write.
   * Writers hand parsed pages to the Database write buffer, which
     dedupes by ID and flushes to Turso/SQLite in one batch every
-    DB_FLUSH_SECONDS (default 60; early on RAM caps, pause, shutdown,
+    DB_FLUSH_SECONDS (default 10; early on RAM caps, pause, shutdown,
     admin request, or run end). The latest-posts cache updates the
     moment a page is scraped, so the UI never waits for a flush.
     Flushes issue multi-row upserts as concurrent libSQL pipelines;
@@ -43,7 +53,10 @@ import gzip
 import io
 import json
 import math
+import multiprocessing
+import os
 import queue
+import signal
 import random
 import threading
 import time
@@ -65,6 +78,44 @@ def _clamp_rps(rps: float) -> float:
     return max(0.2, min(float(rps), 50.0))
 
 
+class _Value:
+    """Plain .value holder so local state mirrors mp.Value's API."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+class _LimiterState:
+    """Rate-limiter state, either process-local or shared (spawn ctx).
+
+    Shared state is what makes the limiter aggregate across worker
+    processes: every fetch thread in every process (plus the main
+    process) draws tokens from the same bucket, a 429 pause stops
+    everyone, and admin set_rps() wakes everyone at once.
+    """
+
+    _GRANT_RING = 1024
+
+    def __init__(self, rps: float, ctx=None):
+        if ctx is not None:
+            self.cond = ctx.Condition()
+            self.rps = ctx.Value("d", _clamp_rps(rps))
+            self.tokens = ctx.Value("d", 1.0)
+            self.last_refill = ctx.Value("d", time.monotonic())
+            self.paused_until = ctx.Value("d", 0.0)
+            self.total = ctx.Value("q", 0)
+            self.grants = ctx.Array("d", self._GRANT_RING)
+        else:
+            self.cond = threading.Condition()
+            self.rps = _Value(_clamp_rps(rps))
+            self.tokens = _Value(1.0)
+            self.last_refill = _Value(time.monotonic())
+            self.paused_until = _Value(0.0)
+            self.total = _Value(0)
+            self.grants = [0.0] * self._GRANT_RING
+
+
 class RateLimiter:
     """Shared token-bucket limiter: total rate across all workers.
 
@@ -72,57 +123,76 @@ class RateLimiter:
     so set_rps() from the admin panel wakes them immediately and the
     new rate applies to the very next request — speeding up from
     0.2 to 10 req/s does not wait out previously reserved slots.
-    Grant timestamps are kept for a measured req/s readout.
+    Grant timestamps (ring buffer) feed the measured req/s readout.
+    With a shared _LimiterState the same bucket spans processes.
     """
 
-    def __init__(self, rps: float):
-        self._cond = threading.Condition()
-        self.rps = _clamp_rps(rps)
-        self.interval = 1.0 / self.rps
-        self._tokens = 1.0
-        self._last_refill = time.monotonic()
-        self._paused_until = 0.0
-        self._grants: list[float] = []  # monotonic grant times, last 60s
-        self.total_grants = 0
+    def __init__(self, rps: float, state: _LimiterState | None = None):
+        self._state = state if state is not None else _LimiterState(rps)
+        self._interval_override: float | None = None
+
+    @property
+    def rps(self) -> float:
+        return self._state.rps.value
+
+    @rps.setter
+    def rps(self, value: float) -> None:
+        self._state.rps.value = _clamp_rps(value)
+
+    @property
+    def interval(self) -> float:
+        if self._interval_override is not None:
+            return self._interval_override
+        return 1.0 / self.rps
+
+    @interval.setter
+    def interval(self, value: float) -> None:
+        self._interval_override = value
+
+    @property
+    def total_grants(self) -> int:
+        return int(self._state.total.value)
 
     def _refill(self, now: float) -> None:
-        elapsed = now - self._last_refill
+        st = self._state
+        elapsed = now - st.last_refill.value
         if elapsed > 0:
-            self._tokens = min(1.0, self._tokens + elapsed * self.rps)
-            self._last_refill = now
+            st.tokens.value = min(
+                1.0, st.tokens.value + elapsed * st.rps.value)
+            st.last_refill.value = now
 
     def set_rps(self, rps: float) -> float:
-        with self._cond:
+        st = self._state
+        with st.cond:
             self._refill(time.monotonic())  # settle at the old rate first
-            self.rps = _clamp_rps(rps)
-            self.interval = 1.0 / self.rps
-            self._cond.notify_all()  # wake workers to re-time their wait
-            return self.rps
+            st.rps.value = _clamp_rps(rps)
+            st.cond.notify_all()  # wake workers to re-time their wait
+            return st.rps.value
 
     def pause(self, seconds: float) -> None:
         """Global pause (429 Retry-After): every worker waits."""
-        with self._cond:
-            self._paused_until = max(
-                self._paused_until, time.monotonic() + max(0.0, seconds))
-            self._cond.notify_all()
+        st = self._state
+        with st.cond:
+            st.paused_until.value = max(
+                st.paused_until.value,
+                time.monotonic() + max(0.0, seconds))
+            st.cond.notify_all()
 
     def wait(self) -> None:
-        with self._cond:
+        st = self._state
+        with st.cond:
             while True:
                 now = time.monotonic()
                 self._refill(now)
-                if self._tokens >= 1.0 and now >= self._paused_until:
-                    self._tokens -= 1.0
-                    self.total_grants += 1
-                    self._grants.append(now)
-                    cutoff = now - 60.0
-                    while self._grants and self._grants[0] < cutoff:
-                        self._grants.pop(0)
+                if st.tokens.value >= 1.0 and now >= st.paused_until.value:
+                    st.tokens.value -= 1.0
+                    st.total.value += 1
+                    st.grants[st.total.value % len(st.grants)] = now
                     return
-                wait_for = (1.0 - self._tokens) / self.rps
-                if self._paused_until > now:
-                    wait_for = max(wait_for, self._paused_until - now)
-                self._cond.wait(timeout=max(0.001, wait_for))
+                wait_for = (1.0 - st.tokens.value) / st.rps.value
+                if st.paused_until.value > now:
+                    wait_for = max(wait_for, st.paused_until.value - now)
+                st.cond.wait(timeout=max(0.001, wait_for))
 
     def measured_rps(self, window: float = 10.0) -> float:
         """Actual granted requests/sec over the last `window` seconds.
@@ -132,13 +202,71 @@ class RateLimiter:
         idle it decays as count/window.
         """
         now = time.monotonic()
-        with self._cond:
-            grants = [t for t in self._grants if t >= now - window]
-            if len(grants) >= 2 and now - grants[-1] <= 2 * self.interval:
-                span = grants[-1] - grants[0]
-                if span > 0:
-                    return round((len(grants) - 1) / span, 2)
-            return round(len(grants) / window, 2) if grants else 0.0
+        with self._state.cond:
+            grants = sorted(
+                t for t in self._state.grants if now - window <= t <= now)
+            rps = self._state.rps.value
+        if len(grants) >= 2 and now - grants[-1] <= 2.0 / rps:
+            span = grants[-1] - grants[0]
+            if span > 0:
+                return round((len(grants) - 1) / span, 2)
+        return round(len(grants) / window, 2) if grants else 0.0
+
+
+def _cgroup_cpu_limit() -> float | None:
+    """CPU quota in cores from cgroup v2/v1, or None if unlimited.
+
+    Render free reports the host's core count but quotas ~0.1 CPU;
+    sizing worker processes from os.cpu_count() there would spawn a
+    process per host core onto a tenth of a core.
+    """
+    try:  # cgroup v2: "<quota|max> <period>"
+        parts = open("/sys/fs/cgroup/cpu.max").read().split()
+        if len(parts) == 2 and parts[0] != "max":
+            return int(parts[0]) / int(parts[1])
+        if len(parts) == 2:
+            return None
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    try:  # cgroup v1
+        quota = int(open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read())
+        period = int(open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_period_us").read())
+        if quota > 0 and period > 0:
+            return quota / period
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def effective_cpu_cores() -> float:
+    """Usable cores: affinity count, capped by any cgroup CPU quota."""
+    try:
+        cores = float(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        cores = float(os.cpu_count() or 1)
+    limit = _cgroup_cpu_limit()
+    if limit is not None:
+        cores = min(cores, limit)
+    return max(0.1, cores)
+
+
+def cpu_worker_count(fraction: float = 0.7, cores: float | None = None,
+                     override: int = 0) -> int:
+    """Worker processes for a CPU fraction: max(1, round(f * cores)).
+
+    fraction <= 0 or <2 effective cores (Render free, tiny VM) -> 1,
+    the single-process thread fallback. An explicit override wins.
+    """
+    if override and override > 0:
+        return max(1, int(override))
+    if fraction <= 0:
+        return 1
+    usable = effective_cpu_cores() if cores is None else float(cores)
+    if usable < 2:
+        return 1
+    return max(1, round(fraction * usable))
 
 
 @dataclass
@@ -160,8 +288,9 @@ class ScrapeStats:
 class Fetcher:
     """Thread-safe fetcher; every attempt passes the shared limiter."""
 
-    def __init__(self, rps: float, user_agent: str):
-        self.limiter = RateLimiter(rps)
+    def __init__(self, rps: float, user_agent: str,
+                 limiter: RateLimiter | None = None):
+        self.limiter = limiter if limiter is not None else RateLimiter(rps)
         self.user_agent = user_agent
         self._local = threading.local()  # persistent HTTPS conn/thread
 
@@ -297,35 +426,294 @@ class WritePipeline:
         self._started = False
 
 
+class _JobFailure(Exception):
+    """Fetch/parse job failed; pages = pages fetched before failing."""
+
+    def __init__(self, error: BaseException, pages: int = 0):
+        super().__init__(str(error))
+        self.error = error
+        self.pages = pages
+
+
+def _run_job(fetcher: Fetcher, kind: str, payload: dict):
+    """One picklable fetch+parse job. Returns (result, pages).
+
+    kind "posts":  payload topic_id/category_id/page -> list[post]
+    kind "topics": payload category_id -> list[topic]
+    Runs identically in the main process (thread fallback, tests with
+    a mocked fetcher) and in worker processes.
+    """
+    pages = 0
+    try:
+        if kind == "posts":
+            html = fetcher.get(
+                f"/discuss/topic/{payload['topic_id']}/"
+                f"?page={payload['page']}")
+            pages = 1
+            return parser.parse_posts(
+                html, payload["topic_id"], payload.get("category_id", 0),
+                page=payload["page"], per_page=POSTS_PER_PAGE), pages
+        if kind == "topics":
+            html = fetcher.get(f"/discuss/{payload['category_id']}/")
+            pages = 1
+            return parser.parse_topic_list(
+                html, payload["category_id"]), pages
+        raise ValueError(f"unknown scrape job kind {kind!r}")
+    except BaseException as exc:
+        raise _JobFailure(exc, pages) from exc
+
+
+def _mp_worker_main(job_queue, result_queue, limiter_state,
+                    user_agent: str, threads: int) -> None:
+    """Worker-process entry point (spawn).
+
+    Internal fetch threads overlap network latency so this process's
+    core stays busy parsing while other threads wait on Scratch; the
+    shared limiter state caps the aggregate request rate across all
+    processes. Results (parsed posts/topics) go back to the main
+    process, which alone touches DB/cache/checkpoints.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # parent owns Ctrl-C
+    fetcher = Fetcher(10.0, user_agent,
+                      limiter=RateLimiter(10.0, state=limiter_state))
+
+    def execute(job):
+        job_id, kind, payload = job
+        try:
+            result, pages = _run_job(fetcher, kind, payload)
+            result_queue.put((job_id, True, result, pages, None))
+        except _JobFailure as failure:
+            exc = failure.error
+            result_queue.put((job_id, False, None, failure.pages, {
+                "code": getattr(exc, "code", None),
+                "type": type(exc).__name__,
+                "message": str(exc),
+            }))
+        except BaseException as exc:  # never lose a job silently
+            result_queue.put((job_id, False, None, 0, {
+                "code": getattr(exc, "code", None),
+                "type": type(exc).__name__,
+                "message": str(exc),
+            }))
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, threads),
+            thread_name_prefix="scrape-fetch") as pool:
+        while True:
+            job = job_queue.get()
+            if job is None:  # sentinel: drain in-flight, then exit
+                break
+            pool.submit(execute, job)
+
+
+class _MpFetchPool:
+    """Spawned fetch/parse worker processes sharing one rate limiter."""
+
+    _JOB_DEADLINE_SECONDS = 240.0  # fetch retries cap ~100s; safety net
+    _MAX_RESPAWNS = 20
+
+    def __init__(self, processes: int, threads_per_process: int,
+                 limiter_state: _LimiterState, user_agent: str, log=print):
+        self.processes = max(1, processes)
+        self.threads_per_process = max(1, threads_per_process)
+        self._limiter_state = limiter_state
+        self._user_agent = user_agent
+        self.log = log
+        self._ctx = multiprocessing.get_context("spawn")
+        self._job_queue = None
+        self._result_queue = None
+        self._workers: list = []
+        self._respawns = 0
+        self._closed = False
+
+    @property
+    def capacity(self) -> int:
+        """Jobs to keep dispatched so no fetch thread ever starves."""
+        return self.processes * (self.threads_per_process + 2)
+
+    def start(self) -> None:
+        if self._workers:
+            return
+        self._job_queue = self._ctx.Queue(maxsize=4096)
+        self._result_queue = self._ctx.Queue()
+        for _ in range(self.processes):
+            self._spawn()
+
+    def _spawn(self) -> None:
+        proc = self._ctx.Process(
+            target=_mp_worker_main,
+            args=(self._job_queue, self._result_queue,
+                  self._limiter_state, self._user_agent,
+                  self.threads_per_process),
+            name="scrape-worker", daemon=True)
+        proc.start()
+        self._workers.append(proc)
+
+    def ensure_alive(self) -> int:
+        """Respawn crashed workers; return how many are alive.
+
+        In-flight jobs of a crashed worker hit the coordinator
+        deadline and error out (cursors hold, pages retry). If no
+        worker can stay alive, the coordinator fails fast instead
+        of waiting out the deadline.
+        """
+        alive = []
+        for proc in self._workers:
+            if proc.is_alive():
+                alive.append(proc)
+            else:
+                proc.join(timeout=0)
+                self.log(f"scrape worker exited ({proc.exitcode})")
+        self._workers = alive
+        while len(self._workers) < self.processes and not self._closed \
+                and self._respawns < self._MAX_RESPAWNS:
+            self._respawns += 1
+            self.log(f"respawning scrape worker ({self._respawns})")
+            self._spawn()
+        return sum(1 for proc in self._workers if proc.is_alive())
+
+    def submit(self, job_id: int, kind: str, payload: dict) -> None:
+        self._job_queue.put((job_id, kind, payload))
+
+    def get_result(self, timeout: float = 0.5):
+        try:
+            return self._result_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._workers:
+            return
+        for _ in self._workers:
+            try:
+                self._job_queue.put(None)
+            except Exception:
+                pass
+        deadline = time.monotonic() + 10
+        for proc in self._workers:
+            proc.join(timeout=max(0.0, deadline - time.monotonic()))
+        for proc in self._workers:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in self._workers:
+            proc.join(timeout=5)
+        self._workers = []
+        for q in (self._job_queue, self._result_queue):
+            try:
+                q.cancel_join_thread()
+                q.close()
+            except Exception:
+                pass
+
+
 class Scraper:
     def __init__(self, db: Database, cache=None, rps: float | None = None,
                  workers: int | None = None,
                  write_concurrency: int | None = None,
-                 queue_size: int | None = None, log=print):
+                 queue_size: int | None = None, log=print,
+                 cpu_fraction: float | None = None,
+                 processes: int | None = None,
+                 threads_per_process: int | None = None):
         self.db = db
         self.cache = cache
-        self.fetcher = Fetcher(rps if rps is not None else CONFIG.scrape_rps,
-                               CONFIG.user_agent)
+        self.log = log
+        # --- CPU budget: 7/10 of cores as worker processes -----------
+        self.cpu_cores = effective_cpu_cores()
+        self.cpu_fraction = max(0.0, min(
+            cpu_fraction if cpu_fraction is not None
+            else getattr(CONFIG, "scrape_cpu_fraction", 0.7), 1.0))
+        override = processes if processes is not None else getattr(
+            CONFIG, "scrape_processes", 0)
+        self.process_workers = cpu_worker_count(
+            self.cpu_fraction, cores=self.cpu_cores, override=override)
+        self.multiprocess = self.process_workers > 1
+        wanted_threads = threads_per_process \
+            if threads_per_process is not None else getattr(
+                CONFIG, "scrape_threads_per_process", 0)
+        if wanted_threads and wanted_threads > 0:
+            self.threads_per_process = max(1, min(wanted_threads, 64))
+        else:
+            # ~96 in-flight fetches total: at 50 req/s and ~0.5-1s
+            # page latency that keeps every process's core fed with
+            # parse work instead of idling on the network (the old
+            # ~10 req/s ceiling at a configured 50).
+            self.threads_per_process = max(6, min(
+                32, math.ceil(96 / self.process_workers)))
+        # One limiter for main + every worker process/thread: the
+        # aggregate request rate never exceeds SCRAPE_RPS.
+        initial_rps = rps if rps is not None else CONFIG.scrape_rps
+        self._limiter_state = _LimiterState(
+            initial_rps,
+            ctx=multiprocessing.get_context("spawn")
+            if self.multiprocess else None)
+        self.fetcher = Fetcher(
+            initial_rps, CONFIG.user_agent,
+            limiter=RateLimiter(initial_rps, state=self._limiter_state))
+        self._pool: _MpFetchPool | None = None
+        self._job_seq = 0
         self.workers = max(1, min(
             workers if workers is not None
             else getattr(CONFIG, "scrape_workers", 32), 128))
         wanted_writers = max(1, min(
             write_concurrency if write_concurrency is not None
-            else getattr(CONFIG, "write_concurrency", 4), 16))
+            else getattr(CONFIG, "write_concurrency", 8), 32))
+        if self.multiprocess and write_concurrency is None:
+            # Parsed pages arrive far faster from many cores; writers
+            # mostly buffer+cache, so scale them with the processes
+            # (Turso pipeline concurrency is capped separately in db).
+            wanted_writers = max(wanted_writers,
+                                 min(16, self.process_workers * 2))
         # SQLite serialises writes anyway; extra writers only contend.
         db_cap = getattr(db, "effective_write_concurrency", wanted_writers)
         self.write_concurrency = max(1, min(wanted_writers, db_cap))
         self.queue_size = max(1, min(
             queue_size if queue_size is not None
             else getattr(CONFIG, "scrape_queue_size", 32), 512))
-        self.log = log
+        if self.multiprocess and queue_size is None:
+            # A 32-deep write queue backpressures the coordinator and
+            # stalls fetchers when flushes run; size it to the pool.
+            self.queue_size = max(self.queue_size, min(
+                512, self.process_workers
+                * (self.threads_per_process + 2)))
         self.stats = ScrapeStats()
         self._stop = threading.Event()
         self._pipeline: WritePipeline | None = None
         self._category_names: dict[int, str] = {}
+        if self.multiprocess:
+            self.log(
+                f"scraper CPU budget: {self.process_workers} worker "
+                f"processes x {self.threads_per_process} fetch threads "
+                f"({self.cpu_fraction:.0%} of {self.cpu_cores:g} cores), "
+                f"rate cap {self.fetcher.limiter.rps:g} req/s total")
+        else:
+            self.log(
+                f"scraper single-process fallback "
+                f"({self.cpu_cores:g} effective cores, "
+                f"fraction {self.cpu_fraction:g})")
 
     def stop(self) -> None:
         self._stop.set()
+
+    def close(self) -> None:
+        """Stop worker processes (idempotent; phase end / shutdown)."""
+        if self._pool is not None:
+            self._pool.close()
+            self._pool = None
+
+    def cpu_status(self) -> dict:
+        return {
+            "cpu_cores": round(self.cpu_cores, 2),
+            "cpu_fraction": self.cpu_fraction,
+            "scrape_processes": self.process_workers,
+            "scrape_threads_per_process": self.threads_per_process,
+            "scrape_multiprocess": self.multiprocess,
+            "scrape_fetch_threads": (
+                self.process_workers * self.threads_per_process
+                if self.multiprocess else self.workers),
+        }
 
     @property
     def write_queue_depth(self) -> int:
@@ -356,20 +744,28 @@ class Scraper:
             future.set_exception(exc)
         return future
 
-    # -- bounded parallel map ---------------------------------------------
-    def _parallel(self, items, fn):
-        """Yield (item, result, error) as fetch tasks complete.
+    # -- bounded parallel fetch+parse -------------------------------------
+    def _parallel_jobs(self, items, kind: str, payload_fn):
+        """Yield (item, result, error) as fetch+parse jobs complete.
 
-        Items are pulled lazily and at most 2x workers tasks are in
-        flight, so generators over huge topic/page ranges stay O(1)
-        memory. After stop(), no new tasks start; in-flight ones drain.
+        Items are pulled lazily and in-flight jobs are bounded, so
+        generators over huge topic/page ranges stay O(1) memory.
+        After stop(), no new jobs start; in-flight ones drain.
+        Multiprocess: jobs run on the 70%-of-cores worker pool.
+        Fallback: threads in this process (Render/small CPU/tests).
         """
+        if self.multiprocess:
+            yield from self._parallel_mp(items, kind, payload_fn)
+        else:
+            yield from self._parallel_threads(items, kind, payload_fn)
+
+    def _parallel_threads(self, items, kind: str, payload_fn):
         iterator = iter(items)
         # Fetch latency (~0.5-1s/page) is the bottleneck, not the
-        # limiter: with 4 workers the ceiling was ~5 req/s however
-        # high SCRAPE_RPS was set. Size the pool for the configured
-        # rate (2.5 workers per req/s) so measured reaches configured.
-        effective_workers = max(1, min(16, max(
+        # limiter: size threads for the configured rate so measured
+        # reaches configured. Cap protects a <2-core box's website.
+        cap = 16 if self.cpu_cores < 2 else 128
+        effective_workers = max(1, min(cap, max(
             self.workers, math.ceil(self.fetcher.limiter.rps * 1.2) + 2)))
         max_inflight = max(1, effective_workers * 2)
         inflight: dict[concurrent.futures.Future, object] = {}
@@ -385,7 +781,9 @@ class Scraper:
                     except StopIteration:
                         exhausted = True
                         break
-                    inflight[pool.submit(fn, item)] = item
+                    inflight[pool.submit(
+                        _run_job, self.fetcher, kind,
+                        payload_fn(item))] = item
                 if not inflight:
                     break
                 done, _ = concurrent.futures.wait(
@@ -394,9 +792,75 @@ class Scraper:
                 for future in done:
                     item = inflight.pop(future)
                     try:
-                        yield item, future.result(), None
+                        result, pages = future.result()
+                        self.stats.inc(pages=pages)
+                        yield item, result, None
+                    except _JobFailure as failure:
+                        self.stats.inc(pages=failure.pages)
+                        yield item, None, failure.error
                     except BaseException as exc:
                         yield item, None, exc
+
+    def _parallel_mp(self, items, kind: str, payload_fn):
+        if self._pool is None:
+            self._pool = _MpFetchPool(
+                self.process_workers, self.threads_per_process,
+                self._limiter_state, CONFIG.user_agent, log=self.log)
+            self._pool.start()
+        pool = self._pool
+        iterator = iter(items)
+        inflight: dict[int, tuple[object, float]] = {}
+        exhausted = False
+        while inflight or not exhausted:
+            while not exhausted and not self._stop.is_set() \
+                    and len(inflight) < pool.capacity:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    exhausted = True
+                    break
+                self._job_seq += 1
+                job_id = self._job_seq
+                pool.submit(job_id, kind, payload_fn(item))
+                inflight[job_id] = (item, time.monotonic())
+            if not inflight:
+                break
+            if pool.ensure_alive() == 0:
+                for job_id, (item, _sent) in list(inflight.items()):
+                    inflight.pop(job_id)
+                    yield item, None, RuntimeError(
+                        "scrape worker processes unavailable")
+                break
+            message = pool.get_result(timeout=0.5)
+            if message is None:
+                # Safety net: a job lost with a crashed worker must
+                # error out (cursor holds, page retries) not hang.
+                now = time.monotonic()
+                overdue = [job_id for job_id, (_item, sent)
+                           in inflight.items()
+                           if now - sent
+                           > _MpFetchPool._JOB_DEADLINE_SECONDS]
+                for job_id in overdue:
+                    item, _sent = inflight.pop(job_id)
+                    yield item, None, RuntimeError(
+                        "scrape worker job timed out")
+                continue
+            job_id, ok, result, pages, error = message
+            entry = inflight.pop(job_id, None)
+            if entry is None:
+                continue  # late result for a timed-out job
+            item = entry[0]
+            self.stats.inc(pages=pages)
+            if ok:
+                yield item, result, None
+            elif error and error.get("code"):
+                yield item, None, urllib.error.HTTPError(
+                    "", int(error["code"]),
+                    error.get("message", ""), None, None)
+            else:
+                yield item, None, RuntimeError(
+                    f"{(error or {}).get('type', 'Error')}: "
+                    f"{(error or {}).get('message', 'worker error')}")
 
     def _drain_writes(self, pending: list, on_done=None,
                       wait_all: bool = False) -> None:
@@ -486,8 +950,12 @@ class Scraper:
             pages.insert(0, 1)  # first page holds the OP
         with self._writes():
             pending = []
-            for _item, posts, error in self._parallel(
-                    pages, lambda page: self._fetch_topic_page(topic, page)):
+            for _item, posts, error in self._parallel_jobs(
+                    pages, "posts",
+                    lambda page: {"topic_id": topic["id"],
+                                  "category_id": topic.get(
+                                      "category_id", 0),
+                                  "page": page}):
                 if error is not None:
                     raise error
                 pending.append((self._submit_write(
@@ -544,9 +1012,12 @@ class Scraper:
                     self.db.set_state(f"topic_page:{tid}", str(cursor))),
                     (state, page)))
 
-        for (state, page), posts, error in self._parallel(
-                jobs(),
-                lambda job: self._fetch_topic_page(job[0]["topic"], job[1])):
+        for (state, page), posts, error in self._parallel_jobs(
+                jobs(), "posts",
+                lambda job: {"topic_id": job[0]["topic"]["id"],
+                             "category_id": job[0]["topic"].get(
+                                 "category_id", 0),
+                             "page": job[1]}):
             topic = state["topic"]
             if error is not None:
                 if isinstance(error, urllib.error.HTTPError) \
@@ -622,13 +1093,9 @@ class Scraper:
             # Phase 1: topic lists for all categories in parallel.
             fresh: dict[int, dict] = {}
 
-            def fetch_category(category):
-                html = self.fetcher.get(f"/discuss/{category['id']}/")
-                self.stats.inc(pages=1)
-                return parser.parse_topic_list(html, category["id"])
-
-            for category, topics, error in self._parallel(
-                    categories, fetch_category):
+            for category, topics, error in self._parallel_jobs(
+                    categories, "topics",
+                    lambda category: {"category_id": category["id"]}):
                 if error is not None:
                     self.stats.inc(errors=1)
                     self.log(f"category {category['id']} error: {error}")
@@ -667,8 +1134,12 @@ class Scraper:
                         seen.add(key)
                         jobs.append((topic, page))
 
-            for (topic, page), posts, error in self._parallel(
-                    jobs, lambda job: self._fetch_topic_page(job[0], job[1])):
+            for (topic, page), posts, error in self._parallel_jobs(
+                    jobs, "posts",
+                    lambda job: {"topic_id": job[0]["id"],
+                                 "category_id": job[0].get(
+                                     "category_id", 0),
+                                 "page": job[1]}):
                 if error is not None:
                     self.stats.inc(errors=1)
                     self.log(f"topic {topic['id']} error: {error}")

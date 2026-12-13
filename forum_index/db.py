@@ -26,12 +26,16 @@ rows in failed chunks merge back into the buffer for the next flush.
 
 Write buffering: scraped categories/topics/posts and scrape_state
 checkpoints are buffered in memory (deduped by ID, last scrape wins)
-and flushed to the database every DB_FLUSH_SECONDS (default 60)
-instead of writing every page as it arrives. Timer and RAM-cap
-flushes write one slice (DB_FLUSH_SLICE_ROWS) at a time and schedule
-the next slice promptly, so one flush cannot monopolise the writers;
-a cap flush never blocks a writer behind an in-progress flush.
-Pause/shutdown/admin/direct-write flushes still drain everything.
+and flushed by a DEDICATED async worker thread in small frequent
+slices (DB_FLUSH_SLICE_ROWS, default 500): whenever a slice has
+accumulated it drains back-to-back with the next, DB_FLUSH_SECONDS
+(default 10) is only the max lag at low scrape rates, and writers/
+fetchers never execute or wait on a flush (RAM-cap hits just wake
+the worker). Tables flush in parallel, pipelines have a short
+per-chunk timeout (WRITE_PIPELINE_TIMEOUT_SECONDS, default 10) with
+split/retry, and live progress is in buffer_stats for admin.
+Pause/shutdown/direct-write flushes still drain everything
+synchronously; the admin Flush button queues an async drain.
 Checkpoints only persist once every buffered row they could cover
 has committed. The scraper updates the latest-posts cache
 immediately, and reads below merge buffered rows, so the UI sees new
@@ -46,6 +50,7 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
+import inspect
 import json
 import os
 import sqlite3
@@ -72,7 +77,7 @@ _PIPELINE_MAX_ARGS = 3_000
 # gets one retry after each delay here. Splitting is what rescues a
 # size-related timeout: the halves are small enough to commit.
 _PIPELINE_MAX_SPLIT_DEPTH = 4
-_PIPELINE_RETRY_DELAYS = (0.5,)
+_PIPELINE_RETRY_DELAYS = (0.5, 1.5)
 # Circuit breaker: this many pipeline failures with zero successes in
 # one batch means Turso is down, not that chunks are too big -- stop
 # splitting/retrying/starting chunks and fail the batch fast so the
@@ -322,6 +327,7 @@ class TursoClient:
                 break
         self.base = base
         self.token = token
+        self.timeout = 30.0  # Database sets WRITE_PIPELINE_TIMEOUT_SECONDS
 
     def pipeline(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[list[dict]]:
         """Run statements in one pipeline; return rows (list of dicts) per statement."""
@@ -344,7 +350,7 @@ class TursoClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:500]
@@ -383,7 +389,10 @@ class Database:
         # Concurrent-write budget. getattr keeps old Config-like test
         # doubles working.
         self.write_concurrency = max(
-            1, min(int(getattr(config, "write_concurrency", 4) or 4), 16))
+            1, min(int(getattr(config, "write_concurrency", 8) or 8), 32))
+        self.pipeline_timeout = max(2.0, min(float(
+            getattr(config, "write_pipeline_timeout_seconds", 10.0)
+            or 10.0), 60.0))
         self.write_batch_rows = max(
             1, min(int(getattr(config, "write_batch_rows", 50) or 50), 100))
         self.write_pipeline_max_bytes = max(
@@ -391,7 +400,7 @@ class Database:
                                     131_072) or 131_072), 1_048_576))
         # Rows per timer/cap flush slice (see flush_buffer).
         self.flush_slice_rows = max(
-            1, int(getattr(config, "db_flush_slice_rows", 2_000) or 2_000))
+            1, int(getattr(config, "db_flush_slice_rows", 500) or 500))
         self._retry_delays = _PIPELINE_RETRY_DELAYS
         # Caps simultaneous Turso pipelines across ALL caller threads
         # (scraper writers + batch chunking + web reads of writes).
@@ -400,7 +409,7 @@ class Database:
         # --- write buffer (see module docstring) ---
         # getattr default 0 keeps old Config-like test doubles on the
         # immediate-write behaviour they were written against; the real
-        # Config defaults DB_FLUSH_SECONDS to 60.
+        # Config defaults DB_FLUSH_SECONDS to 10.
         try:
             self.flush_seconds = max(
                 0.0, min(float(getattr(config, "db_flush_seconds", 0) or 0),
@@ -435,6 +444,13 @@ class Database:
         # (bounded backpressure, never indefinite); at cap it does
         # not wait at all.
         self._cap_hard_wait_seconds = 2.0
+        self._flush_progress = {
+            "active": False, "reason": "", "started_at": "",
+            "attempted_rows": 0, "committed_rows": 0,
+            "failed_rows": 0, "percent": 0.0, "elapsed_seconds": 0.0}
+        self._flush_progress_started = 0.0
+        self._flush_requests: list[tuple[str, int | None]] = []
+        self._flush_requests_lock = threading.Lock()
         self._flush_deadline = time.monotonic() + self.flush_seconds
         self._flush_stop = threading.Event()
         self._flush_wake = threading.Event()
@@ -447,6 +463,7 @@ class Database:
         self._fts_error = ""
         if config.using_turso:
             self.turso = TursoClient(config.turso_url, config.turso_token)
+            self.turso.timeout = self.pipeline_timeout
             self.backend = "turso"
         else:
             path = config.database_path
@@ -459,7 +476,7 @@ class Database:
             self.backend = f"sqlite:{path}"
         if self.buffering_enabled:
             self._flush_thread = threading.Thread(
-                target=self._flush_timer, name="db-flush-timer",
+                target=self._flush_worker, name="db-flush-worker",
                 daemon=True)
             self._flush_thread.start()
             # Last-resort durability on normal process exit; explicit
@@ -508,11 +525,11 @@ class Database:
 
     def _buffer_add(self, table: str, rows: Iterable[dict]) -> int:
         """Buffer rows deduped by ID (last scrape wins). Returns the
-        number of distinct IDs accepted. If a RAM cap is hit, flushes
-        one slice early -- but never blocks behind an in-progress
-        flush (that stalled every writer, filled the write queue and
-        collapsed the fetch rate when a flush timed out); the timer
-        keeps slicing the remainder down."""
+        number of distinct IDs accepted. Wakes the async flush
+        worker when a slice has accumulated or a RAM cap is hit;
+        never flushes or waits here (that stalled every writer,
+        filled the write queue and collapsed the fetch rate when a
+        flush timed out)."""
         rows = list(rows)
         if not rows:
             return 0
@@ -542,31 +559,22 @@ class Database:
                 buffer[key] = row
                 sizes[key] = self._row_bytes(row)
                 self._buffer_bytes += sizes[key]
-            over_cap = (self._buffered_count_locked()
-                        >= self.buffer_max_rows
+            buffered = self._buffered_count_locked()
+            over_cap = (buffered >= self.buffer_max_rows
                         or self._buffer_bytes >= self.buffer_max_bytes)
-            hard_over = (self._buffered_count_locked()
-                         >= self.buffer_max_rows * 2
-                         or self._buffer_bytes >= self.buffer_max_bytes * 2)
-        if over_cap and time.monotonic() >= self._cap_retry_after:
-            # One bounded slice, non-blocking at cap: if another
-            # flush holds the lock this returns at once and the
-            # in-progress flush + timer continuation drain the rest.
-            # Past 2x cap, wait briefly for the lock (bounded
-            # backpressure against OOM on the 512 MB free tier) --
-            # but never raise into the writer and never wait
-            # indefinitely: rows stay buffered, the error is in
-            # buffer_stats, and the timer retries the failed slice.
-            try:
-                self.flush_buffer(
-                    reason="cap", max_rows=self.flush_slice_rows,
-                    wait_timeout=(self._cap_hard_wait_seconds
-                                  if hard_over else 0.0))
-            except Exception:
-                # Throttle cap-flush retries after a failure so a
-                # Turso outage is not hammered by every writer.
-                self._cap_retry_after = time.monotonic() + min(
-                    5.0, self.flush_seconds)
+            extreme = (buffered >= self.buffer_max_rows * 8
+                       or self._buffer_bytes
+                       >= self.buffer_max_bytes * 8)
+        # Never flush in the writer thread: just wake the async flush
+        # worker. A slice-worth of backlog (or a RAM-cap hit) drains
+        # immediately in small slices; fetchers/writers keep going
+        # however slow/failing Turso is. Only at 8x cap (flushes
+        # failing for a long time) does a writer pause briefly --
+        # bounded RAM backpressure, not flush execution.
+        if buffered >= self.flush_slice_rows or over_cap:
+            self._flush_wake.set()
+        if extreme:
+            time.sleep(0.1)
         return len(accepted)
 
     def _buffer_add_states(self, states: dict[str, str]) -> None:
@@ -617,6 +625,53 @@ class Database:
         finally:
             self._flush_lock.release()
 
+    def request_flush_async(self, reason: str = "admin",
+                            max_rows: int | None = None) -> dict:
+        """Queue a flush on the async worker; return stats at once.
+
+        max_rows=None drains the whole buffer slice by slice on the
+        worker thread. Progress is visible in buffer_stats
+        ["flush_progress"]; nothing here blocks on Turso.
+        """
+        if not self.buffering_enabled:
+            return {**self.buffer_stats(), "flush_queued": False}
+        with self._flush_requests_lock:
+            self._flush_requests.append((reason, max_rows))
+        self._flush_wake.set()
+        return {**self.buffer_stats(), "flush_queued": True}
+
+    def _pop_flush_request(self):
+        with self._flush_requests_lock:
+            if self._flush_requests:
+                return self._flush_requests.pop(0)
+        return None
+
+    def _flush_progress_update(self, **fields) -> None:
+        with self._buffer_lock:
+            self._flush_progress.update(fields)
+            attempted = self._flush_progress["attempted_rows"]
+            done = (self._flush_progress["committed_rows"]
+                    + self._flush_progress["failed_rows"])
+            self._flush_progress["percent"] = (
+                round(100.0 * min(done, attempted) / attempted, 1)
+                if attempted else 100.0)
+            if self._flush_progress_started:
+                self._flush_progress["elapsed_seconds"] = round(
+                    time.monotonic() - self._flush_progress_started, 1)
+
+
+    @staticmethod
+    def _call_writer(writer, rows, progress):
+        """Call a table writer; tolerate test doubles without the
+        progress kwarg."""
+        try:
+            params = inspect.signature(writer).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "progress" in params:
+            return writer(rows, progress=progress)
+        return writer(rows)
+
     def _flush_locked(self, reason: str,
                       max_rows: int | None) -> dict:
         budget = None if max_rows is None else max(0, int(max_rows))
@@ -650,32 +705,53 @@ class Database:
             self._flushing = True
         attempted = (sum(len(snap) for snap in snapshot.values())
                      + len(states))
+        self._flush_progress_started = time.monotonic()
+        self._flush_progress_update(
+            active=True, reason=reason, started_at=utcnow(),
+            attempted_rows=attempted, committed_rows=0,
+            failed_rows=0, percent=0.0, elapsed_seconds=0.0)
+
+        def progress(rows_done: int) -> None:
+            with self._buffer_lock:
+                current = self._flush_progress["committed_rows"]
+            self._flush_progress_update(
+                committed_rows=current + rows_done)
         failures: list[tuple[str, dict, BaseException]] = []
         committed = attempted
         writers = (("categories", self._write_categories),
                    ("topics", self._write_topics),
                    ("posts", self._write_posts))
-        fatal: BaseException | None = None
-        for table, writer in writers:
-            snap = snapshot[table]
-            if not snap:
-                continue
-            if fatal is not None:
-                # Unattempted after a fatal error: merge back whole.
-                failures.append((table, snap, fatal))
-                committed -= len(snap)
-                continue
+        # Tables flush in PARALLEL (pipeline semaphore still caps
+        # total in-flight Turso pipelines); sequentially, a slow
+        # topics pipeline delayed posts behind it every slice.
+        active = [(table, writer, snapshot[table])
+                  for table, writer in writers if snapshot[table]]
+        if len(active) == 1:
+            table, writer, snap = active[0]
             try:
-                writer(list(snap.values()))
+                self._call_writer(writer, list(snap.values()), progress)
             except BaseException as exc:
-                failed = self._failed_keys(exc, snap)
                 failures.append((table, snap, exc))
-                committed -= len(failed)
-                if not isinstance(exc, Exception):
-                    fatal = exc  # KeyboardInterrupt etc: stop here
+                committed -= len(self._failed_keys(exc, snap))
+        elif active:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(active),
+                    thread_name_prefix="db-flush-table") as pool:
+                futures = {
+                    pool.submit(self._call_writer, writer,
+                                list(snap.values()),
+                                progress): (table, snap)
+                    for table, writer, snap in active}
+                for future in concurrent.futures.as_completed(futures):
+                    table, snap = futures[future]
+                    try:
+                        future.result()
+                    except BaseException as exc:
+                        failures.append((table, snap, exc))
+                        committed -= len(self._failed_keys(exc, snap))
         if states and not failures:
             try:
-                self._write_states(states)
+                self._call_writer(self._write_states, states, progress)
             except BaseException as exc:
                 failures.append(("states", states, exc))
                 committed -= len(self._failed_keys(exc, states))
@@ -711,6 +787,15 @@ class Database:
                     self._buf_sizes["states"][key] = size
                     self._buffer_bytes += size
             self._flushing = False
+            self._flush_progress.update({
+                "active": False,
+                "committed_rows": max(0, committed),
+                "failed_rows": max(0, attempted - committed),
+                "percent": 100.0,
+                "elapsed_seconds": round(
+                    time.monotonic()
+                    - self._flush_progress_started, 1)
+                if self._flush_progress_started else 0.0})
             if committed > 0 or not failures:
                 self._flush_count += 1
                 self._flushed_rows_total += committed
@@ -723,7 +808,7 @@ class Database:
         now = time.monotonic()
         if failures:
             self._flush_deadline = now + min(
-                10.0, max(1.0, self.flush_seconds / 6))
+                5.0, max(0.5, self.flush_seconds / 6))
         elif max_rows is not None and remaining:
             # Sliced flush with backlog left: next slice promptly.
             self._flush_deadline = now + min(
@@ -744,29 +829,57 @@ class Database:
             return list(snap)
         return [key for key in snap if key in failed]
 
-    def _flush_timer(self) -> None:
+    def _flush_worker(self) -> None:
+        """Dedicated async flush thread: small frequent slices.
+
+        Drains back-to-back while a slice-worth of backlog exists or
+        an async drain was requested; at low rates DB_FLUSH_SECONDS
+        is the max lag. A failing slice backs off briefly instead of
+        spinning against a down Turso, and only its failed rows merge
+        back. Writers/fetchers never run or wait on this work.
+        """
         while not self._flush_stop.is_set():
-            wait = max(0.05, self._flush_deadline - time.monotonic())
+            wait = max(0.05, min(
+                1.0, self._flush_deadline - time.monotonic()))
             self._flush_wake.wait(timeout=wait)
             self._flush_wake.clear()
             if self._flush_stop.is_set():
                 return
-            if time.monotonic() < self._flush_deadline:
-                continue  # woken early by another flush; re-time
-            with self._buffer_lock:
-                pending = self._buffered_count_locked()
-            if not pending:
-                self._flush_deadline = (time.monotonic()
-                                        + self.flush_seconds)
-                continue
-            try:
-                # One slice; _flush_locked sets the next deadline
-                # (prompt continuation, failure retry, or full
-                # interval once drained).
-                self.flush_buffer(reason="timer",
-                                  max_rows=self.flush_slice_rows)
-            except Exception as exc:
-                print(f"db buffer flush failed (will retry): {exc}")
+            while not self._flush_stop.is_set():
+                request = self._pop_flush_request()
+                with self._buffer_lock:
+                    pending = self._buffered_count_locked()
+                    over_cap = (pending >= self.buffer_max_rows
+                                or self._buffer_bytes
+                                >= self.buffer_max_bytes)
+                due = time.monotonic() >= self._flush_deadline
+                if request is not None:
+                    reason, max_rows = request
+                    if max_rows is None and pending > self.flush_slice_rows:
+                        # Async drain-all, still in small slices so
+                        # progress moves and one bad chunk is isolated;
+                        # requeue the remainder behind newer requests.
+                        max_rows = self.flush_slice_rows
+                        with self._flush_requests_lock:
+                            self._flush_requests.insert(
+                                0, (reason, None))
+                    elif max_rows is None:
+                        max_rows = None  # final slice incl. checkpoints
+                elif pending >= self.flush_slice_rows or over_cap:
+                    reason = "cap" if over_cap else "backlog"
+                    max_rows = self.flush_slice_rows
+                elif due and pending:
+                    reason, max_rows = "timer", self.flush_slice_rows
+                else:
+                    break
+                try:
+                    self.flush_buffer(reason=reason, max_rows=max_rows)
+                except Exception as exc:
+                    print(f"db buffer flush failed (will retry): {exc}")
+                    # _flush_locked set a retry deadline; wait for it
+                    # (or a fresh wake) instead of hammering Turso.
+                    break
+                # Loop: next slice immediately while backlog remains.
 
     def _flush_at_exit(self) -> None:
         try:
@@ -807,6 +920,12 @@ class Database:
             }
             approx_bytes = self._buffer_bytes
             flushing = self._flushing
+            progress = dict(self._flush_progress)
+            if progress["active"] and self._flush_progress_started:
+                progress["elapsed_seconds"] = round(
+                    time.monotonic() - self._flush_progress_started, 1)
+        with self._flush_requests_lock:
+            queued = len(self._flush_requests)
         seconds_until = None
         next_flush_at = ""
         if self.buffering_enabled:
@@ -827,6 +946,10 @@ class Database:
             "flush_slice_rows": self.flush_slice_rows,
             "write_pipeline_max_bytes": self.write_pipeline_max_bytes,
             "flushing": flushing,
+            "flush_progress": progress,
+            "flush_queued_requests": queued,
+            "write_concurrency": self.effective_write_concurrency,
+            "write_pipeline_timeout_seconds": self.pipeline_timeout,
             "flush_count": self._flush_count,
             "flushed_rows_total": self._flushed_rows_total,
             "last_flush_rows": self._last_flush_rows,
@@ -965,12 +1088,17 @@ class Database:
                 continue
             with state["lock"]:
                 state["successes"] += 1
+            if state.get("progress") is not None:
+                try:
+                    state["progress"]([index for index, _ in chunk])
+                except Exception:
+                    pass  # progress must never fail a write
             return []
         assert last_error is not None
         return [(index, last_error) for index, _ in chunk]
 
     def _batch_direct(self, statements: Sequence[tuple[str, Sequence[Any]]],
-                      retry: bool = True) -> None:
+                      retry: bool = True, progress=None) -> None:
         """Batch writes with concurrent, bounded Turso pipelines.
 
         Chunks (see _pipeline_chunks) run in parallel, bounded by
@@ -985,7 +1113,8 @@ class Database:
         if self.turso:
             chunks = self._pipeline_chunks(statements)
             state = {"lock": threading.Lock(), "failures": 0,
-                     "successes": 0, "last_error": None}
+                     "successes": 0, "last_error": None,
+                     "progress": progress}
             failures: list[tuple[int, Exception]] = []
             if len(chunks) == 1:
                 failures = self._run_pipeline_chunk(
@@ -1014,6 +1143,8 @@ class Database:
                 for sql, args in statements:
                     self._sqlite.execute(sql, list(args))
                 self._sqlite.commit()
+                if progress is not None:
+                    progress(list(range(len(statements))))
             except Exception as exc:
                 self._sqlite.rollback()
                 raise BatchWriteError(
@@ -1023,7 +1154,8 @@ class Database:
 
     # -- multi-row upserts ------------------------------------------------
     def _upsert_rows(self, table: str, columns: Sequence[str],
-                     rows: Sequence[Sequence[Any]], conflict: str) -> int:
+                     rows: Sequence[Sequence[Any]], conflict: str,
+                     progress=None) -> int:
         """INSERT many rows per statement, deduped by primary key (id).
 
         Dedupe matters: SQLite/libSQL rejects a multi-row
@@ -1050,8 +1182,11 @@ class Database:
                 args.extend(row)
             statements.append((sql, args))
             statement_ids.append([row[0] for row in chunk])
+        def stmt_progress(indices):
+            if progress is not None:
+                progress(sum(len(statement_ids[i]) for i in indices))
         try:
-            self._batch_direct(statements)
+            self._batch_direct(statements, progress=stmt_progress)
         except BatchWriteError as exc:
             # Only the failed statements' rows merge back into the
             # buffer; committed chunks are never re-sent.
@@ -1178,7 +1313,7 @@ class Database:
     def upsert_posts(self, posts: Iterable[dict]) -> int:
         return self._buffer_add("posts", posts)
 
-    def _write_categories(self, categories: Iterable[dict]) -> int:
+    def _write_categories(self, categories: Iterable[dict], progress=None) -> int:
         now = utcnow()
         rows = [
             [c["id"], c.get("name", ""), c.get("description", ""),
@@ -1198,9 +1333,9 @@ class Database:
                post_count=excluded.post_count,
                last_post_at=excluded.last_post_at,
                last_post_by=excluded.last_post_by,
-               updated_at=excluded.updated_at""")
+               updated_at=excluded.updated_at""", progress=progress)
 
-    def _write_topics(self, topics: Iterable[dict]) -> int:
+    def _write_topics(self, topics: Iterable[dict], progress=None) -> int:
         now = utcnow()
         rows = [
             [t["id"], t.get("category_id", 0), t.get("title", ""),
@@ -1225,9 +1360,9 @@ class Database:
                sticky=excluded.sticky, closed=excluded.closed,
                last_post_at=excluded.last_post_at,
                last_post_by=excluded.last_post_by,
-               scraped_at=excluded.scraped_at""")
+               scraped_at=excluded.scraped_at""", progress=progress)
 
-    def _write_posts(self, posts: Iterable[dict]) -> int:
+    def _write_posts(self, posts: Iterable[dict], progress=None) -> int:
         now = utcnow()
         rows = [
             [p["id"], p.get("topic_id", 0), p.get("category_id", 0),
@@ -1255,7 +1390,7 @@ class Database:
                created_at=CASE WHEN excluded.created_at<>''
                  THEN excluded.created_at ELSE posts.created_at END,
                edited_at=excluded.edited_at, position=excluded.position,
-               scraped_at=excluded.scraped_at""")
+               scraped_at=excluded.scraped_at""", progress=progress)
 
     # -- scrape state (resumable cursors) -------------------------------
     def get_state(self, key: str, default: str = "") -> str:
@@ -1301,7 +1436,7 @@ class Database:
         """Buffer checkpoints; they flush with the rows they cover."""
         self._buffer_add_states(states)
 
-    def _write_states(self, states: dict[str, str]) -> None:
+    def _write_states(self, states: dict[str, str], progress=None) -> None:
         """Bulk cursor write in one batch (concurrent Turso pipelines)."""
         if not states:
             return
@@ -1314,7 +1449,8 @@ class Database:
                     updated_at=excluded.updated_at""",
                  [key, states[key], now])
                 for key in keys
-            ])
+            ], progress=(lambda indices: progress(len(indices)))
+            if progress is not None else None)
         except BatchWriteError as exc:
             raise PartialWriteError(
                 str(exc),

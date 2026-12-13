@@ -666,6 +666,10 @@ function AdminPage() {
                 measured {Number(s.rps_measured ?? 0).toFixed(1)} req/s (10s)</Chip>
               <Chip size="sm" variant="flat">measured {Number(s.rps_measured_60s ?? 0).toFixed(1)} req/s (60s)</Chip>
               <Chip size="sm" variant="flat">{fmt(s.rps_total_requests)} requests this run</Chip>
+              <Chip size="sm" color="primary" variant="flat">
+                CPU {Math.round((s.cpu_fraction ?? 0.7) * 100)}% of {s.cpu_cores ?? '?'} cores
+                {s.scrape_multiprocess ? ` · ${s.scrape_processes} processes × ${s.scrape_threads_per_process} threads` : ' · single-process'}
+              </Chip>
             </div>
             <Divider className="my-5" />
             <h2 className="flex items-center gap-2 font-bold"><Layers size={18} className="text-primary" /> Scraper controls</h2>
@@ -704,8 +708,10 @@ function AdminPage() {
             <Divider className="my-5" />
             <h2 className="flex items-center gap-2 font-bold"><Database size={18} className="text-primary" /> Database write buffer</h2>
             <p className="mt-1 text-sm text-slate-400">
-              Scraped posts/topics/categories buffer in memory and flush to Turso every {fmt(s.db_buffer?.flush_seconds ?? 60)}s
-              (early on RAM caps, pause, shutdown, or run end). The cache/UI updates immediately.
+              Scraped posts/topics/categories buffer in memory and flush async to Turso in
+              {fmt(s.db_buffer?.flush_slice_rows ?? 500)}-row slices (max {fmt(s.db_buffer?.flush_seconds ?? 10)}s lag,
+              {fmt(s.db_buffer?.write_concurrency)} write pipelines, {fmt(s.db_buffer?.write_pipeline_timeout_seconds)}s chunk timeout).
+              Fetchers never wait on flushing. The cache/UI updates immediately.
             </p>
             <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-400">
               <Chip size="sm" color={s.db_buffer?.buffered_total ? 'warning' : 'success'} variant="flat">
@@ -716,9 +722,18 @@ function AdminPage() {
               <Chip size="sm" variant="flat">last flush {s.db_buffer?.last_flush_at || '—'}{s.db_buffer?.last_flush_reason ? ` (${s.db_buffer.last_flush_reason}, ${fmt(s.db_buffer.last_flush_rows)} rows)` : ''}</Chip>
               <Chip size="sm" variant="flat">next flush {s.db_buffer?.next_flush_at || '—'} UTC{s.db_buffer?.seconds_until_flush != null ? ` (in ${Math.ceil(s.db_buffer.seconds_until_flush)}s)` : ''}</Chip>
               <Chip size="sm" variant="flat">{fmt(s.db_buffer?.flush_count)} flushes · {fmt(s.db_buffer?.flushed_rows_total)} rows written</Chip>
-              {s.db_buffer?.flushing && <Chip size="sm" color="primary" variant="flat">flushing…</Chip>}
+              {s.db_buffer?.flushing && <Chip size="sm" color="primary" variant="flat">
+                flushing {fmt(s.db_buffer?.flush_progress?.committed_rows)}/{fmt(s.db_buffer?.flush_progress?.attempted_rows)} rows
+                ({s.db_buffer?.flush_progress?.percent ?? 0}%, {s.db_buffer?.flush_progress?.elapsed_seconds ?? 0}s
+                {s.db_buffer?.flush_progress?.reason ? `, ${s.db_buffer.flush_progress.reason}` : ''})</Chip>}
+              {!!s.db_buffer?.flush_queued_requests && <Chip size="sm" variant="flat">{fmt(s.db_buffer.flush_queued_requests)} flush queued</Chip>}
               {s.db_buffer?.last_flush_error && <Chip size="sm" color="danger" variant="flat">last error: {s.db_buffer.last_flush_error}</Chip>}
             </div>
+            {s.db_buffer?.flushing && (
+              <div className="mt-3 h-2 w-full overflow-hidden rounded bg-slate-800" role="progressbar"
+                aria-valuenow={s.db_buffer?.flush_progress?.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                <div className="h-full bg-primary transition-all" style={{ width: `${Math.min(100, s.db_buffer?.flush_progress?.percent ?? 0)}%` }} />
+              </div>)}
             <div className="mt-4">
               <Button color="primary" variant="flat" startContent={<Database size={15} />} isLoading={busy === 'flush'}
                 isDisabled={!s.db_buffer?.buffered_total}

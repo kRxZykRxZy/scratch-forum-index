@@ -10,8 +10,9 @@
   python3 scraper.py stats               print index stats
 
 Env: TURSO_DATABASE_URL + TURSO_AUTH_TOKEN for Turso, else local SQLite.
-SCRAPE_RPS (default 10, max 10) is the TOTAL rate across SCRAPE_WORKERS
-fetch threads; WRITE_CONCURRENCY caps concurrent Turso write pipelines.
+SCRAPE_RPS (default 10, max 50) is the TOTAL rate across all workers.
+SCRAPE_CPU_FRACTION (default 0.7) of cores run as fetch/parse worker
+processes; WRITE_CONCURRENCY caps concurrent Turso write pipelines.
 """
 from __future__ import annotations
 
@@ -94,6 +95,7 @@ def main() -> None:
         print("interrupted — cursors are checkpointed, re-run to resume")
         return
     finally:
+        scraper.close()  # stop worker processes
         # Buffered rows flush at run end (record_run); close() is the
         # belt-and-braces final flush + timer stop on every exit path.
         try:

@@ -82,10 +82,19 @@ class LatestPostsCache:
 
     def _evict_locked(self) -> None:
         """Evict oldest posts until inside the byte budget."""
-        while self._bytes > self.max_bytes and len(self._keys) > 1:
-            _created, pid = self._keys.pop(0)
-            self._posts.pop(pid, None)
-            self._bytes -= self._sizes.pop(pid, 0)
+        # Batch: find the eviction count first, slice-delete once
+        # (pop(0) per post is an O(n) memmove each).
+        evict = 0
+        total = self._bytes
+        while total > self.max_bytes and len(self._keys) - evict > 1:
+            total -= self._sizes.get(self._keys[evict][1], 0)
+            evict += 1
+        if evict:
+            for _created, pid in self._keys[:evict]:
+                self._posts.pop(pid, None)
+                self._sizes.pop(pid, None)
+            del self._keys[:evict]
+            self._bytes = total
 
     # -- public API ----------------------------------------------------
     def refresh(self, posts: list[dict], refreshed_at: str = "") -> int:
@@ -110,7 +119,8 @@ class LatestPostsCache:
                 self._posts[pid] = trimmed
                 self._sizes[pid] = size
                 self._bytes += size
-                bisect.insort(self._keys, self._key(trimmed))
+                self._keys.append(self._key(trimmed))
+            self._keys.sort()  # once, not insort-per-post O(n^2)
             self.refreshed_at = refreshed_at
             return len(self._posts)
 
@@ -135,7 +145,19 @@ class LatestPostsCache:
         if not posts:
             return 0
         with self._lock:
+            oldest = self._keys[0] if self._keys else None
             for post in posts:
+                # Backfill scrapes mostly OLD posts: when the cache is
+                # full they would be evicted immediately, but inserting
+                # each one still memmoves the 60k-entry sorted key list
+                # under the lock, stalling writers at high scrape rates.
+                # Skip anything older than the oldest cached post
+                # (updates to already-cached posts still apply).
+                if oldest is not None and int(post["id"]) not in self._posts \
+                        and self._key(post) <= oldest \
+                        and self._bytes + self.estimate_bytes(
+                            self._trim(post)) > self.max_bytes:
+                    continue
                 self._insert_locked(post)
             self._evict_locked()
             return sum(1 for p in posts if int(p["id"]) in self._posts)

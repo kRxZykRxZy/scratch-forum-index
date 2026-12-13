@@ -189,6 +189,14 @@ class App:
         self._invalidate_caches()
         return stats
 
+    def flush_buffer_async(self, reason: str = "admin") -> dict:
+        """Queue an async drain (admin Flush button): returns at once,
+        progress shows in db_buffer.flush_progress. Pause/shutdown
+        keep the synchronous flush_buffer above."""
+        stats = self.db.request_flush_async(reason=reason)
+        self._invalidate_caches()
+        return stats
+
     def refresh_cache(self) -> int:
         """Fill the cache with the newest posts until its byte budget
         (CACHE_MB, default 100 MB) is full — no post-count cap, as
@@ -318,7 +326,7 @@ class App:
             else:
                 scraper.run_latest()
             # End of a scrape phase (incl. pause): persist everything
-            # buffered so far instead of waiting for the 60s timer.
+            # buffered so far instead of waiting for the flush timer.
             try:
                 self.db.flush_buffer(reason="phase-end")
             except Exception as exc:
@@ -327,8 +335,14 @@ class App:
             self._invalidate_caches()
             return True
         finally:
+            scraper = self.current_scraper
             self.current_scraper = None
             self.scraper_mode = ""
+            if scraper is not None and hasattr(scraper, "close"):
+                try:
+                    scraper.close()  # stop 70%-of-cores worker pool
+                except Exception:
+                    pass
             self._scraping.release()
 
     def start_lifecycle(self) -> bool:
@@ -480,6 +494,11 @@ class App:
             **self.cache.stats(),
             **self.rps_status(),
             "scrape_workers": getattr(CONFIG, "scrape_workers", 32),
+            **(self.current_scraper.cpu_status()
+               if self.current_scraper is not None
+               and hasattr(self.current_scraper, "cpu_status")
+               else {"cpu_fraction": getattr(
+                   CONFIG, "scrape_cpu_fraction", 0.7)}),
             "write_concurrency": getattr(
                 self.db, "effective_write_concurrency",
                 getattr(CONFIG, "write_concurrency", 4)),
@@ -822,7 +841,8 @@ def make_handler(app: App):
                     try:
                         return self.send_json(
                             {"flushed": True,
-                             "db_buffer": app.flush_buffer("admin")})
+                             "flush_queued": True,
+                             "db_buffer": app.flush_buffer_async("admin")})
                     except Exception as exc:
                         return self.send_json(
                             {"flushed": False, "error": str(exc),

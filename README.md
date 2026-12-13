@@ -33,20 +33,30 @@ python3 scraper.py stats
 
 - **Latest-first:** topic lists are sorted by last activity; `latest` mode
   refreshes the newest topics per category and each topic's last page.
-- **Parallel, but rate-limited in total:** `SCRAPE_WORKERS` fetch threads
-  (default 8) share ONE rate limiter, so requests to Scratch never exceed
-  `SCRAPE_RPS` (default 10, admin max 50, default 10) in total — workers only overlap
-  network/parse/write latency so the allowed rate is actually saturated.
-  Exponential backoff on 429/5xx honouring `Retry-After` (a 429 pauses
-  every worker), identifying User-Agent.
-- **Batched Turso writes:** scraped posts/topics/categories (and
-  scrape checkpoints) buffer in memory — deduped by ID — and flush to
-  Turso every `DB_FLUSH_SECONDS` (default **60s**), not page by page.
-  Timer/RAM-cap flushes write one slice (`DB_FLUSH_SLICE_ROWS`,
-  default 2,000 rows) at a time and schedule the next slice ~1s
-  later, so a ~12k-post minute cannot monopolise the flush lock or
-  stall writers/fetchers; pause, shutdown, run end and the admin
-  **Flush now** button still drain everything. Pipelines are bounded
+- **70% of cores, rate-limited in total:** `SCRAPE_CPU_FRACTION`
+  (default 0.7) of all cores run as fetch/parse worker **processes**
+  (`max(1, round(0.7 × cores))`, honouring CPU affinity/cgroup quota),
+  each with several fetch threads so network waits never idle its core
+  and HTML→BBCode parsing escapes the GIL. The remaining cores serve
+  the website, cache and write flushing. All processes/threads share
+  ONE cross-process rate limiter, so requests to Scratch never exceed
+  `SCRAPE_RPS` (default 10, admin max 50) in total. Single-process
+  thread fallback on Render/small CPU (`SCRAPE_CPU_FRACTION=0` in
+  render.yaml, or <2 effective cores). Exponential backoff on 429/5xx
+  honouring `Retry-After` (a 429 pauses every worker), identifying
+  User-Agent. Admin shows cores/processes/threads + measured req/s.
+- **Async batched Turso writes:** scraped posts/topics/categories (and
+  scrape checkpoints) buffer in memory — deduped by ID — and a
+  dedicated flush worker thread drains them in small frequent slices
+  (`DB_FLUSH_SLICE_ROWS`, default 500) back-to-back whenever a slice
+  has accumulated; `DB_FLUSH_SECONDS` (default **10s**) is only the
+  max lag at low rates. Writers/fetchers never execute or wait on a
+  flush, however slow Turso is; tables flush in parallel, pipelines
+  have a per-chunk timeout (`WRITE_PIPELINE_TIMEOUT_SECONDS`, default
+  10s) with split/retry, and admin shows live flush progress
+  (rows committed/attempted, %, elapsed) plus a progress bar. Pause,
+  shutdown and run end drain synchronously; admin **Flush now**
+  queues an async drain. Pipelines are bounded
   by statements/args/estimated bytes (`WRITE_PIPELINE_MAX_BYTES`,
   default 128 KiB); a failed pipeline splits and retries smaller,
   committed chunks stay committed, and only failed rows merge back
@@ -56,8 +66,8 @@ python3 scraper.py stats
   sees new posts immediately — only durability lags up to a minute,
   and checkpoints never persist ahead of the rows they cover.
 - **Concurrent Turso writes:** parsed pages flow through a bounded queue
-  (`SCRAPE_QUEUE_SIZE`, default 32 — full queue blocks fetchers, so RAM
-  stays bounded) to `WRITE_CONCURRENCY` writer threads (default 4) issuing
+  (`SCRAPE_QUEUE_SIZE`, auto-sized to the worker pool — full queue
+  blocks fetchers, so RAM stays bounded) to writer threads issuing
   multi-row upserts (`WRITE_BATCH_ROWS`, default 50) as concurrent libSQL
   pipelines. A global semaphore caps in-flight Turso pipelines at
   `WRITE_CONCURRENCY` across all threads. Local SQLite is single-writer
@@ -233,7 +243,7 @@ Never commit the token. `.env.example` lists every variable.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`
+   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=10`, `SCRAPE_CPU_FRACTION=0` (single-process on 0.1 CPU)
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -250,7 +260,9 @@ running 24/7 fits inside Render's 750 free hours/month.
 See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_MB` (default 100, byte budget only — no post-count cap),
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (default 10, admin max 50, total across workers),
-`SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
+`SCRAPE_CPU_FRACTION` (default 0.7), `SCRAPE_PROCESSES`,
+`SCRAPE_THREADS_PER_PROCESS`, `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`
+(default 8), `WRITE_BATCH_ROWS`, `WRITE_PIPELINE_TIMEOUT_SECONDS`,
 `DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,
 `DB_FLUSH_SLICE_ROWS`, `WRITE_PIPELINE_MAX_BYTES`,
 `SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,

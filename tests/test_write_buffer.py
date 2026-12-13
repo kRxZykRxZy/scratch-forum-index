@@ -1,5 +1,5 @@
 """Write-buffer tests: scraped rows flush to the DB in batches every
-DB_FLUSH_SECONDS (default 60), not page by page. Cache/UI reads see
+DB_FLUSH_SECONDS (default 10), not page by page. Cache/UI reads see
 buffered rows immediately; checkpoints never persist ahead of rows."""
 import json
 import os
@@ -40,6 +40,15 @@ def post(pid, topic_id=100, **extra):
             "body_bbcode": f"[b]post {pid}[/b]",
             "created_at": "2026-12-13 10:00:00", "position": pid,
             **extra}
+
+
+def wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
 
 
 def raw_count(db, table):
@@ -110,7 +119,7 @@ class BufferTests(unittest.TestCase):
 
     def test_cache_updates_immediately_before_flush(self):
         cache = LatestPostsCache(100_000_000)
-        scraper = Scraper(self.db, cache, rps=5)
+        scraper = Scraper(self.db, cache, rps=5, processes=1)
         topic = {"id": 100, "category_id": 7, "title": "cloud help"}
         scraper._store_posts([post(5)], topic)
         self.assertEqual([p["id"] for p in cache.latest(10)], [5])
@@ -202,8 +211,9 @@ class TimerAndCapTests(unittest.TestCase):
             try:
                 db.upsert_posts([post(1), post(2)])
                 self.assertEqual(raw_count(db, "posts"), 0)
-                db.upsert_posts([post(3)])  # hits cap -> early flush
-                self.assertEqual(raw_count(db, "posts"), 3)
+                db.upsert_posts([post(3)])  # hits cap -> async flush
+                self.assertTrue(wait_until(
+                    lambda: raw_count(db, "posts") == 3))
                 self.assertEqual(db.buffer_stats()["last_flush_reason"],
                                  "cap")
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)
@@ -215,7 +225,8 @@ class TimerAndCapTests(unittest.TestCase):
             db = buffered_db(tmp, flush_seconds=60, max_bytes=2000)
             try:
                 db.upsert_posts([post(1, body_text="x" * 5000)])
-                self.assertEqual(raw_count(db, "posts"), 1)
+                self.assertTrue(wait_until(
+                    lambda: raw_count(db, "posts") == 1))
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)
             finally:
                 db.close()
@@ -276,15 +287,18 @@ class AdminBufferTests(unittest.TestCase):
         status, _ = self.request("/api/admin/flush", body={})
         self.assertEqual(status, 401)
         self.assertEqual(raw_count(self.db, "posts"), 0)
-        # Admin Flush now persists immediately.
+        # Admin Flush now queues an async drain; progress in stats.
         status, payload = self.request("/api/admin/flush", body={},
                                        admin=True)
         self.assertEqual(status, 200)
         self.assertTrue(payload["flushed"])
-        self.assertEqual(payload["db_buffer"]["buffered_total"], 0)
-        self.assertEqual(payload["db_buffer"]["last_flush_reason"],
+        self.assertTrue(payload["flush_queued"])
+        self.assertTrue(wait_until(
+            lambda: raw_count(self.db, "posts") == 2))
+        self.assertTrue(wait_until(
+            lambda: self.db.buffer_stats()["buffered_total"] == 0))
+        self.assertEqual(self.db.buffer_stats()["last_flush_reason"],
                          "admin")
-        self.assertEqual(raw_count(self.db, "posts"), 2)
 
     def test_pause_flushes_buffer(self):
         self.db.upsert_posts([post(3)])
@@ -531,10 +545,11 @@ class FlushResilienceTests(unittest.TestCase):
                 finally:
                     db._flush_lock.release()
                 self.assertLess(elapsed, 1.5)
-                self.assertEqual(db.buffer_stats()["buffered_posts"], 10)
-                # Next over-cap write slices the backlog down.
+                self.assertLessEqual(db.buffer_stats()["buffered_posts"], 10)
+                # Async worker slices the backlog down on its own.
                 db.upsert_posts([post(11)])
-                self.assertEqual(raw_count(db, "posts"), 11)
+                self.assertTrue(wait_until(
+                    lambda: raw_count(db, "posts") == 11))
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)
             finally:
                 db.close()
