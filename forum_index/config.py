@@ -3,6 +3,32 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+def _load_dotenv() -> None:
+    """Load local .env (gitignored) if present. Real environment
+    (Render dashboard) always wins: setdefault only. Secrets live
+    only in .env locally / Render env in production, never in git."""
+    for candidate in (Path.cwd() / ".env",
+                      Path(__file__).resolve().parent.parent / ".env"):
+        try:
+            lines = candidate.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, value)
+        break
+
+
+_load_dotenv()
 
 
 def _int(name: str, default: int) -> int:
@@ -38,7 +64,7 @@ class Config:
     cache_mb: float = max(1.0, min(_float("CACHE_MB", 100.0), 256.0))
     cache_body_chars: int = _int("CACHE_BODY_CHARS", 2_000)
 
-    # Scraper politeness: clamped to 0.2..10 requests/second TOTAL across
+    # Scraper politeness: clamped to 0.2..50 requests/second (default 10) TOTAL across
     # all fetch workers (one shared rate limiter, see scraper.RateLimiter).
     scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 10.0), 50.0))
     # Parallel fetch workers. They overlap network/parse/write latency;
