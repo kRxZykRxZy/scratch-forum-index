@@ -51,5 +51,7 @@ services:
         value: "32"
       - key: ADMIN_PASSWORD
         sync: false        # set in Render dashboard (secret, never commit)
+      - key: POSTS_COUNT_REFRESH_SECONDS
+        value: "15"  # posts indexed summed across all Turso accounts, background refresh
       - key: CACHE_MB
         value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)

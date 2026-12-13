@@ -427,6 +427,24 @@ class Database:
         # (scraper writers + batch chunking + web reads of writes).
         self._pipeline_semaphore = threading.BoundedSemaphore(
             self.write_concurrency)
+        # --- posts indexed count (all accounts, background) ---
+        try:
+            self.posts_count_refresh_seconds = max(
+                0.0, min(float(getattr(
+                    config, "posts_count_refresh_seconds", 15.0) or 0),
+                    3600.0))
+        except (TypeError, ValueError):
+            self.posts_count_refresh_seconds = 15.0
+        self._posts_count_lock = threading.Lock()
+        self._posts_count_refresh_lock = threading.Lock()
+        self._posts_count_total: int | None = None
+        self._posts_count_per_account: list[dict] = []
+        self._posts_count_updated_at = ""
+        self._posts_count_updated_monotonic = 0.0
+        self._posts_count_error = ""
+        self._posts_count_stale = True
+        self._posts_count_stop = threading.Event()
+        self._posts_count_thread: threading.Thread | None = None
         # --- write buffer (see module docstring) ---
         # getattr default 0 keeps old Config-like test doubles on the
         # immediate-write behaviour they were written against; the real
@@ -522,6 +540,7 @@ class Database:
             # Last-resort durability on normal process exit; explicit
             # flush on pause/shutdown/admin is the primary path.
             atexit.register(self._flush_at_exit)
+        self._start_posts_count_refresher()
 
     @property
     def buffering_enabled(self) -> bool:
@@ -555,6 +574,189 @@ class Database:
             "switch_reason": self._turso_switch_reason,
             "switched_at": self._turso_switched_at,
             "last_switch_error": self._turso_last_switch_error,
+            # Per-account posts rows (all accounts, refreshed in the
+            # background every POSTS_COUNT_REFRESH_SECONDS).
+            "posts_per_account": self.posts_count_status(
+                )["per_account"],
+            "posts_total": self.posts_count_status()["total"],
+            "posts_count_stale": self.posts_count_status()["stale"],
+            "posts_count_updated_at": self.posts_count_status(
+                )["updated_at"],
+        }
+
+
+    # -- posts indexed count across ALL accounts -----------------------
+    # The active-account COUNT(*) in stats() stopped being the real
+    # total once rollover existed (posts live on every account), and
+    # the 60s stats TTL made it look frozen. A background thread now
+    # sums SELECT COUNT(*) FROM posts over every account -- primary +
+    # secondaries when TURSO_ROLLOVER=1 (config.turso_accounts
+    # already enforces that), primary only otherwise -- every
+    # POSTS_COUNT_REFRESH_SECONDS (default 15). Direct pipelines per
+    # client: counting a quota-exhausted primary must never trigger
+    # a rollover switch. Failures keep that account's last good
+    # count and mark the total stale.
+
+    def _start_posts_count_refresher(self) -> None:
+        if self.posts_count_refresh_seconds <= 0 or self._closed:
+            return
+        thread = self._posts_count_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._posts_count_stop.clear()
+        self._posts_count_thread = threading.Thread(
+            target=self._posts_count_worker,
+            name="posts-count-refresher", daemon=True)
+        self._posts_count_thread.start()
+
+    def _posts_count_worker(self) -> None:
+        while not self._posts_count_stop.is_set():
+            try:
+                self.refresh_posts_count()
+            except Exception:
+                pass  # refresh records stale/error itself
+            if self._posts_count_stop.wait(
+                    self.posts_count_refresh_seconds):
+                break
+
+    @staticmethod
+    def _count_value(rows) -> int:
+        if not rows:
+            return 0
+        row = rows[0] or {}
+        for key in ("n", "posts", "count", "COUNT(*)"):
+            if key in row:
+                return int(row[key] or 0)
+        return int(next(iter(row.values()), 0) or 0)
+
+    def _count_posts_on(self, client) -> int:
+        if client is None:  # local SQLite
+            with self._lock:
+                if self._sqlite is None:
+                    raise RuntimeError("database is closed")
+                cur = self._sqlite.execute(
+                    "SELECT COUNT(*) AS n FROM posts")
+                row = cur.fetchone()
+                return int(row["n"] if row is not None else 0)
+        rows = client.pipeline(
+            [("SELECT COUNT(*) AS n FROM posts", [])])[0]
+        return self._count_value(rows)
+
+    def refresh_posts_count(self) -> dict:
+        """Count posts on every account now; cache total + breakdown.
+
+        Accounts are queried in parallel (one slow/down account must
+        not delay the rest). An account with no posts table yet
+        (secondary never rolled onto) counts as 0. Any other failure
+        keeps that account's last good count and marks stale."""
+        with self._posts_count_refresh_lock:
+            clients = list(self._turso_clients) if self.turso else [None]
+            if self.turso and self.turso not in clients:
+                # Active client replaced (tests / manual wiring):
+                # count that one rather than stale configured clients.
+                clients = [self.turso]
+            with self._posts_count_lock:
+                previous = {entry["account"]: entry
+                            for entry in self._posts_count_per_account}
+
+            def count_one(index_client):
+                index, client = index_client
+                account = index + 1
+                try:
+                    return account, self._count_posts_on(client), ""
+                except Exception as exc:
+                    if "no such table" in str(exc).lower():
+                        return account, 0, ""
+                    return account, None, self._sanitise_rollover_reason(
+                        str(exc))
+
+            indexed = list(enumerate(clients))
+            if len(indexed) > 1:
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(len(indexed), 8),
+                        thread_name_prefix="posts-count") as pool:
+                    results = list(pool.map(count_one, indexed))
+            else:
+                results = [count_one(indexed[0])] if indexed else []
+
+            now = utcnow()
+            per_account = []
+            errors = []
+            any_success = False
+            for account, count, error in results:
+                old = previous.get(account, {})
+                if count is None:
+                    errors.append(f"account {account}: {error}")
+                    per_account.append({
+                        "account": account,
+                        "posts": int(old.get("posts") or 0),
+                        "active": bool(self.turso) and account - 1
+                        == self._turso_active_index,
+                        "ok": False, "stale": True,
+                        "updated_at": old.get("updated_at", ""),
+                        "error": error,
+                    })
+                else:
+                    any_success = True
+                    per_account.append({
+                        "account": account,
+                        "posts": int(count),
+                        "active": bool(self.turso) and account - 1
+                        == self._turso_active_index,
+                        "ok": True, "stale": False,
+                        "updated_at": now, "error": "",
+                    })
+            with self._posts_count_lock:
+                self._posts_count_per_account = per_account
+                self._posts_count_total = sum(
+                    entry["posts"] for entry in per_account)
+                self._posts_count_stale = bool(errors)
+                self._posts_count_error = "; ".join(errors)[:500]
+                if any_success:
+                    self._posts_count_updated_at = now
+                    self._posts_count_updated_monotonic = \
+                        time.monotonic()
+        return self.posts_count_status()
+
+    def posts_count_status(
+            self, refresh_if_missing: bool = False) -> dict:
+        """Cached all-accounts posts total + per-account breakdown.
+
+        Never queries on the request path once a value exists: the
+        background thread refreshes every
+        POSTS_COUNT_REFRESH_SECONDS. Only the very first call (no
+        cached value yet) refreshes synchronously."""
+        with self._posts_count_lock:
+            missing = self._posts_count_total is None
+        if missing and refresh_if_missing and not self._closed:
+            self.refresh_posts_count()
+        elif not self._closed:
+            self._start_posts_count_refresher()
+        with self._posts_count_lock:
+            total = self._posts_count_total
+            per_account = [dict(entry) for entry
+                           in self._posts_count_per_account]
+            updated_at = self._posts_count_updated_at
+            updated_mono = self._posts_count_updated_monotonic
+            error = self._posts_count_error
+            stale = self._posts_count_stale
+        if total is None:
+            stale = True
+        elif self.posts_count_refresh_seconds > 0 and updated_mono:
+            # No successful refresh for >2 intervals: stale even if
+            # the last attempt has not reported an error yet.
+            if time.monotonic() - updated_mono > max(
+                    30.0, 2 * self.posts_count_refresh_seconds):
+                stale = True
+        return {
+            "total": total,
+            "posts": total,
+            "per_account": per_account,
+            "accounts": len(per_account),
+            "updated_at": updated_at,
+            "stale": stale,
+            "error": error,
+            "refresh_seconds": self.posts_count_refresh_seconds,
         }
 
     @staticmethod
@@ -1168,6 +1370,7 @@ class Database:
         if self._closed:
             return
         self._closed = True
+        self._posts_count_stop.set()
         self._flush_stop.set()
         self._flush_wake.set()
         try:
@@ -1506,6 +1709,13 @@ class Database:
         self.batch([(sql, []) for sql in SCHEMA])
         self._migrate()
         self._init_fts()
+        # Schema exists now: seed the all-accounts posts count so
+        # the first homepage/admin load is not a pre-schema 0 for
+        # up to 15s. Best-effort; background thread keeps retrying.
+        try:
+            self.refresh_posts_count()
+        except Exception:
+            pass
 
     def _init_fts(self) -> None:
         """Create the FTS5 index + triggers and backfill existing rows.
@@ -2222,11 +2432,26 @@ class Database:
             ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1", []),
         ])
         row = rows[0] if rows else {}
+        # Posts indexed = cached sum across ALL Turso accounts
+        # (background-refreshed every 15s), not just the active
+        # account's count from the query above. The active count is
+        # only a fallback before the first successful refresh.
+        posts_count = self.posts_count_status(refresh_if_missing=True)
+        posts_total = posts_count["total"]
+        if posts_total is None:
+            posts_total = int(row.get("posts") or 0)
         return {
             "backend": self.backend,
             "categories": int(row.get("categories") or 0),
             "topics": int(row.get("topics") or 0),
-            "posts": int(row.get("posts") or 0),
+            "posts": int(posts_total),
+            "posts_count": posts_count,
+            "posts_per_account": posts_count["per_account"],
+            "posts_count_updated_at": posts_count["updated_at"],
+            "posts_count_stale": posts_count["stale"],
+            "posts_count_error": posts_count["error"],
+            "posts_count_refresh_seconds":
+                posts_count["refresh_seconds"],
             "posts_with_bbcode": int(row.get("posts_with_bbcode") or 0),
             "authors": int(row.get("authors") or 0),
             "newest_post_at": row.get("newest_post_at") or "",

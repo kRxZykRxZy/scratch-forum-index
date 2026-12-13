@@ -128,6 +128,7 @@ class TursoWriteTests(unittest.TestCase):
                           "body_text": "edited", "created_at": "2026-01-01",
                           "position": 5})
             self.assertEqual(db.upsert_posts(posts), 120)
+            db.refresh_posts_count()
             self.assertEqual(db.stats()["posts"], 120)
             self.assertEqual(db.post(5)["body_text"], "edited")
             # Re-upsert is a no-op dedupe.
@@ -223,6 +224,7 @@ class ParallelScrapeTests(unittest.TestCase):
             self.assertEqual(stats.errors, 0)
             self.assertEqual(stats.topics, 20)
             self.assertEqual(stats.posts, 20)
+            db.refresh_posts_count()
             self.assertEqual(db.stats()["posts"], 20)
 
     def test_backfill_cursor_contiguous_and_held_on_failure(self):
@@ -269,6 +271,7 @@ class ParallelScrapeTests(unittest.TestCase):
                 # the category cursor is held for retry.
                 self.assertEqual(db.get_state("topic_page:42"), "2")
                 self.assertEqual(db.get_state("category_page:7", "1"), "1")
+                db.refresh_posts_count()
                 self.assertEqual(db.stats()["posts"], 2)  # pages 1 + 3
 
                 fail_page_two[0] = False
@@ -279,6 +282,7 @@ class ParallelScrapeTests(unittest.TestCase):
             self.assertEqual(stats.errors, 0)
             self.assertEqual(db.get_state("topic_page:42"), "done")
             self.assertEqual(db.get_state("category_page:7"), "done")
+            db.refresh_posts_count()
             self.assertEqual(db.stats()["posts"], 3)  # deduped re-scrape
 
 

@@ -737,6 +737,15 @@ function AdminPage() {
                 switched{s.turso_rollover.switched_at ? ` ${s.turso_rollover.switched_at} UTC` : ''}: {s.turso_rollover.switch_reason}</Chip>}
               {s.turso_rollover?.last_switch_error && <Chip size="sm" color="danger" variant="flat">
                 rollover failed: {s.turso_rollover.last_switch_error}</Chip>}
+              {(s.posts_count?.per_account || s.posts_per_account || []).map((a) => (
+                <Chip key={a.account} size="sm" color={a.stale ? 'warning' : 'default'} variant="flat">
+                  account {fmt(a.account)}: {fmt(a.posts)} posts{a.active ? ' · active' : ''}{a.stale ? ' · stale' : ''}
+                </Chip>))}
+              {s.posts_count?.updated_at && <Chip size="sm" variant="flat">
+                posts count {fmt(s.posts_count.total)} across {fmt(s.posts_count.accounts)} account(s) · updated {s.posts_count.updated_at} UTC · every {fmt(s.posts_count.refresh_seconds)}s{s.posts_count.stale ? ' · stale' : ''}
+              </Chip>}
+              {s.posts_count?.error && <Chip size="sm" color="danger" variant="flat">
+                posts count error: {s.posts_count.error}</Chip>}
             </div>
             {s.db_buffer?.flushing && (
               <div className="mt-3 h-2 w-full overflow-hidden rounded bg-slate-800" role="progressbar"

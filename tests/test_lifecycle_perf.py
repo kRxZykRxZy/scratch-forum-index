@@ -59,7 +59,7 @@ class LifecyclePerfTest(unittest.TestCase):
         cfg = type("C", (), {
             "using_turso": False, "turso_url": "", "turso_token": "",
             "database_path": ":memory:", "write_concurrency": 4,
-            "write_batch_rows": 50,
+            "write_batch_rows": 50, "posts_count_refresh_seconds": 0,
         })()
         # Database() makes dirs for the path; :memory: works via sqlite.
         self.db = Database(cfg)
@@ -73,6 +73,7 @@ class LifecyclePerfTest(unittest.TestCase):
                                "body_text": "hello cloud",
                                "created_at": "2026-12-13 10:00:00",
                                "position": 1}])
+        self.db.refresh_posts_count()
         self.cache = LatestPostsCache(100_000_000)
         self.app = App(self.db, self.cache,
                        scraper_factory=lambda rps=None: FakeScraper(

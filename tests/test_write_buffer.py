@@ -105,6 +105,7 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(result["last_flush_reason"], "test")
         self.assertTrue(result["last_flush_at"])
         self.assertEqual(raw_count(self.db, "posts"), 2)
+        self.db.refresh_posts_count()
         self.assertEqual(self.db.stats()["posts"], 2)
 
     def test_dedupe_in_buffer_last_wins_preserves_nonempty(self):

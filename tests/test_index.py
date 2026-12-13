@@ -123,6 +123,7 @@ class DbCacheTests(unittest.TestCase):
         posts = parser.parse_posts(POSTS_HTML, 917813, 7)
         self.db.upsert_posts(posts)
         self.db.upsert_posts(posts)  # dedupe: still 2
+        self.db.refresh_posts_count()
         self.assertEqual(self.db.stats()["posts"], 2)
         hits = self.db.search_posts(q="coyote")
         self.assertEqual([h["id"] for h in hits], [8002])

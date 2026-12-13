@@ -77,6 +77,7 @@ def make_db(tmp, fakes, rollover=True, flush_seconds=0):
         for fake in fakes[1:])
     config.database_path = os.path.join(tmp, "test.db")
     config.db_flush_seconds = flush_seconds
+    config.posts_count_refresh_seconds = 0  # no background counts
     db = Database(config)
     db._turso_clients = list(fakes)
     db.turso = fakes[db._turso_active_index]

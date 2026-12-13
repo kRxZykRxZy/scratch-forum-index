@@ -259,6 +259,14 @@ the new account and the scraper refills it (checkpoints buffered at
 switch time carry over). Accounts are used in order and never switch
 back automatically.
 
+**Posts indexed** is the sum of `SELECT COUNT(*) FROM posts` across
+**all** accounts (primary + secondaries when `TURSO_ROLLOVER=1`,
+primary only otherwise), refreshed in the background every
+`POSTS_COUNT_REFRESH_SECONDS` (default 15). Homepage, stats and admin
+serve the cached total; admin also lists per-account post rows. If an
+account fails to count, its last good count is kept and the total is
+marked stale instead of dropping.
+
 ## Deploy on Render free + UptimeRobot
 
 1. Push this folder to a GitHub repo.
@@ -300,7 +308,8 @@ See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,
 `SCRAPE_INTERVAL_MINUTES`, `SCRAPE_MODE`, `SCRAPE_LIFECYCLE`,
 `REINDEX_INTERVAL_MINUTES`, `REINDEX_TOPICS_PER_CATEGORY`,
-`STATS_CACHE_SECONDS`, `SCRAPE_TOKEN`, `SCRAPER_USER_AGENT`, `ADMIN_PASSWORD`.
+`STATS_CACHE_SECONDS`, `POSTS_COUNT_REFRESH_SECONDS` (default 15),
+`SCRAPE_TOKEN`, `SCRAPER_USER_AGENT`, `ADMIN_PASSWORD`.
 
 ## Layout
 

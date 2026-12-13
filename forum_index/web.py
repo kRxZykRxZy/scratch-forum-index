@@ -287,12 +287,30 @@ class App:
         now = time.monotonic()
         with self._cache_lock:
             at, value = self._stats_cache
-            if value is not None and not force and now - at < ttl:
-                return dict(value)
-        value = self.db.stats()
-        with self._cache_lock:
-            self._stats_cache = (now, value)
-        return dict(value)
+            cached = dict(value) if value is not None else None
+            fresh = cached is not None and not force and now - at < ttl
+        if not fresh:
+            cached = self.db.stats()
+            with self._cache_lock:
+                self._stats_cache = (now, cached)
+            cached = dict(cached)
+        # Overlay the all-accounts posts count on EVERY response:
+        # it refreshes in the background every 15s, while the rest
+        # of stats is TTL-cached for 60s -- without this overlay
+        # "posts indexed" looked frozen for a minute at a time.
+        if hasattr(self.db, "posts_count_status"):
+            count = self.db.posts_count_status(
+                refresh_if_missing=True)
+            if count.get("total") is not None:
+                cached["posts"] = int(count["total"])
+            cached["posts_count"] = count
+            cached["posts_per_account"] = count["per_account"]
+            cached["posts_count_updated_at"] = count["updated_at"]
+            cached["posts_count_stale"] = count["stale"]
+            cached["posts_count_error"] = count["error"]
+            cached["posts_count_refresh_seconds"] = \
+                count["refresh_seconds"]
+        return cached
 
     def cached_categories(self, force: bool = False) -> list:
         now = time.monotonic()
@@ -652,6 +670,15 @@ class App:
             "reindex_interval_minutes": getattr(
                 CONFIG, "reindex_interval_minutes", 30),
             "db_buffer": self.db.buffer_stats(),
+            # Posts indexed across ALL Turso accounts (background
+            # refresh every 15s): total + per-account rows + stale.
+            "posts_count": (self.db.posts_count_status(
+                                refresh_if_missing=True)
+                            if hasattr(self.db, "posts_count_status")
+                            else {"total": stats.get("posts", 0),
+                                  "per_account": [], "stale": False,
+                                  "updated_at": "", "error": "",
+                                  "refresh_seconds": 15}),
             # Turso rollover: active/total account + switch reason
             # (admin only; never URLs/tokens).
             "turso_rollover": (self.db.rollover_stats()
