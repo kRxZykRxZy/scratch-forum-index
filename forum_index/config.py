@@ -29,13 +29,18 @@ class Config:
     turso_token: str = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
     database_path: str = os.environ.get("DATABASE_PATH", "data/forum-index.db")
 
-    # Latest-posts in-memory cache (hard-capped, RAM-safe on Render free).
-    cache_size: int = max(100, min(_int("CACHE_SIZE", 10_000), 10_000))
+    # Latest-posts in-memory cache: limited ONLY by a byte budget
+    # (CACHE_MB, default 100 MB) — no post-count cap; as many of the
+    # newest posts as fit are kept, oldest evicted first. RAM guard:
+    # Render free has 512 MB total; 100 MB cache (estimated incl.
+    # per-post overhead) + <=64 MB write buffer + interpreter fits.
+    # Clamped 1..256 MB so a typo cannot OOM the free tier.
+    cache_mb: float = max(1.0, min(_float("CACHE_MB", 100.0), 256.0))
     cache_body_chars: int = _int("CACHE_BODY_CHARS", 2_000)
 
     # Scraper politeness: clamped to 0.2..10 requests/second TOTAL across
     # all fetch workers (one shared rate limiter, see scraper.RateLimiter).
-    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 5.0), 10.0))
+    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 10.0), 10.0))
     # Parallel fetch workers. They overlap network/parse/write latency;
     # they do NOT raise the request rate above SCRAPE_RPS. 8 workers can
     # saturate 10 req/s even at ~800 ms page latency. Clamped for the
@@ -100,6 +105,10 @@ class Config:
     @property
     def using_turso(self) -> bool:
         return bool(self.turso_url and self.turso_token)
+
+    @property
+    def cache_max_bytes(self) -> int:
+        return int(self.cache_mb * 1_000_000)
 
 
 CONFIG = Config()

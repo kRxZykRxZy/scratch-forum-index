@@ -935,7 +935,7 @@ class Database:
 
     def latest_posts(self, limit: int = 50, offset: int = 0) -> list[dict]:
         buffered = self.buffered_rows("posts")
-        fetch = limit + offset + min(len(buffered), 10_000)
+        fetch = limit + offset + len(buffered)
         rows = self.query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
@@ -946,6 +946,23 @@ class Database:
         merged = self._merge_posts(rows, buffered)
         merged.sort(key=self._post_sort_key, reverse=True)
         return merged[offset:offset + limit]
+
+    def latest_posts_page(self, limit: int = 5_000,
+                          offset: int = 0) -> list[dict]:
+        """One newest-first page straight from the DB (LIMIT/OFFSET).
+
+        Used to fill the byte-budget cache on refresh: pages are pulled
+        until the budget fills, however many posts that takes — there
+        is no post-count cap. Caller flushes the write buffer first so
+        buffered rows are included via the DB.
+        """
+        return self.query(
+            f"""SELECT {self._POST_COLS} FROM posts p
+                LEFT JOIN topics t ON t.id=p.topic_id
+                LEFT JOIN categories c ON c.id=p.category_id
+                ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?""",
+            [int(limit), int(offset)],
+        )
 
     def search_posts(self, q: str = "", author: str = "", category_id: int = 0,
                      limit: int = 50, offset: int = 0) -> list[dict]:

@@ -109,7 +109,7 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(raw_count(self.db, "posts"), 1)
 
     def test_cache_updates_immediately_before_flush(self):
-        cache = LatestPostsCache(1000)
+        cache = LatestPostsCache(100_000_000)
         scraper = Scraper(self.db, cache, rps=5)
         topic = {"id": 100, "category_id": 7, "title": "cloud help"}
         scraper._store_posts([post(5)], topic)
@@ -229,7 +229,7 @@ class AdminBufferTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = buffered_db(self.tmp.name)
-        self.cache = LatestPostsCache(1000)
+        self.cache = LatestPostsCache(100_000_000)
         self._old_password = CONFIG.admin_password
         CONFIG.admin_password = "test-admin-password"
         self.app = App(self.db, self.cache)

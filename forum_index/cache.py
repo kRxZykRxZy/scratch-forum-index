@@ -1,24 +1,44 @@
-"""In-memory cache of the latest N posts (default 10,000).
+"""In-memory cache of the latest posts, limited only by a byte budget.
 
-RAM safety on Render free (512 MB): bodies are truncated in the cache
-(default 2,000 chars) so 10,000 posts cost roughly 20 MB worst case.
-The full text always remains in the database (Turso/SQLite).
+There is NO post-count cap: as many of the newest posts as fit inside
+``max_bytes`` (default 100 MB, env ``CACHE_MB``) are kept, and the
+oldest are evicted first when the budget is exceeded.
+
+RAM safety on Render free (512 MB total): the 100 MB budget is an
+*estimated* footprint — every cached post is charged its UTF-8 string
+bytes plus a generous per-post overhead allowance for the Python dict /
+list / int objects, so the real RSS stays close to the budget. Bodies
+are also truncated in the cache (default 2,000 chars per body field);
+full text always remains in the database (Turso/SQLite). The write
+buffer (<=64 MB) plus this cache (100 MB) plus the interpreter leave
+comfortable headroom in 512 MB.
 """
 from __future__ import annotations
 
+import bisect
 import threading
-from collections import OrderedDict
+
+MB = 1_000_000
+DEFAULT_CACHE_MB = 100
+# Per-post allowance for dict/list/int/str object overhead beyond the
+# raw UTF-8 payload, so the byte budget tracks real memory use.
+_POST_OVERHEAD_BYTES = 1_024
 
 
 class LatestPostsCache:
-    def __init__(self, capacity: int = 10_000, body_chars: int = 2_000):
-        self.capacity = max(100, min(capacity, 10_000))
+    def __init__(self, max_bytes: int = DEFAULT_CACHE_MB * MB,
+                 body_chars: int = 2_000):
+        self.max_bytes = max(1, int(max_bytes))
         self.body_chars = body_chars
         self._lock = threading.Lock()
-        # id -> post dict, ordered newest first after a refresh.
-        self._posts: "OrderedDict[int, dict]" = OrderedDict()
+        self._posts: dict[int, dict] = {}
+        self._sizes: dict[int, int] = {}
+        # (created_at, id) ascending — oldest first, newest last.
+        self._keys: list[tuple[str, int]] = []
+        self._bytes = 0
         self.refreshed_at = ""
 
+    # -- sizing ------------------------------------------------------
     def _trim(self, post: dict) -> dict:
         trimmed = dict(post)
         for field in ("body_text", "body_bbcode"):
@@ -28,43 +48,112 @@ class LatestPostsCache:
                 trimmed["truncated"] = True
         return trimmed
 
+    @staticmethod
+    def estimate_bytes(post: dict) -> int:
+        total = _POST_OVERHEAD_BYTES
+        for value in post.values():
+            if isinstance(value, str):
+                total += len(value.encode("utf-8", "ignore"))
+            elif value is not None:
+                total += 32
+        return total
+
+    # -- internals (lock held) ---------------------------------------
+    def _key(self, post: dict) -> tuple[str, int]:
+        return (post.get("created_at") or "", int(post["id"]))
+
+    def _insert_locked(self, post: dict) -> None:
+        pid = int(post["id"])
+        old = self._posts.get(pid)
+        if old is not None:
+            self._bytes -= self._sizes.pop(pid, 0)
+            old_key = self._key(old)
+            idx = bisect.bisect_left(self._keys, old_key)
+            if idx < len(self._keys) and self._keys[idx] == old_key:
+                del self._keys[idx]
+        trimmed = self._trim(post)
+        size = self.estimate_bytes(trimmed)
+        self._posts[pid] = trimmed
+        self._sizes[pid] = size
+        self._bytes += size
+        bisect.insort(self._keys, self._key(trimmed))
+
+    def _evict_locked(self) -> None:
+        """Evict oldest posts until inside the byte budget."""
+        while self._bytes > self.max_bytes and len(self._keys) > 1:
+            _created, pid = self._keys.pop(0)
+            self._posts.pop(pid, None)
+            self._bytes -= self._sizes.pop(pid, 0)
+
+    # -- public API ----------------------------------------------------
     def refresh(self, posts: list[dict], refreshed_at: str = "") -> int:
-        """Replace cache contents with the newest posts (already sorted desc)."""
+        """Replace contents with the newest posts (already sorted desc).
+
+        Posts are taken newest-first until the byte budget fills; the
+        rest (older) are not cached. No count limit.
+        """
         with self._lock:
             self._posts.clear()
-            for post in posts[: self.capacity]:
-                self._posts[int(post["id"])] = self._trim(post)
+            self._sizes.clear()
+            self._keys.clear()
+            self._bytes = 0
+            for post in posts:
+                trimmed = self._trim(post)
+                size = self.estimate_bytes(trimmed)
+                if self._bytes + size > self.max_bytes and self._posts:
+                    break
+                pid = int(post["id"])
+                if pid in self._posts:
+                    continue
+                self._posts[pid] = trimmed
+                self._sizes[pid] = size
+                self._bytes += size
+                bisect.insort(self._keys, self._key(trimmed))
             self.refreshed_at = refreshed_at
             return len(self._posts)
 
-    def add(self, posts: list[dict]) -> None:
-        """Merge freshly scraped posts, keeping the newest `capacity`."""
+    def adopt(self, other: "LatestPostsCache",
+              refreshed_at: str = "") -> int:
+        """Atomically swap in contents built in another cache instance."""
+        with other._lock:
+            posts, sizes = other._posts, other._sizes
+            keys, total = other._keys, other._bytes
+        with self._lock:
+            self._posts, self._sizes = posts, sizes
+            self._keys, self._bytes = keys, total
+            self.refreshed_at = refreshed_at
+            return len(self._posts)
+
+    def add(self, posts: list[dict]) -> int:
+        """Merge freshly scraped posts; evict oldest over budget.
+
+        Returns how many of the given posts are still cached after
+        eviction (0 means everything offered was older than what fits).
+        """
         if not posts:
-            return
+            return 0
         with self._lock:
             for post in posts:
-                pid = int(post["id"])
-                if pid in self._posts:
-                    del self._posts[pid]
-                self._posts[pid] = self._trim(post)
-            # Re-sort newest first and evict beyond capacity.
-            ordered = sorted(
-                self._posts.values(),
-                key=lambda p: (p.get("created_at") or "", int(p["id"])),
-                reverse=True,
-            )[: self.capacity]
-            self._posts = OrderedDict((int(p["id"]), p) for p in ordered)
+                self._insert_locked(post)
+            self._evict_locked()
+            return sum(1 for p in posts if int(p["id"]) in self._posts)
 
     def latest(self, limit: int = 50, offset: int = 0) -> list[dict]:
         with self._lock:
-            return list(self._posts.values())[offset: offset + limit]
+            if offset >= len(self._keys):
+                return []
+            end = len(self._keys) - offset
+            start = max(0, end - limit)
+            return [self._posts[pid]
+                    for _c, pid in reversed(self._keys[start:end])]
 
     def search(self, q: str = "", author: str = "", category_id: int = 0,
                limit: int = 50) -> list[dict]:
         needle = q.lower()
         out = []
         with self._lock:
-            posts = list(self._posts.values())
+            posts = [self._posts[pid]
+                     for _c, pid in reversed(self._keys)]
         for post in posts:
             if author and post.get("author") != author:
                 continue
@@ -72,7 +161,9 @@ class LatestPostsCache:
                 continue
             if needle:
                 haystack = (
-                    (post.get("body_text") or "") + " " + (post.get("topic_title") or "")
+                    (post.get("body_text") or "") + " "
+                    + (post.get("body_bbcode") or "") + " "
+                    + (post.get("topic_title") or "")
                 ).lower()
                 if needle not in haystack:
                     continue
@@ -100,8 +191,19 @@ class LatestPostsCache:
 
     def approx_bytes(self) -> int:
         with self._lock:
-            return sum(
-                len((p.get("body_text") or "").encode())
-                + len((p.get("body_bbcode") or "").encode()) + 200
-                for p in self._posts.values()
-            )
+            return self._bytes
+
+    @property
+    def budget_mb(self) -> float:
+        return self.max_bytes / MB
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "cached_posts": len(self._posts),
+                "cache_approx_bytes": self._bytes,
+                "cache_mb": round(self._bytes / MB, 4),
+                "cache_budget_bytes": self.max_bytes,
+                "cache_budget_mb": round(self.max_bytes / MB, 2),
+                "cache_refreshed_at": self.refreshed_at,
+            }

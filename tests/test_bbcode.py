@@ -161,7 +161,7 @@ class BbcodeStorageTests(unittest.TestCase):
         self.assertEqual(self.db.trending_topics(5)[0]["id"], 123)
 
     def test_cache_trims_bbcode(self):
-        cache = LatestPostsCache(capacity=100, body_chars=10)
+        cache = LatestPostsCache(max_bytes=100_000_000, body_chars=10)
         cache.refresh([{"id": 1, "author": "a", "body_text": "x" * 50,
                         "body_bbcode": "[b]" + "y" * 50,
                         "created_at": "2026-01-01 00:00:00"}])

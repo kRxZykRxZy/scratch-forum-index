@@ -264,7 +264,7 @@ function HomePage({ nav }) {
               <StatCard icon={FileText} label="Posts indexed" value={fmt(s.posts)} sub={s.newest_post_at ? `latest ${timeAgo(s.newest_post_at)}` : ''} />
               <StatCard icon={MessageSquare} label="Topics indexed" value={fmt(s.topics)} accent="bg-secondary/10 text-secondary" />
               <StatCard icon={LayoutGrid} label="Categories" value={fmt(s.categories)} accent="bg-success/10 text-success" />
-              <StatCard icon={Zap} label="Posts in fast cache" value={fmt(s.cached_posts)} sub={`of ${fmt(s.cache_capacity)} max`} accent="bg-warning/10 text-warning" />
+              <StatCard icon={Zap} label="Posts in fast cache" value={fmt(s.cached_posts)} sub={`~${(s.cache_mb ?? 0).toFixed(1)} / ${fmt(s.cache_budget_mb)} MB RAM`} accent="bg-warning/10 text-warning" />
             </>}
         </div>
       </section>
@@ -336,7 +336,7 @@ function HomePage({ nav }) {
             <Card className="mt-3 space-y-2 p-5 text-sm">
               <p className="text-slate-400">Newest post: <b className="text-slate-100">{s.newest_post_at || '—'}</b> ({timeAgo(s.newest_post_at)})</p>
               <p className="text-slate-400">Oldest post: <b className="text-slate-100">{s.oldest_post_at || '—'}</b></p>
-              <p className="text-slate-400">Fast cache: <b className="text-slate-100">{fmt(s.cached_posts)} / {fmt(s.cache_capacity)}</b> posts</p>
+              <p className="text-slate-400">Fast cache: <b className="text-slate-100">{fmt(s.cached_posts)}</b> posts · ~{(s.cache_mb ?? 0).toFixed(1)} / {fmt(s.cache_budget_mb)} MB (no count cap)</p>
               {s.lifecycle && <p className="text-slate-400">Indexer: <b className="text-slate-100">{s.lifecycle.running ? s.lifecycle.phase : 'idle'}</b>
                 {s.lifecycle.next_run_at ? <> · next reindex {s.lifecycle.next_run_at} UTC</> : null}</p>}
               <button className="pt-1 font-medium text-primary hover:underline" onClick={() => nav('/stats')}>Full stats page →</button>
@@ -496,7 +496,7 @@ function PostPage({ nav, id }) {
 function StatsPage({ nav }) {
   const { data, error, loading, reload } = useFetch('/api/stats')
   const s = data || {}
-  const cachePct = s.cache_capacity ? Math.min(100, (s.cached_posts / s.cache_capacity) * 100) : 0
+  const cachePct = s.cache_budget_mb ? Math.min(100, ((s.cache_mb || 0) / s.cache_budget_mb) * 100) : 0
   return (
     <div className="mx-auto max-w-6xl py-8">
       <h1 className="text-3xl font-extrabold">Index stats</h1>
@@ -515,7 +515,7 @@ function StatsPage({ nav }) {
             <Card className="p-5">
               <p className="mb-3 font-bold">Latest-posts cache</p>
               <Progress aria-label="Cache fill" value={cachePct} color="primary" className="mb-2" />
-              <p className="text-sm text-slate-400">{fmt(s.cached_posts)} / {fmt(s.cache_capacity)} posts · ~{((s.cache_approx_bytes || 0) / 1e6).toFixed(1)} MB in memory</p>
+              <p className="text-sm text-slate-400">{fmt(s.cached_posts)} posts · ~{(s.cache_mb ?? 0).toFixed(1)} / {fmt(s.cache_budget_mb)} MB in memory (byte budget only, no post-count cap)</p>
             </Card>
             <Card className="space-y-2 p-5 text-sm">
               <p className="font-bold">Coverage</p>
@@ -552,10 +552,20 @@ function AdminPage() {
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
   const [rpsDraft, setRpsDraft] = useState(null)  // slider value while dragging
+  const [rpsInput, setRpsInput] = useState('')    // typed value (reliable on mobile)
+  const loadSeq = useRef(0)
   const load = useCallback(async (tok = token) => {
     if (!tok) return
-    try { setStats(await adminApi('/api/admin/stats', tok)); setError('') }
-    catch (e) { setError(e.message); if (/unauthorised/i.test(e.message)) { setToken(''); sessionStorage.removeItem('sfi_admin_token') } }
+    const seq = ++loadSeq.current
+    try {
+      const data = await adminApi('/api/admin/stats', tok)
+      // Ignore stale polls: a slow 5s refresh started before an edit
+      // must not overwrite the newer stats (that made edits look
+      // like they snapped back / never applied).
+      if (seq !== loadSeq.current) return
+      setStats(data); setError('')
+    }
+    catch (e) { if (seq === loadSeq.current) { setError(e.message); if (/unauthorised/i.test(e.message)) { setToken(''); sessionStorage.removeItem('sfi_admin_token') } } }
   }, [token])
   useEffect(() => { load() }, [load])
   useEffect(() => {
@@ -574,6 +584,21 @@ function AdminPage() {
     setBusy(label); setNotice(''); setError('')
     try { const d = await fn(); setNotice(JSON.stringify(d)); await load() }
     catch (err) { setError(err.message) } finally { setBusy('') }
+  }
+  // Req/s edit: slider release, typed value + Apply, or preset button
+  // all land here. Optimistically show the new effective rate at
+  // once, then confirm with the server's response (which carries
+  // the effective + persisted state).
+  const applyRps = async (value) => {
+    const v = Math.max(0.2, Math.min(10, Number(value)))
+    if (!Number.isFinite(v)) { setError('Enter a number between 0.2 and 10'); return }
+    setRpsDraft(null); setRpsInput('')
+    setStats((s) => (s ? { ...s, rps: v, rps_configured: v } : s))
+    await act('rps', async () => {
+      const d = await adminApi('/api/admin/config', token, { rps: v })
+      setStats((s) => (s ? { ...s, ...d } : s))
+      return d
+    })
   }
   if (!token) return (
     <div className="mx-auto max-w-md py-16">
@@ -606,8 +631,8 @@ function AdminPage() {
         <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard icon={FileText} label="Posts indexed" value={fmt(s.posts)} sub={`newest ${timeAgo(s.newest_post_at)}`} />
           <StatCard icon={MessageSquare} label="Topics / categories" value={`${fmt(s.topics)} / ${fmt(s.categories)}`} accent="bg-secondary/10 text-secondary" />
-          <StatCard icon={Zap} label="Cache" value={`${fmt(s.cached_posts)} / ${fmt(s.cache_capacity)}`}
-            sub={`~${((s.cache_approx_bytes || 0) / 1e6).toFixed(1)} MB · refreshed ${s.cache_refreshed_at || '—'}`} accent="bg-warning/10 text-warning" />
+          <StatCard icon={Zap} label="Cache" value={`${fmt(s.cached_posts)} posts`}
+            sub={`~${(s.cache_mb ?? 0).toFixed(1)} / ${fmt(s.cache_budget_mb)} MB · refreshed ${s.cache_refreshed_at || '—'}`} accent="bg-warning/10 text-warning" />
           <StatCard icon={Database} label="DB backend" value={String(s.backend || '').split(':')[0]}
             sub={`${fmt(s.authors)} authors · oldest ${s.oldest_post_at || '—'}`} accent="bg-success/10 text-success" />
         </div>
@@ -617,13 +642,25 @@ function AdminPage() {
             <p className="mt-1 text-sm text-slate-400">Requests per second (polite cap 10). Applies immediately to the running scraper and is saved across restarts.</p>
             <div className="mt-5 flex items-center gap-4">
               <Slider aria-label="Requests per second" minValue={0.2} maxValue={10} step={0.2}
-                value={rpsDraft ?? s.rps ?? 5} className="flex-1"
-                onChange={(v) => setRpsDraft(v)}
-                onChangeEnd={(v) => { setRpsDraft(null); act('rps', () => adminApi('/api/admin/config', token, { rps: v })) }} />
-              <Chip color="primary" variant="flat" size="lg">{Number(rpsDraft ?? s.rps ?? 5).toFixed(1)} req/s</Chip>
+                value={rpsDraft ?? s.rps ?? 10} className="flex-1"
+                onChange={(v) => setRpsDraft(Array.isArray(v) ? v[0] : v)}
+                onChangeEnd={(v) => applyRps(Array.isArray(v) ? v[0] : v)} />
+              <Chip color="primary" variant="flat" size="lg">{Number(rpsDraft ?? s.rps ?? 10).toFixed(1)} req/s</Chip>
             </div>
+            <form className="mt-4 flex flex-wrap items-center gap-2"
+              onSubmit={(e) => { e.preventDefault(); applyRps(rpsInput === '' ? s.rps : rpsInput) }}>
+              <Input aria-label="Requests per second value" type="number" inputMode="decimal"
+                min={0.2} max={10} step={0.2} className="w-36"
+                placeholder={Number(s.rps ?? 10).toFixed(1)}
+                value={rpsInput} onValueChange={setRpsInput} />
+              <Button color="primary" type="submit" isLoading={busy === 'rps'} className="font-semibold">Apply req/s</Button>
+              {[1, 2, 5, 10].map((v) => (
+                <Button key={v} variant="flat" isDisabled={busy === 'rps'}
+                  onPress={() => applyRps(v)}>{v} req/s</Button>
+              ))}
+            </form>
             <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-400">
-              <Chip size="sm" variant="flat">effective {Number(s.rps ?? 5).toFixed(1)} req/s</Chip>
+              <Chip size="sm" variant="flat">effective {Number(s.rps ?? 10).toFixed(1)} req/s{s.rps_source ? ` (${s.rps_source === 'admin' ? 'admin setting' : 'default'})` : ''}</Chip>
               <Chip size="sm" color={s.scraping ? 'success' : 'default'} variant="flat">
                 measured {Number(s.rps_measured ?? 0).toFixed(1)} req/s (10s)</Chip>
               <Chip size="sm" variant="flat">measured {Number(s.rps_measured_60s ?? 0).toFixed(1)} req/s (60s)</Chip>

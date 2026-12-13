@@ -22,7 +22,7 @@ services:
       - key: REINDEX_INTERVAL_MINUTES
         value: "30"
       - key: SCRAPE_RPS
-        value: "5"
+        value: "10"
       - key: SCRAPE_WORKERS
         value: "4"  # 0.1 CPU free tier: fewer workers = site stays fast
       - key: WRITE_CONCURRENCY
@@ -37,5 +37,5 @@ services:
         value: "32"
       - key: ADMIN_PASSWORD
         sync: false        # set in Render dashboard (secret, never commit)
-      - key: CACHE_SIZE
-        value: "10000"
+      - key: CACHE_MB
+        value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)

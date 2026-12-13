@@ -2,7 +2,7 @@
 
 A searchable index of the public [Scratch discussion forums](https://scratch.mit.edu/discuss/):
 a polite scraper (categories → topics → posts), Turso (libSQL) storage with a
-local SQLite fallback, an in-memory cache of the **latest 10,000 posts**, and a
+local SQLite fallback, an in-memory cache of the **latest posts within a 100 MB byte budget (no count cap)**, and a
 clean dark website for browsing/searching.
 
 **Zero third-party dependencies** — Python 3.10+ standard library only. That
@@ -35,7 +35,7 @@ python3 scraper.py stats
   refreshes the newest topics per category and each topic's last page.
 - **Parallel, but rate-limited in total:** `SCRAPE_WORKERS` fetch threads
   (default 8) share ONE rate limiter, so requests to Scratch never exceed
-  `SCRAPE_RPS` (default 5, hard max 10) in total — workers only overlap
+  `SCRAPE_RPS` (default 10, hard max 10) in total — workers only overlap
   network/parse/write latency so the allowed rate is actually saturated.
   Exponential backoff on 429/5xx honouring `Retry-After` (a 429 pauses
   every worker), identifying User-Agent.
@@ -104,13 +104,20 @@ Storage: post text + indexes for 8.16M posts may exceed Turso's free 5 GB
 depending on average post length. Watch usage in the Turso dashboard; if it
 fills up, index fewer categories or trim stored body text.
 
-## Latest-10,000-posts cache
+## Latest-posts cache (100 MB, no count cap)
 
-On startup the app loads the newest 10,000 posts from the DB into memory
-(bodies truncated to `CACHE_BODY_CHARS`, default 2,000 chars, so the cache is
-~20 MB worst case). The home feed, `/api/latest`, and search are served from
-the cache first; freshly scraped posts are merged in and the oldest evicted.
-Full text always stays in the database.
+On startup the app loads the newest posts from the DB into memory until
+the byte budget fills: `CACHE_MB` (default **100 MB**). There is **no
+post-count cap** — as many latest posts as fit in 100 MB are kept
+(bodies truncated to `CACHE_BODY_CHARS`, default 2,000 chars; each post
+is charged its string bytes plus a per-post overhead allowance, so the
+estimate tracks real RAM). The home feed, `/api/latest`, and search are
+served from the cache first; freshly scraped posts are merged in and
+the oldest evicted first when over budget. Full text always stays in
+the database. RAM guard: Render free has 512 MB total — 100 MB cache +
+<=64 MB write buffer + interpreter leaves comfortable headroom, and
+`CACHE_MB` is clamped to 256 max. Admin/public stats show cached post
+count and cache MB / budget MB.
 
 ## Website (React + Vite, HeroUI + shadcn-style, Tailwind)
 
@@ -192,7 +199,7 @@ Never commit the token. `.env.example` lists every variable.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=5`, `SCRAPE_WORKERS=4` (0.1 CPU free tier), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`
+   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=4` (0.1 CPU free tier), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -207,7 +214,7 @@ running 24/7 fits inside Render's 750 free hours/month.
 ## Configuration
 
 See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
-`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_SIZE` (max 10000),
+`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_MB` (default 100, byte budget only — no post-count cap),
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (max 10, total across workers),
 `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
 `DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,
@@ -227,7 +234,7 @@ forum_index/
   parser.py             forum HTML parsers + HTML->BBCode conversion
   bbcode.py             safe BBCode->HTML renderer (classic UI)
   scraper.py            parallel fetch + concurrent-write crawler
-  cache.py              latest-10,000-posts in-memory cache
+  cache.py              latest-posts cache, 100 MB byte budget, no count cap
   web.py                dark UI + JSON API (stdlib http.server)
 frontend/               React+Vite+HeroUI/shadcn-style+Tailwind website (dist served by app.py)
 tests/                  parser/db/cache + concurrency unit tests

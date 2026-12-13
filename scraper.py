@@ -10,7 +10,7 @@
   python3 scraper.py stats               print index stats
 
 Env: TURSO_DATABASE_URL + TURSO_AUTH_TOKEN for Turso, else local SQLite.
-SCRAPE_RPS (default 5, max 10) is the TOTAL rate across SCRAPE_WORKERS
+SCRAPE_RPS (default 10, max 10) is the TOTAL rate across SCRAPE_WORKERS
 fetch threads; WRITE_CONCURRENCY caps concurrent Turso write pipelines.
 """
 from __future__ import annotations
@@ -56,7 +56,7 @@ def main() -> None:
         print("backfill cursors cleared")
         return
 
-    cache = LatestPostsCache(CONFIG.cache_size, CONFIG.cache_body_chars)
+    cache = LatestPostsCache(CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
     scraper = Scraper(db, cache, rps=args.rps, workers=args.workers,
                       write_concurrency=args.write_concurrency)
     try:

@@ -73,7 +73,7 @@ class LifecyclePerfTest(unittest.TestCase):
                                "body_text": "hello cloud",
                                "created_at": "2026-12-13 10:00:00",
                                "position": 1}])
-        self.cache = LatestPostsCache(1000)
+        self.cache = LatestPostsCache(100_000_000)
         self.app = App(self.db, self.cache,
                        scraper_factory=lambda rps=None: FakeScraper(
                            self.db, self.cache, rps=rps))

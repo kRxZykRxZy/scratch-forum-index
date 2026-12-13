@@ -130,7 +130,7 @@ class DbCacheTests(unittest.TestCase):
         self.assertEqual(len(self.db.latest_posts(10)), 2)
 
     def test_cache_cap_and_search(self):
-        cache = LatestPostsCache(capacity=10_000, body_chars=10)
+        cache = LatestPostsCache(max_bytes=100_000_000, body_chars=10)
         cache.refresh([
             {"id": i, "author": "a", "body_text": "x" * 50,
              "created_at": f"2026-01-01 00:00:{i:02d}", "topic_title": "t"}

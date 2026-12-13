@@ -12,7 +12,7 @@ Modes:
 Speed design (Turso concurrent writes):
   * SCRAPE_WORKERS fetch threads (default 8) overlap network latency,
     HTML parsing and write latency. They share ONE RateLimiter, so the
-    total request rate to Scratch never exceeds SCRAPE_RPS (default 5,
+    total request rate to Scratch never exceeds SCRAPE_RPS (default 10,
     hard max 10) no matter how many workers run. Retries also consume
     rate slots, and a 429 pauses every worker for Retry-After.
   * Parsed pages go through a bounded write queue

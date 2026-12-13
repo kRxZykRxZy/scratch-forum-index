@@ -102,12 +102,21 @@ class App:
         self.scraper_factory = scraper_factory
         self._scraping = threading.Lock()
         # Admin req/s persists in the DB (scrape_state) across restarts;
-        # SCRAPE_RPS env is only the first-run default.
+        # SCRAPE_RPS env is the default (10). Only values saved by the
+        # current admin flow count: they carry admin_rps_version=2.
+        # A legacy admin_rps with no version marker is stale (saved
+        # under the old 5 req/s default, or by an edit that never
+        # really applied) and is ignored, so raising the default
+        # actually takes effect on the live service instead of being
+        # silently overridden forever by the old persisted value.
         self.rps = CONFIG.scrape_rps
+        self.rps_source = "env_default"
         try:
-            saved = db.get_state("admin_rps", "")
-            if saved:
-                self.rps = max(0.2, min(float(saved), 10.0))
+            if db.get_state("admin_rps_version", "") == "2":
+                saved = db.get_state("admin_rps", "")
+                if saved:
+                    self.rps = max(0.2, min(float(saved), 10.0))
+                    self.rps_source = "admin"
         except Exception:
             pass
         self.current_scraper = None
@@ -139,13 +148,26 @@ class App:
         scrape_state so it survives restarts/redeploys.
         """
         self.rps = max(0.2, min(float(rps), 10.0))
+        self.rps_source = "admin"
         if self.current_scraper is not None:
             self.current_scraper.fetcher.limiter.set_rps(self.rps)
+        persisted = True
+        persist_error = ""
         try:
+            # Version marker first-class: startup only honours
+            # admin_rps when admin_rps_version=2 (see __init__), so
+            # stale pre-migration values can never override this.
             self.db.set_state("admin_rps", str(self.rps), immediate=True)
-        except Exception:
-            pass
-        return self.rps_status()
+            self.db.set_state("admin_rps_version", "2", immediate=True)
+        except Exception as exc:
+            persisted = False
+            persist_error = str(exc)
+        status = self.rps_status()
+        status["ok"] = True
+        status["persisted"] = persisted
+        if persist_error:
+            status["persist_error"] = persist_error
+        return status
 
     def rps_status(self) -> dict:
         limiter = (self.current_scraper.fetcher.limiter
@@ -153,6 +175,7 @@ class App:
         return {
             "rps": limiter.rps if limiter else self.rps,  # effective
             "rps_configured": self.rps,
+            "rps_source": self.rps_source,
             "rps_measured": limiter.measured_rps(10.0) if limiter else 0.0,
             "rps_measured_60s": limiter.measured_rps(60.0) if limiter else 0.0,
             "rps_total_requests": limiter.total_grants if limiter else 0,
@@ -167,8 +190,27 @@ class App:
         return stats
 
     def refresh_cache(self) -> int:
-        posts = self.db.latest_posts(limit=self.cache.capacity)
-        return self.cache.refresh(posts, refreshed_at=utcnow())
+        """Fill the cache with the newest posts until its byte budget
+        (CACHE_MB, default 100 MB) is full — no post-count cap, as
+        many latest posts as fit. Pages of 5,000 are pulled from the
+        DB into a fresh cache, then swapped in atomically so the UI
+        never sees a half-filled cache."""
+        try:
+            self.db.flush_buffer(reason="cache_refresh")
+        except Exception:
+            pass  # buffered rows re-merge via scraper adds anyway
+        fresh = LatestPostsCache(self.cache.max_bytes,
+                                 self.cache.body_chars)
+        offset = 0
+        while True:
+            posts = self.db.latest_posts_page(limit=5_000, offset=offset)
+            if not posts:
+                break
+            retained = fresh.add(posts)
+            offset += len(posts)
+            if retained == 0 or len(posts) < 5_000:
+                break  # budget full of newer posts, or DB exhausted
+        return self.cache.adopt(fresh, refreshed_at=utcnow())
 
     def _lifecycle_progress(self, stats: dict) -> dict:
         backfill = self.lifecycle.get("backfill") or {}
@@ -403,10 +445,7 @@ class App:
     def admin_stats(self) -> dict:
         stats = self.cached_stats()
         stats.update({
-            "cached_posts": len(self.cache),
-            "cache_capacity": self.cache.capacity,
-            "cache_approx_bytes": self.cache.approx_bytes(),
-            "cache_refreshed_at": self.cache.refreshed_at,
+            **self.cache.stats(),
             **self.rps_status(),
             "scrape_workers": getattr(CONFIG, "scrape_workers", 8),
             "write_concurrency": getattr(
@@ -558,7 +597,7 @@ def make_handler(app: App):
                 if path == "/health":
                     buffer = app.db.buffer_stats()
                     return self.send_json({
-                        "ok": True, "cached_posts": len(app.cache),
+                        "ok": True, **app.cache.stats(),
                         "backend": app.db.backend,
                         "buffered_total": buffer["buffered_total"],
                         "last_flush_at": buffer["last_flush_at"]})
@@ -571,10 +610,9 @@ def make_handler(app: App):
                     stats["lifecycle"] = {
                         k: app.lifecycle.get(k) for k in
                         ("running", "phase", "next_run_at", "cycles")}
-                    stats["cached_posts"] = len(app.cache)
+                    stats.update(app.cache.stats())
+                    stats.update(app.rps_status())
                     stats["db_buffer"] = app.db.buffer_stats()
-                    stats["cache_capacity"] = app.cache.capacity
-                    stats["cache_approx_bytes"] = app.cache.approx_bytes()
                     return self.send_json(stats)
                 if path == "/api/categories":
                     return self.send_json({"categories": app.cached_categories(), "source": "cache_or_db"})
@@ -914,8 +952,8 @@ def make_handler(app: App):
 <div class="stat"><b>{stats['topics']:,}</b>topics</div>
 <div class="stat"><b>{stats['categories']:,}</b>categories</div>
 <div class="stat"><b>{stats['authors']:,}</b>authors seen</div>
-<div class="stat"><b>{len(app.cache):,}</b>posts in cache (max {app.cache.capacity:,})</div>
-<div class="stat"><b>{app.cache.approx_bytes() / 1_000_000:.1f} MB</b>approx. cache size</div>
+<div class="stat"><b>{len(app.cache):,}</b>posts in cache (no count cap)</div>
+<div class="stat"><b>{app.cache.approx_bytes() / 1_000_000:.1f} / {app.cache.budget_mb:.0f} MB</b>cache memory budget</div>
 </div>
 <div class="card"><div class="meta">Database backend</div>{esc(stats['backend'])}
 <div class="meta">Newest indexed post</div>{esc(stats['newest_post_at'] or '—')}

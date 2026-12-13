@@ -4,7 +4,7 @@
 Local:  python3 app.py            -> http://localhost:8000
 Render: start command `python3 app.py`, PORT is provided by Render.
 Optional env: TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, SCRAPE_ON_START=1,
-SCRAPE_INTERVAL_MINUTES=30, SCRAPE_RPS=5, CACHE_SIZE=10000.
+SCRAPE_INTERVAL_MINUTES=30, SCRAPE_RPS=10, CACHE_MB=100.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from forum_index.web import App, serve
 def main() -> None:
     db = Database(CONFIG)
     db.init_schema()
-    cache = LatestPostsCache(CONFIG.cache_size, CONFIG.cache_body_chars)
+    cache = LatestPostsCache(CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
     app = App(db, cache, scraper_factory=lambda rps=None: Scraper(db, cache, rps=rps))
 
     try:
