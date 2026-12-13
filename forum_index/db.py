@@ -210,10 +210,12 @@ class TursoClient:
                 for row in result.get("rows", [])
             ]
             results.append(rows)
-        # The trailing "close" produces no result entry on some versions.
+        # The trailing "close" produces no result entry on some
+        # versions and an empty one on others; normalise to exactly
+        # one result per statement either way.
         while len(results) < len(statements):
             results.append([])
-        return results
+        return results[:len(statements)]
 
 
 # --------------------------------------------------------------------------

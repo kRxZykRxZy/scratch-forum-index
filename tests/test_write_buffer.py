@@ -288,5 +288,35 @@ class AdminBufferTests(unittest.TestCase):
                          "pause")
 
 
+
+
+class TursoPipelineShapeTests(unittest.TestCase):
+    def test_close_result_entry_is_truncated(self):
+        # Live bug: Turso sometimes returns a result for the trailing
+        # "close" request, making query_many unpack 3 values for 2
+        # queries (/api/stats 500). Results must match statements.
+        import io
+        from unittest import mock
+        from forum_index.db import TursoClient
+        payload = {"results": [
+            {"type": "ok", "response": {"type": "execute", "result": {
+                "cols": [{"name": "n"}],
+                "rows": [[{"type": "integer", "value": "7"}]]}}},
+            {"type": "ok", "response": {"type": "execute", "result": {
+                "cols": [], "rows": []}}},
+            {"type": "ok", "response": {"type": "close"}},
+        ]}
+        client = TursoClient("turso://example.turso.io", "token")
+        fake_resp = mock.MagicMock()
+        fake_resp.read.return_value = json.dumps(payload).encode()
+        fake_resp.__enter__ = lambda s: fake_resp
+        fake_resp.__exit__ = lambda s, *a: False
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+            results = client.pipeline(
+                [("SELECT 7 AS n", []), ("SELECT 1", [])])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], [{"n": 7}])
+
+
 if __name__ == "__main__":
     unittest.main()
