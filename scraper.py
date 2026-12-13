@@ -49,6 +49,7 @@ def main() -> None:
 
     if args.mode == "stats":
         print(json.dumps(db.stats(), indent=2, default=str))
+        print("write buffer:", json.dumps(db.buffer_stats(), default=str))
         return
     if args.mode == "reset-cursors":
         Scraper(db).reset_cursors()
@@ -82,12 +83,23 @@ def main() -> None:
             stats = scraper.run_backfill(
                 max_category_pages=args.max_category_pages,
                 category_ids=args.category)
+        print("done:", stats_json(stats))
+        print("index:", json.dumps(db.stats(), default=str))
     except KeyboardInterrupt:
         scraper.stop()
+        try:
+            db.flush_buffer(reason="shutdown")
+        except Exception as exc:
+            print(f"shutdown flush failed: {exc}")
         print("interrupted — cursors are checkpointed, re-run to resume")
         return
-    print("done:", stats_json(stats))
-    print("index:", json.dumps(db.stats(), default=str))
+    finally:
+        # Buffered rows flush at run end (record_run); close() is the
+        # belt-and-braces final flush + timer stop on every exit path.
+        try:
+            db.close()
+        except Exception as exc:
+            print(f"final flush failed: {exc}")
 
 
 if __name__ == "__main__":

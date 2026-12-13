@@ -107,6 +107,7 @@ class DbCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = Config()
+        config.db_flush_seconds = 0  # immediate writes in these tests
         config.turso_url = ""
         config.turso_token = ""
         config.database_path = os.path.join(self.tmp.name, "test.db")

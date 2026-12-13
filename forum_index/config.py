@@ -52,6 +52,22 @@ class Config:
     # Bounded fetch->write queue: when full, fetch workers block instead
     # of accumulating parsed pages in RAM (backpressure).
     scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
+    # Scraped categories/topics/posts (and scrape_state checkpoints) are
+    # buffered in memory and flushed to Turso/SQLite in one batch every
+    # DB_FLUSH_SECONDS (default 60) instead of writing every page as it
+    # arrives. The latest-posts cache still updates immediately, so the
+    # UI sees new posts at once. 0 = write through immediately.
+    # Flush also happens on pause/shutdown/admin button, at the end of
+    # a scrape run, and early if the buffer hits the RAM caps below
+    # (defaults sized for a full 60s at the 10 req/s hard cap:
+    # ~600 pages x 20 posts = ~12k posts, well under the caps).
+    db_flush_seconds: float = max(
+        0.0, min(_float("DB_FLUSH_SECONDS", 60.0), 3600.0))
+    db_buffer_max_rows: int = max(
+        100, min(_int("DB_BUFFER_MAX_ROWS", 20_000), 200_000))
+    db_buffer_max_bytes: int = max(
+        1_048_576, min(_int("DB_BUFFER_MAX_BYTES", 67_108_864),
+                       536_870_912))
     scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)
     # Lifecycle: backfill everything -> wait -> incremental reindex from
     # the newest end (new topics/posts) -> wait -> loop forever.

@@ -21,10 +21,15 @@ Speed design (Turso concurrent writes):
     instead of piling parsed pages into RAM (backpressure), so memory
     stays bounded on Render free (512 MB): at most ~2x workers pages
     in flight + queue-size pages waiting to write.
-  * Writers issue multi-row upserts (one statement per page of posts)
-    as concurrent libSQL pipelines; db.Database additionally caps
-    in-flight Turso pipelines at WRITE_CONCURRENCY globally. Local
-    SQLite is single-writer, so writers collapse to 1 there.
+  * Writers hand parsed pages to the Database write buffer, which
+    dedupes by ID and flushes to Turso/SQLite in one batch every
+    DB_FLUSH_SECONDS (default 60; early on RAM caps, pause, shutdown,
+    admin request, or run end). The latest-posts cache updates the
+    moment a page is scraped, so the UI never waits for a flush.
+    Flushes issue multi-row upserts as concurrent libSQL pipelines;
+    db.Database caps in-flight Turso pipelines at WRITE_CONCURRENCY
+    globally. Local SQLite is single-writer, so writers collapse to
+    1 there.
   * Bulk reads (topic cursors, topics-with-posts) replace per-topic
     queries. Checkpoints only advance after the write they cover has
     succeeded; topic cursors track the contiguous completed page
@@ -415,7 +420,8 @@ class Scraper:
             page=page, per_page=POSTS_PER_PAGE)
 
     def _store_posts(self, posts: list[dict], topic: dict) -> None:
-        """Write one page of posts (writer thread), then cache them."""
+        """Buffer one page of posts for the next DB flush, and cache
+        them immediately so the UI shows them before the flush."""
         if not posts:
             return
         self.db.upsert_posts(posts)

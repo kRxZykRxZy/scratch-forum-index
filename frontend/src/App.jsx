@@ -663,6 +663,29 @@ function AdminPage() {
               <Button variant="flat" startContent={<RefreshCw size={15} />} isLoading={busy === 'cache'}
                 onPress={() => act('cache', () => adminApi('/api/admin/cache/refresh', token, {}))}>Refresh cache</Button>
             </div>
+            <Divider className="my-5" />
+            <h2 className="flex items-center gap-2 font-bold"><Database size={18} className="text-primary" /> Database write buffer</h2>
+            <p className="mt-1 text-sm text-slate-400">
+              Scraped posts/topics/categories buffer in memory and flush to Turso every {fmt(s.db_buffer?.flush_seconds ?? 60)}s
+              (early on RAM caps, pause, shutdown, or run end). The cache/UI updates immediately.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-400">
+              <Chip size="sm" color={s.db_buffer?.buffered_total ? 'warning' : 'success'} variant="flat">
+                {fmt(s.db_buffer?.buffered_total)} buffered
+                ({fmt(s.db_buffer?.buffered_posts)} posts · {fmt(s.db_buffer?.buffered_topics)} topics · {fmt(s.db_buffer?.buffered_categories)} categories · {fmt(s.db_buffer?.buffered_states)} checkpoints)
+              </Chip>
+              <Chip size="sm" variant="flat">~{((s.db_buffer?.buffer_approx_bytes || 0) / 1e6).toFixed(1)} MB / {fmt((s.db_buffer?.buffer_max_bytes || 0) / 1048576)} MB cap</Chip>
+              <Chip size="sm" variant="flat">last flush {s.db_buffer?.last_flush_at || '—'}{s.db_buffer?.last_flush_reason ? ` (${s.db_buffer.last_flush_reason}, ${fmt(s.db_buffer.last_flush_rows)} rows)` : ''}</Chip>
+              <Chip size="sm" variant="flat">next flush {s.db_buffer?.next_flush_at || '—'} UTC{s.db_buffer?.seconds_until_flush != null ? ` (in ${Math.ceil(s.db_buffer.seconds_until_flush)}s)` : ''}</Chip>
+              <Chip size="sm" variant="flat">{fmt(s.db_buffer?.flush_count)} flushes · {fmt(s.db_buffer?.flushed_rows_total)} rows written</Chip>
+              {s.db_buffer?.flushing && <Chip size="sm" color="primary" variant="flat">flushing…</Chip>}
+              {s.db_buffer?.last_flush_error && <Chip size="sm" color="danger" variant="flat">last error: {s.db_buffer.last_flush_error}</Chip>}
+            </div>
+            <div className="mt-4">
+              <Button color="primary" variant="flat" startContent={<Database size={15} />} isLoading={busy === 'flush'}
+                isDisabled={!s.db_buffer?.buffered_total}
+                onPress={() => act('flush', () => adminApi('/api/admin/flush', token, {}))}>Flush now</Button>
+            </div>
           </Card>
           <Card className="p-6">
             <h2 className="font-bold">Recent scrape runs</h2>

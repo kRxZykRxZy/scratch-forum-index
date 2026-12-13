@@ -27,6 +27,12 @@ services:
         value: "4"  # 0.1 CPU free tier: fewer workers = site stays fast
       - key: WRITE_CONCURRENCY
         value: "4"
+      - key: DB_FLUSH_SECONDS
+        value: "60"  # buffer scraped rows, flush to Turso every 60s
+      - key: DB_BUFFER_MAX_ROWS
+        value: "20000"  # early flush cap (RAM-safe)
+      - key: DB_BUFFER_MAX_BYTES
+        value: "67108864"
       - key: SCRAPE_QUEUE_SIZE
         value: "32"
       - key: ADMIN_PASSWORD

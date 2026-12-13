@@ -9,6 +9,9 @@ SCRAPE_INTERVAL_MINUTES=30, SCRAPE_RPS=5, CACHE_SIZE=10000.
 from __future__ import annotations
 
 
+import signal
+import threading
+
 from forum_index.cache import LatestPostsCache
 from forum_index.config import CONFIG
 from forum_index.db import Database
@@ -49,10 +52,29 @@ def main() -> None:
 
     server = serve(app, CONFIG.host, CONFIG.port)
     print(f"Scratch Forum Index listening on http://{CONFIG.host}:{CONFIG.port}")
+
+    def shutdown(signum, _frame):
+        # Render sends SIGTERM on deploy/sleep: flush buffered rows to
+        # Turso before exiting instead of losing up to a minute.
+        print(f"signal {signum}: flushing write buffer, shutting down")
+        app.stop_lifecycle()
+        try:
+            db.flush_buffer(reason="shutdown")
+        except Exception as exc:
+            print(f"shutdown flush failed: {exc}")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("stopped")
+    finally:
+        try:
+            db.close()  # final flush + stop timer
+        except Exception as exc:
+            print(f"final flush failed: {exc}")
 
 
 if __name__ == "__main__":

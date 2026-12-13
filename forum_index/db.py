@@ -14,20 +14,34 @@ statements (WRITE_BATCH_ROWS rows each), so a 20-post page is ONE
 statement in ONE pipeline instead of 20 statements. Local SQLite is
 single-writer and stays serialised behind a lock.
 
+Write buffering: scraped categories/topics/posts and scrape_state
+checkpoints are buffered in memory (deduped by ID, last scrape wins)
+and flushed to the database in one batch every DB_FLUSH_SECONDS
+(default 60) instead of writing every page as it arrives. Flush also
+happens early if the buffer hits its RAM caps (DB_BUFFER_MAX_ROWS /
+DB_BUFFER_MAX_BYTES), on pause/shutdown/admin request, and before any
+direct write (record_run, reset-cursors, schema) so a checkpoint can
+never persist ahead of the rows it covers. The scraper updates the
+latest-posts cache immediately, and reads below merge buffered rows,
+so the UI sees new data at once; only durability lags up to a minute.
+DB_FLUSH_SECONDS=0 disables buffering (write through immediately).
+
 Set TURSO_DATABASE_URL (libsql://... or https://...) and
 TURSO_AUTH_TOKEN to use Turso. Leave them unset for a local SQLite
 file at DATABASE_PATH (default data/forum-index.db).
 """
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import json
 import os
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 from .config import CONFIG
@@ -222,6 +236,43 @@ class Database:
         # (scraper writers + batch chunking + web reads of writes).
         self._pipeline_semaphore = threading.BoundedSemaphore(
             self.write_concurrency)
+        # --- write buffer (see module docstring) ---
+        # getattr default 0 keeps old Config-like test doubles on the
+        # immediate-write behaviour they were written against; the real
+        # Config defaults DB_FLUSH_SECONDS to 60.
+        try:
+            self.flush_seconds = max(
+                0.0, min(float(getattr(config, "db_flush_seconds", 0) or 0),
+                         3600.0))
+        except (TypeError, ValueError):
+            self.flush_seconds = 0.0
+        self.buffer_max_rows = max(
+            1, int(getattr(config, "db_buffer_max_rows", 20_000) or 20_000))
+        self.buffer_max_bytes = max(
+            1, int(getattr(config, "db_buffer_max_bytes", 67_108_864)
+                   or 67_108_864))
+        self._buffer_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+        self._buf_categories: dict[Any, dict] = {}
+        self._buf_topics: dict[Any, dict] = {}
+        self._buf_posts: dict[Any, dict] = {}
+        self._buf_states: dict[str, str] = {}
+        self._buf_sizes: dict[str, dict[Any, int]] = {
+            "categories": {}, "topics": {}, "posts": {}, "states": {}}
+        self._buffer_bytes = 0
+        self._flushing = False
+        self._flush_count = 0
+        self._flushed_rows_total = 0
+        self._last_flush_rows = 0
+        self._last_flush_at = ""
+        self._last_flush_reason = ""
+        self._last_flush_error = ""
+        self._last_cap_attempt = 0.0
+        self._flush_deadline = time.monotonic() + self.flush_seconds
+        self._flush_stop = threading.Event()
+        self._flush_wake = threading.Event()
+        self._flush_thread: threading.Thread | None = None
+        self._closed = False
         if config.using_turso:
             self.turso = TursoClient(config.turso_url, config.turso_token)
             self.backend = "turso"
@@ -234,6 +285,18 @@ class Database:
             self._sqlite.execute("PRAGMA journal_mode=WAL")
             self._sqlite.execute("PRAGMA synchronous=NORMAL")
             self.backend = f"sqlite:{path}"
+        if self.buffering_enabled:
+            self._flush_thread = threading.Thread(
+                target=self._flush_timer, name="db-flush-timer",
+                daemon=True)
+            self._flush_thread.start()
+            # Last-resort durability on normal process exit; explicit
+            # flush on pause/shutdown/admin is the primary path.
+            atexit.register(self._flush_at_exit)
+
+    @property
+    def buffering_enabled(self) -> bool:
+        return self.flush_seconds > 0
 
     @property
     def is_turso(self) -> bool:
@@ -243,6 +306,265 @@ class Database:
     def effective_write_concurrency(self) -> int:
         """SQLite is single-writer; only Turso writes run in parallel."""
         return self.write_concurrency if self.turso else 1
+
+    # -- write buffer ----------------------------------------------------
+    # Fields a later scrape may legitimately leave empty; the buffered
+    # merge preserves the earlier non-empty value, mirroring the CASE
+    # clauses in the SQL upserts below.
+    _PRESERVE = {
+        "categories": ("description", "group_name", "last_post_at",
+                       "last_post_by"),
+        "topics": ("category_id", "title", "author"),
+        "posts": ("category_id", "author", "body_text", "body_bbcode",
+                  "created_at"),
+    }
+
+    @staticmethod
+    def _row_bytes(row: dict) -> int:
+        return 128 + sum(
+            len(str(value).encode("utf-8", "ignore")) + 32
+            for value in row.values())
+
+    def _buffer_table(self, table: str) -> dict:
+        return {"categories": self._buf_categories,
+                "topics": self._buf_topics,
+                "posts": self._buf_posts}[table]
+
+    def _buffered_count_locked(self) -> int:
+        return (len(self._buf_categories) + len(self._buf_topics)
+                + len(self._buf_posts) + len(self._buf_states))
+
+    def _buffer_add(self, table: str, rows: Iterable[dict]) -> int:
+        """Buffer rows deduped by ID (last scrape wins). Returns the
+        number of distinct IDs accepted. Flushes early, synchronously
+        in the caller (natural backpressure), if a RAM cap is hit."""
+        rows = list(rows)
+        if not rows:
+            return 0
+        if not self.buffering_enabled:
+            return {"categories": self._write_categories,
+                    "topics": self._write_topics,
+                    "posts": self._write_posts}[table](rows)
+        accepted: set = set()
+        with self._buffer_lock:
+            buffer = self._buffer_table(table)
+            sizes = self._buf_sizes[table]
+            preserve = self._PRESERVE[table]
+            for row in rows:
+                row = dict(row)
+                key = row["id"]
+                accepted.add(key)
+                old = buffer.get(key)
+                if old is not None:
+                    merged = dict(old)
+                    for field, value in row.items():
+                        if field in preserve and value in ("", None, 0) \
+                                and old.get(field) not in ("", None, 0):
+                            continue
+                        merged[field] = value
+                    row = merged
+                    self._buffer_bytes -= sizes.get(key, 0)
+                buffer[key] = row
+                sizes[key] = self._row_bytes(row)
+                self._buffer_bytes += sizes[key]
+            over_cap = (self._buffered_count_locked()
+                        >= self.buffer_max_rows
+                        or self._buffer_bytes >= self.buffer_max_bytes)
+            hard_over = (self._buffered_count_locked()
+                         >= self.buffer_max_rows * 2
+                         or self._buffer_bytes >= self.buffer_max_bytes * 2)
+        if over_cap:
+            # Throttle cap-flush retries after a failure so a Turso
+            # outage is not hammered by every writer thread; the timer
+            # and explicit flushes still retry. Past 2x cap, failing
+            # loudly beats OOM on the 512 MB free tier.
+            now = time.monotonic()
+            if hard_over or now - self._last_cap_attempt >= min(
+                    5.0, self.flush_seconds):
+                self._last_cap_attempt = now
+                try:
+                    self.flush_buffer(reason="cap")
+                except Exception:
+                    if hard_over:
+                        raise
+        return len(accepted)
+
+    def _buffer_add_states(self, states: dict[str, str]) -> None:
+        if not states:
+            return
+        if not self.buffering_enabled:
+            self._write_states(states)
+            return
+        with self._buffer_lock:
+            sizes = self._buf_sizes["states"]
+            for key, value in states.items():
+                self._buffer_bytes -= sizes.get(key, 0)
+                self._buf_states[key] = value
+                sizes[key] = len(key.encode()) + len(
+                    str(value).encode()) + 64
+                self._buffer_bytes += sizes[key]
+
+    def flush_buffer(self, reason: str = "manual") -> dict:
+        """Write every buffered row/state to the DB in one batch.
+
+        Snapshot-swap: rows scraped while a flush is in flight land in
+        a fresh buffer and are never lost or double-written. On
+        failure the snapshot merges back (newer buffered rows win) and
+        the error propagates; the timer retries next interval.
+        Returns buffer stats after the flush."""
+        if not self.buffering_enabled:
+            return self.buffer_stats()
+        with self._flush_lock:
+            with self._buffer_lock:
+                snapshot = (self._buf_categories, self._buf_topics,
+                            self._buf_posts, self._buf_states,
+                            self._buf_sizes)
+                self._buf_categories, self._buf_topics = {}, {}
+                self._buf_posts, self._buf_states = {}, {}
+                self._buf_sizes = {"categories": {}, "topics": {},
+                                   "posts": {}, "states": {}}
+                self._buffer_bytes = 0
+                self._flushing = True
+            categories, topics, posts, states, _sizes = snapshot
+            rows = (len(categories) + len(topics) + len(posts)
+                    + len(states))
+            try:
+                if categories:
+                    self._write_categories(list(categories.values()))
+                if topics:
+                    self._write_topics(list(topics.values()))
+                if posts:
+                    self._write_posts(list(posts.values()))
+                if states:
+                    self._write_states(states)
+            except BaseException as exc:
+                with self._buffer_lock:
+                    for table, snap in (("categories", categories),
+                                        ("topics", topics),
+                                        ("posts", posts)):
+                        buffer = self._buffer_table(table)
+                        sizes = self._buf_sizes[table]
+                        for key, row in snap.items():
+                            if key not in buffer:
+                                buffer[key] = row
+                                sizes[key] = self._row_bytes(row)
+                                self._buffer_bytes += sizes[key]
+                    for key, value in states.items():
+                        if key not in self._buf_states:
+                            self._buf_states[key] = value
+                            size = len(key.encode()) + len(
+                                str(value).encode()) + 64
+                            self._buf_sizes["states"][key] = size
+                            self._buffer_bytes += size
+                    self._flushing = False
+                    self._last_flush_error = str(exc)
+                raise
+            with self._buffer_lock:
+                self._flushing = False
+                self._flush_count += 1
+                self._flushed_rows_total += rows
+                self._last_flush_rows = rows
+                self._last_flush_at = utcnow()
+                self._last_flush_reason = reason
+                self._last_flush_error = ""
+            # Next timer flush is one interval after this one, however
+            # it was triggered (timer/cap/pause/admin/shutdown).
+            self._flush_deadline = time.monotonic() + self.flush_seconds
+            self._flush_wake.set()
+            return self.buffer_stats()
+
+    def _flush_timer(self) -> None:
+        while not self._flush_stop.is_set():
+            wait = max(0.05, self._flush_deadline - time.monotonic())
+            self._flush_wake.wait(timeout=wait)
+            self._flush_wake.clear()
+            if self._flush_stop.is_set():
+                return
+            if time.monotonic() < self._flush_deadline:
+                continue  # woken early by a manual flush; re-time
+            self._flush_deadline = time.monotonic() + self.flush_seconds
+            with self._buffer_lock:
+                pending = self._buffered_count_locked()
+            if pending:
+                try:
+                    self.flush_buffer(reason="timer")
+                except Exception as exc:
+                    print(f"db buffer flush failed (will retry): {exc}")
+
+    def _flush_at_exit(self) -> None:
+        try:
+            self.flush_buffer(reason="exit")
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Stop the flush timer, flush everything, close SQLite."""
+        if self._closed:
+            return
+        self._closed = True
+        self._flush_stop.set()
+        self._flush_wake.set()
+        try:
+            atexit.unregister(self._flush_at_exit)
+        except Exception:
+            pass
+        error: Exception | None = None
+        try:
+            self.flush_buffer(reason="shutdown")
+        except Exception as exc:
+            error = exc
+        if self._sqlite is not None:
+            with self._lock:
+                self._sqlite.close()
+                self._sqlite = None
+        if error is not None:
+            raise error
+
+    def buffer_stats(self) -> dict:
+        with self._buffer_lock:
+            counts = {
+                "buffered_categories": len(self._buf_categories),
+                "buffered_topics": len(self._buf_topics),
+                "buffered_posts": len(self._buf_posts),
+                "buffered_states": len(self._buf_states),
+            }
+            approx_bytes = self._buffer_bytes
+            flushing = self._flushing
+        seconds_until = None
+        next_flush_at = ""
+        if self.buffering_enabled:
+            seconds_until = max(
+                0.0, round(self._flush_deadline - time.monotonic(), 1))
+            next_flush_at = (
+                datetime.now(timezone.utc)
+                + timedelta(seconds=seconds_until)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+        return {
+            "enabled": self.buffering_enabled,
+            "flush_seconds": self.flush_seconds,
+            **counts,
+            "buffered_total": sum(counts.values()),
+            "buffer_approx_bytes": approx_bytes,
+            "buffer_max_rows": self.buffer_max_rows,
+            "buffer_max_bytes": self.buffer_max_bytes,
+            "flushing": flushing,
+            "flush_count": self._flush_count,
+            "flushed_rows_total": self._flushed_rows_total,
+            "last_flush_rows": self._last_flush_rows,
+            "last_flush_at": self._last_flush_at,
+            "last_flush_reason": self._last_flush_reason,
+            "last_flush_error": self._last_flush_error,
+            "next_flush_at": next_flush_at,
+            "seconds_until_flush": seconds_until,
+        }
+
+    def buffered_rows(self, table: str) -> list[dict]:
+        with self._buffer_lock:
+            return [dict(row) for row in self._buffer_table(table).values()]
+
+    def buffered_states(self) -> dict[str, str]:
+        with self._buffer_lock:
+            return dict(self._buf_states)
 
     def _pipeline(self, statements):
         """One Turso pipeline, counted against the concurrency budget."""
@@ -267,9 +589,17 @@ class Database:
         return [self.query(sql, args) for sql, args in queries]
 
     def execute(self, sql: str, args: Sequence[Any] = ()) -> None:
-        self.batch([(sql, list(args))])
+        # Direct writes (record_run, reset-cursors, schema) flush the
+        # buffer first so they can never persist ahead of buffered
+        # rows/checkpoints or be overwritten by a later flush.
+        self.flush_buffer(reason="direct-write")
+        self._batch_direct([(sql, list(args))])
 
     def batch(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
+        self.flush_buffer(reason="direct-write")
+        self._batch_direct(statements)
+
+    def _batch_direct(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
         """Batch writes with concurrent Turso pipelines.
 
         Statements are chunked (25/pipeline, modest request bodies) and
@@ -335,7 +665,7 @@ class Database:
             for row in chunk:
                 args.extend(row)
             statements.append((sql, args))
-        self.batch(statements)
+        self._batch_direct(statements)
         return len(unique)
 
     def init_schema(self) -> None:
@@ -359,8 +689,20 @@ class Database:
                 if "duplicate" not in str(exc).lower():
                     raise
 
-    # -- upserts (dedupe by primary key, multi-row statements) ----------
+    # -- upserts: buffered (default) or immediate -----------------------
+    # Public upsert_* buffer in memory and flush every
+    # DB_FLUSH_SECONDS; _write_* are the direct multi-row SQL writes
+    # the flush itself (and write-through mode) uses.
     def upsert_categories(self, categories: Iterable[dict]) -> int:
+        return self._buffer_add("categories", categories)
+
+    def upsert_topics(self, topics: Iterable[dict]) -> int:
+        return self._buffer_add("topics", topics)
+
+    def upsert_posts(self, posts: Iterable[dict]) -> int:
+        return self._buffer_add("posts", posts)
+
+    def _write_categories(self, categories: Iterable[dict]) -> int:
         now = utcnow()
         rows = [
             [c["id"], c.get("name", ""), c.get("description", ""),
@@ -382,7 +724,7 @@ class Database:
                last_post_by=excluded.last_post_by,
                updated_at=excluded.updated_at""")
 
-    def upsert_topics(self, topics: Iterable[dict]) -> int:
+    def _write_topics(self, topics: Iterable[dict]) -> int:
         now = utcnow()
         rows = [
             [t["id"], t.get("category_id", 0), t.get("title", ""),
@@ -409,7 +751,7 @@ class Database:
                last_post_by=excluded.last_post_by,
                scraped_at=excluded.scraped_at""")
 
-    def upsert_posts(self, posts: Iterable[dict]) -> int:
+    def _write_posts(self, posts: Iterable[dict]) -> int:
         now = utcnow()
         rows = [
             [p["id"], p.get("topic_id", 0), p.get("category_id", 0),
@@ -441,15 +783,26 @@ class Database:
 
     # -- scrape state (resumable cursors) -------------------------------
     def get_state(self, key: str, default: str = "") -> str:
+        # Buffered checkpoints overlay the DB: a cursor set seconds ago
+        # reads back correctly before the next flush persists it.
+        with self._buffer_lock:
+            if key in self._buf_states:
+                return self._buf_states[key]
         rows = self.query("SELECT value FROM scrape_state WHERE key=?", [key])
         return rows[0]["value"] if rows else default
 
-    def set_state(self, key: str, value: str) -> None:
-        self.execute(
-            """INSERT INTO scrape_state(key,value,updated_at) VALUES(?,?,?)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
-            [key, value, utcnow()],
-        )
+    def set_state(self, key: str, value: str,
+                  immediate: bool = False) -> None:
+        if immediate:
+            # Settings that must survive an immediate restart (admin
+            # req/s) write through; drop any buffered copy first so a
+            # later flush cannot overwrite the newer value.
+            with self._buffer_lock:
+                self._buffer_bytes -= self._buf_sizes["states"].pop(key, 0)
+                self._buf_states.pop(key, None)
+            self._write_states({key: value})
+            return
+        self._buffer_add_states({key: value})
 
     def get_states(self, keys: Sequence[str]) -> dict[str, str]:
         """Bulk cursor read: one query instead of one per topic/category."""
@@ -462,14 +815,22 @@ class Database:
                     f"SELECT key, value FROM scrape_state WHERE key IN ({marks})",
                     chunk):
                 out[row["key"]] = row["value"]
+        with self._buffer_lock:
+            for key in keys:
+                if key in self._buf_states:
+                    out[key] = self._buf_states[key]
         return out
 
     def set_states(self, states: dict[str, str]) -> None:
+        """Buffer checkpoints; they flush with the rows they cover."""
+        self._buffer_add_states(states)
+
+    def _write_states(self, states: dict[str, str]) -> None:
         """Bulk cursor write in one batch (concurrent Turso pipelines)."""
         if not states:
             return
         now = utcnow()
-        self.batch([
+        self._batch_direct([
             ("""INSERT INTO scrape_state(key,value,updated_at) VALUES(?,?,?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value,
                 updated_at=excluded.updated_at""", [key, value, now])
@@ -487,6 +848,14 @@ class Database:
                     f"SELECT DISTINCT topic_id FROM posts "
                     f"WHERE topic_id IN ({marks})", chunk):
                 out.add(int(row["topic_id"]))
+        # Buffered posts count too, or latest mode would re-fetch the
+        # first page of every topic scraped in the last minute.
+        wanted = set(ids)
+        with self._buffer_lock:
+            for post in self._buf_posts.values():
+                topic_id = int(post.get("topic_id") or 0)
+                if topic_id in wanted:
+                    out.add(topic_id)
         return out
 
     def record_run(self, mode: str, started: str, pages: int, topics: int,
@@ -503,17 +872,97 @@ class Database:
                     p.created_at, p.position, t.title AS topic_title,
                     c.name AS category_name"""
 
+    # Reads merge buffered (not yet flushed) rows over DB rows, so the
+    # UI sees scraped data immediately; only durability lags a flush.
+    @staticmethod
+    def _overlay(db_row: dict | None, buffered: dict) -> dict:
+        merged = dict(db_row or {})
+        for field, value in buffered.items():
+            if value in ("", None, 0) and merged.get(field) not in ("", None, 0):
+                continue
+            merged[field] = value
+        return merged
+
+    def _enrich_post(self, post: dict) -> dict:
+        post = dict(post)
+        if not post.get("topic_title") and post.get("topic_id"):
+            with self._buffer_lock:
+                topic = self._buf_topics.get(post["topic_id"])
+            if topic:
+                post["topic_title"] = topic.get("title", "")
+            else:
+                rows = self.query(
+                    "SELECT title FROM topics WHERE id=?",
+                    [post["topic_id"]])
+                post["topic_title"] = rows[0]["title"] if rows else ""
+        if not post.get("category_name") and post.get("category_id"):
+            with self._buffer_lock:
+                category = self._buf_categories.get(post["category_id"])
+            if category:
+                post["category_name"] = category.get("name", "")
+            else:
+                rows = self.query(
+                    "SELECT name FROM categories WHERE id=?",
+                    [post["category_id"]])
+                post["category_name"] = rows[0]["name"] if rows else ""
+        return post
+
+    def _merge_posts(self, db_posts, buffered_posts) -> list[dict]:
+        by_id = {int(p["id"]): p for p in db_posts}
+        for post in buffered_posts:
+            by_id[int(post["id"])] = self._enrich_post(
+                self._overlay(by_id.get(int(post["id"])), post))
+        return list(by_id.values())
+
+    def _merge_topics(self, db_topics, buffered_topics) -> list[dict]:
+        by_id = {int(t["id"]): t for t in db_topics}
+        for topic in buffered_topics:
+            merged = self._overlay(by_id.get(int(topic["id"])), topic)
+            if not merged.get("category_name") and merged.get("category_id"):
+                with self._buffer_lock:
+                    category = self._buf_categories.get(
+                        merged["category_id"])
+                merged["category_name"] = (
+                    category.get("name", "") if category else "")
+            by_id[int(topic["id"])] = merged
+        return list(by_id.values())
+
+    @staticmethod
+    def _post_sort_key(post: dict):
+        return (post.get("created_at") or "", int(post["id"]))
+
     def latest_posts(self, limit: int = 50, offset: int = 0) -> list[dict]:
-        return self.query(
+        buffered = self.buffered_rows("posts")
+        fetch = limit + offset + min(len(buffered), 10_000)
+        rows = self.query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
-                ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?""",
-            [limit, offset],
+                ORDER BY p.created_at DESC, p.id DESC LIMIT ?""",
+            [fetch],
         )
+        merged = self._merge_posts(rows, buffered)
+        merged.sort(key=self._post_sort_key, reverse=True)
+        return merged[offset:offset + limit]
 
     def search_posts(self, q: str = "", author: str = "", category_id: int = 0,
                      limit: int = 50, offset: int = 0) -> list[dict]:
+        needle = q.lower()
+        with self._buffer_lock:
+            titles = {tid: (t.get("title") or "")
+                      for tid, t in self._buf_topics.items()}
+        buffered = []
+        for post in self.buffered_rows("posts"):
+            if author and post.get("author") != author:
+                continue
+            if category_id and int(post.get("category_id") or 0) != category_id:
+                continue
+            if needle and needle not in (
+                    (post.get("body_text") or "") + " "
+                    + (post.get("body_bbcode") or "") + " "
+                    + titles.get(post.get("topic_id"), "")).lower():
+                continue
+            buffered.append(post)
         where, args = [], []
         if q:
             like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -526,69 +975,118 @@ class Database:
             where.append("p.category_id = ?")
             args.append(category_id)
         clause = ("WHERE " + " AND ".join(where)) if where else ""
-        return self.query(
+        rows = self.query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
                 {clause}
-                ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?""",
-            args + [limit, offset],
+                ORDER BY p.created_at DESC, p.id DESC LIMIT ?""",
+            args + [limit + offset + len(buffered)],
         )
+        merged = self._merge_posts(rows, buffered)
+        merged.sort(key=self._post_sort_key, reverse=True)
+        return merged[offset:offset + limit]
 
     def search_topics(self, q: str = "", limit: int = 50, offset: int = 0) -> list[dict]:
+        needle = q.lower()
+        buffered = [t for t in self.buffered_rows("topics")
+                    if not needle
+                    or needle in (t.get("title") or "").lower()
+                    or needle in (t.get("author") or "").lower()]
+        fetch = limit + offset + len(buffered)
         if not q:
-            return self.query(
+            rows = self.query(
                 """SELECT t.*, c.name AS category_name FROM topics t
                    LEFT JOIN categories c ON c.id=t.category_id
-                   ORDER BY t.last_post_at DESC, t.id DESC LIMIT ? OFFSET ?""", [limit, offset])
-        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        return self.query(
-            """SELECT t.*, c.name AS category_name FROM topics t
-               LEFT JOIN categories c ON c.id=t.category_id
-               WHERE t.title LIKE ? ESCAPE '\\' OR t.author LIKE ? ESCAPE '\\'
-               ORDER BY t.last_post_at DESC, t.id DESC LIMIT ? OFFSET ?""",
-            [like, like, limit, offset],
-        )
+                   ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
+                [fetch])
+        else:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            rows = self.query(
+                """SELECT t.*, c.name AS category_name FROM topics t
+                   LEFT JOIN categories c ON c.id=t.category_id
+                   WHERE t.title LIKE ? ESCAPE '\\' OR t.author LIKE ? ESCAPE '\\'
+                   ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
+                [like, like, fetch],
+            )
+        merged = self._merge_topics(rows, buffered)
+        merged.sort(key=lambda t: (t.get("last_post_at") or "",
+                                   int(t["id"])), reverse=True)
+        return merged[offset:offset + limit]
 
     def trending_topics(self, limit: int = 15) -> list[dict]:
         """Most replied-to / viewed indexed topics (cache/DB only)."""
-        return self.query(
+        buffered = self.buffered_rows("topics")
+        rows = self.query(
             """SELECT t.*, c.name AS category_name FROM topics t
                LEFT JOIN categories c ON c.id=t.category_id
                ORDER BY (t.replies * 10 + t.views) DESC,
-                        t.last_post_at DESC, t.id DESC LIMIT ?""", [limit])
+                        t.last_post_at DESC, t.id DESC LIMIT ?""",
+            [limit + len(buffered)])
+        merged = self._merge_topics(rows, buffered)
+        merged.sort(key=lambda t: (
+            int(t.get("replies") or 0) * 10 + int(t.get("views") or 0),
+            t.get("last_post_at") or "", int(t["id"])), reverse=True)
+        return merged[:limit]
 
     def categories(self) -> list[dict]:
-        return self.query(
-            "SELECT * FROM categories ORDER BY group_name, name")
+        rows = self.query("SELECT * FROM categories")
+        by_id = {int(c["id"]): c for c in rows}
+        for category in self.buffered_rows("categories"):
+            by_id[int(category["id"])] = self._overlay(
+                by_id.get(int(category["id"])), category)
+        return sorted(by_id.values(),
+                      key=lambda c: (c.get("group_name") or "",
+                                     c.get("name") or ""))
 
     def category(self, category_id: int) -> dict | None:
         rows = self.query("SELECT * FROM categories WHERE id=?", [category_id])
+        with self._buffer_lock:
+            buffered = self._buf_categories.get(category_id)
+        if buffered:
+            return self._overlay(rows[0] if rows else None, buffered)
         return rows[0] if rows else None
 
     def topics_in_category(self, category_id: int, limit: int = 50, offset: int = 0) -> list[dict]:
-        return self.query(
+        buffered = [t for t in self.buffered_rows("topics")
+                    if int(t.get("category_id") or 0) == category_id]
+        rows = self.query(
             """SELECT * FROM topics WHERE category_id=?
-               ORDER BY sticky DESC, last_post_at DESC, id DESC LIMIT ? OFFSET ?""",
-            [category_id, limit, offset],
+               ORDER BY sticky DESC, last_post_at DESC, id DESC LIMIT ?""",
+            [category_id, limit + offset + len(buffered)],
         )
+        merged = self._merge_topics(rows, buffered)
+        merged.sort(key=lambda t: (int(bool(t.get("sticky"))),
+                                   t.get("last_post_at") or "",
+                                   int(t["id"])), reverse=True)
+        return merged[offset:offset + limit]
 
     def topic(self, topic_id: int) -> dict | None:
         rows = self.query(
             """SELECT t.*, c.name AS category_name FROM topics t
                LEFT JOIN categories c ON c.id=t.category_id WHERE t.id=?""",
             [topic_id])
+        with self._buffer_lock:
+            buffered = self._buf_topics.get(topic_id)
+        if buffered:
+            return self._merge_topics(rows, [buffered])[0]
         return rows[0] if rows else None
 
     def posts_in_topic(self, topic_id: int, limit: int = 200, offset: int = 0) -> list[dict]:
-        return self.query(
+        buffered = [p for p in self.buffered_rows("posts")
+                    if int(p.get("topic_id") or 0) == topic_id]
+        rows = self.query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
                 WHERE p.topic_id=?
-                ORDER BY p.position ASC, p.id ASC LIMIT ? OFFSET ?""",
-            [topic_id, limit, offset],
+                ORDER BY p.position ASC, p.id ASC LIMIT ?""",
+            [topic_id, limit + offset + len(buffered)],
         )
+        merged = self._merge_posts(rows, buffered)
+        merged.sort(key=lambda p: (int(p.get("position") or 0),
+                                   int(p["id"])))
+        return merged[offset:offset + limit]
 
     def post(self, post_id: int) -> dict | None:
         rows = self.query(
@@ -596,15 +1094,36 @@ class Database:
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
                 WHERE p.id=?""", [post_id])
+        with self._buffer_lock:
+            buffered = self._buf_posts.get(post_id)
+        if buffered:
+            return self._enrich_post(
+                self._overlay(rows[0] if rows else None, buffered))
         return rows[0] if rows else None
 
     def count_posts_in_topic(self, topic_id: int) -> int:
-        rows = self.query("SELECT COUNT(*) AS n FROM posts WHERE topic_id=?", [topic_id])
-        return int(rows[0]["n"]) if rows else 0
+        buffered_ids = {int(p["id"]) for p in self.buffered_rows("posts")
+                        if int(p.get("topic_id") or 0) == topic_id}
+        if not buffered_ids:
+            rows = self.query(
+                "SELECT COUNT(*) AS n FROM posts WHERE topic_id=?",
+                [topic_id])
+            return int(rows[0]["n"]) if rows else 0
+        rows = self.query(
+            "SELECT id FROM posts WHERE topic_id=?", [topic_id])
+        return len({int(r["id"]) for r in rows} | buffered_ids)
 
     def count_topics_in_category(self, category_id: int) -> int:
-        rows = self.query("SELECT COUNT(*) AS n FROM topics WHERE category_id=?", [category_id])
-        return int(rows[0]["n"]) if rows else 0
+        buffered_ids = {int(t["id"]) for t in self.buffered_rows("topics")
+                        if int(t.get("category_id") or 0) == category_id}
+        if not buffered_ids:
+            rows = self.query(
+                "SELECT COUNT(*) AS n FROM topics WHERE category_id=?",
+                [category_id])
+            return int(rows[0]["n"]) if rows else 0
+        rows = self.query(
+            "SELECT id FROM topics WHERE category_id=?", [category_id])
+        return len({int(r["id"]) for r in rows} | buffered_ids)
 
     def stats(self) -> dict:
         # ONE query / ONE Turso round-trip. This used to be 7 sequential

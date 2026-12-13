@@ -39,6 +39,15 @@ python3 scraper.py stats
   network/parse/write latency so the allowed rate is actually saturated.
   Exponential backoff on 429/5xx honouring `Retry-After` (a 429 pauses
   every worker), identifying User-Agent.
+- **Batched Turso writes:** scraped posts/topics/categories (and
+  scrape checkpoints) buffer in memory — deduped by ID — and flush to
+  Turso in one batch every `DB_FLUSH_SECONDS` (default **60s**), not
+  page by page. Early flush on RAM caps (`DB_BUFFER_MAX_ROWS` /
+  `DB_BUFFER_MAX_BYTES`), pause, shutdown, run end, or the admin
+  **Flush now** button; admin shows buffered counts, last/next flush.
+  The latest-posts cache and read APIs merge buffered rows, so the UI
+  sees new posts immediately — only durability lags up to a minute,
+  and checkpoints never persist ahead of the rows they cover.
 - **Concurrent Turso writes:** parsed pages flow through a bounded queue
   (`SCRAPE_QUEUE_SIZE`, default 32 — full queue blocks fetchers, so RAM
   stays bounded) to `WRITE_CONCURRENCY` writer threads (default 4) issuing
@@ -183,7 +192,7 @@ Never commit the token. `.env.example` lists every variable.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=5`, `SCRAPE_WORKERS=4` (0.1 CPU free tier), `WRITE_CONCURRENCY=4`
+   - `SCRAPE_RPS=5`, `SCRAPE_WORKERS=4` (0.1 CPU free tier), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -201,6 +210,7 @@ See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CACHE_SIZE` (max 10000),
 `CACHE_BODY_CHARS`, `SCRAPE_RPS` (max 10, total across workers),
 `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`, `WRITE_BATCH_ROWS`,
+`DB_FLUSH_SECONDS`, `DB_BUFFER_MAX_ROWS`, `DB_BUFFER_MAX_BYTES`,
 `SCRAPE_QUEUE_SIZE`, `SCRAPE_ON_START`,
 `SCRAPE_INTERVAL_MINUTES`, `SCRAPE_MODE`, `SCRAPE_LIFECYCLE`,
 `REINDEX_INTERVAL_MINUTES`, `REINDEX_TOPICS_PER_CATEGORY`,

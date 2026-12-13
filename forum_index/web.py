@@ -142,7 +142,7 @@ class App:
         if self.current_scraper is not None:
             self.current_scraper.fetcher.limiter.set_rps(self.rps)
         try:
-            self.db.set_state("admin_rps", str(self.rps))
+            self.db.set_state("admin_rps", str(self.rps), immediate=True)
         except Exception:
             pass
         return self.rps_status()
@@ -157,6 +157,14 @@ class App:
             "rps_measured_60s": limiter.measured_rps(60.0) if limiter else 0.0,
             "rps_total_requests": limiter.total_grants if limiter else 0,
         }
+
+    def flush_buffer(self, reason: str = "admin") -> dict:
+        """Flush buffered scraped rows to Turso/SQLite now (admin
+        button / pause / shutdown). Stats caches invalidate so admin
+        and public counts reflect the flushed rows immediately."""
+        stats = self.db.flush_buffer(reason=reason)
+        self._invalidate_caches()
+        return stats
 
     def refresh_cache(self) -> int:
         posts = self.db.latest_posts(limit=self.cache.capacity)
@@ -235,6 +243,12 @@ class App:
                 scraper.run_sample()
             else:
                 scraper.run_latest()
+            # End of a scrape phase (incl. pause): persist everything
+            # buffered so far instead of waiting for the 60s timer.
+            try:
+                self.db.flush_buffer(reason="phase-end")
+            except Exception as exc:
+                print(f"db buffer flush at phase end failed: {exc}")
             self.refresh_cache()
             self._invalidate_caches()
             return True
@@ -275,7 +289,7 @@ class App:
         was = self.lifecycle["running"]
         self._watchdog_stop.set()
         self._lifecycle_stop.set()
-        self.pause_scrape()
+        self.pause_scrape()  # also flushes the write buffer
         self.lifecycle["running"] = False
         self._set_phase("stopped", next_run_at="")
         return was
@@ -341,10 +355,17 @@ class App:
         return True
 
     def pause_scrape(self) -> bool:
+        paused = False
         if self.current_scraper is not None:
             self.current_scraper.stop()
-            return True
-        return False
+            paused = True
+        # Pause means persist now, not at the next 60s timer. Rows
+        # still in flight land in the buffer and flush at phase end.
+        try:
+            self.flush_buffer(reason="pause")
+        except Exception as exc:
+            print(f"db buffer flush on pause failed: {exc}")
+        return paused
 
     @property
     def scraping(self) -> bool:
@@ -403,6 +424,7 @@ class App:
                           "progress": self._lifecycle_progress(stats)},
             "reindex_interval_minutes": getattr(
                 CONFIG, "reindex_interval_minutes", 30),
+            "db_buffer": self.db.buffer_stats(),
         })
         try:
             runs, state = self.db.query_many([
@@ -412,6 +434,8 @@ class App:
             ])
             stats["recent_runs"] = runs
             stats["state"] = {r["key"]: r["value"] for r in state}
+            # Buffered checkpoints overlay persisted state.
+            stats["state"].update(self.db.buffered_states())
         except Exception:
             stats["recent_runs"] = []
             stats["state"] = {}
@@ -532,8 +556,12 @@ def make_handler(app: App):
             path, query = parsed.path.rstrip("/") or "/", parse_qs(parsed.query)
             try:
                 if path == "/health":
-                    return self.send_json({"ok": True, "cached_posts": len(app.cache),
-                                           "backend": app.db.backend})
+                    buffer = app.db.buffer_stats()
+                    return self.send_json({
+                        "ok": True, "cached_posts": len(app.cache),
+                        "backend": app.db.backend,
+                        "buffered_total": buffer["buffered_total"],
+                        "last_flush_at": buffer["last_flush_at"]})
                 if path == "/api/admin/stats":
                     if not self.is_admin():
                         return self.send_json({"error": "unauthorised"}, status=401)
@@ -544,6 +572,7 @@ def make_handler(app: App):
                         k: app.lifecycle.get(k) for k in
                         ("running", "phase", "next_run_at", "cycles")}
                     stats["cached_posts"] = len(app.cache)
+                    stats["db_buffer"] = app.db.buffer_stats()
                     stats["cache_capacity"] = app.cache.capacity
                     stats["cache_approx_bytes"] = app.cache.approx_bytes()
                     return self.send_json(stats)
@@ -715,8 +744,21 @@ def make_handler(app: App):
                             {"stopped": app.stop_lifecycle(),
                              "lifecycle": dict(app.lifecycle)})
                     if action == "pause":
-                        return self.send_json({"paused": app.pause_scrape()})
+                        paused = app.pause_scrape()
+                        return self.send_json(
+                            {"paused": paused,
+                             "db_buffer": app.db.buffer_stats()})
                     return self.send_json({"error": "unknown action"}, status=400)
+                if path == "/api/admin/flush":
+                    try:
+                        return self.send_json(
+                            {"flushed": True,
+                             "db_buffer": app.flush_buffer("admin")})
+                    except Exception as exc:
+                        return self.send_json(
+                            {"flushed": False, "error": str(exc),
+                             "db_buffer": app.db.buffer_stats()},
+                            status=502)
                 if path == "/api/admin/cache/refresh":
                     return self.send_json({"cached_posts": app.refresh_cache()})
                 return self.send_json({"error": "not found"}, status=404)

@@ -16,6 +16,7 @@ from forum_index.scraper import RateLimiter, Scraper, WritePipeline
 
 def sqlite_db(tmp):
     config = Config()
+    config.db_flush_seconds = 0  # immediate writes in these tests
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -78,6 +79,7 @@ class RateLimiterTests(unittest.TestCase):
 class TursoWriteTests(unittest.TestCase):
     def turso_db(self, write_concurrency=4):
         config = Config()
+        config.db_flush_seconds = 0  # immediate writes in these tests
         config.turso_url = "turso://example.aws-eu-central-1.turso.io"
         config.turso_token = "test-token"
         config.write_concurrency = write_concurrency
