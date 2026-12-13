@@ -1237,11 +1237,28 @@ class Scraper:
 
                     cursors = self.db.get_states(
                         [f"topic_page:{t['id']}" for t in topics])
+                    # Skip topics already fully indexed even if their
+                    # cursor was lost (restart before checkpoints
+                    # persisted): re-scraping them re-upserts only
+                    # duplicates and the posts count stays frozen
+                    # for the whole redo. New replies after this
+                    # list fetch are caught by reindex/latest.
+                    try:
+                        indexed = self.db.topic_post_counts(
+                            [t["id"] for t in topics])
+                    except Exception:
+                        indexed = {}
                     states = []
                     for topic in topics:
                         raw_cursor = cursors.get(
                             f"topic_page:{topic['id']}", "1")
                         if raw_cursor == "done":
+                            continue
+                        expected = int(topic.get("replies", 0)) + 1
+                        if expected > 1 and indexed.get(
+                                topic["id"], 0) >= expected:
+                            self.db.set_state(
+                                f"topic_page:{topic['id']}", "done")
                             continue
                         try:
                             start = max(1, int(raw_cursor or 1))

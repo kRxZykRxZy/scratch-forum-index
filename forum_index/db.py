@@ -468,6 +468,18 @@ class Database:
         self._buf_states: dict[str, str] = {}
         self._buf_sizes: dict[str, dict[Any, int]] = {
             "categories": {}, "topics": {}, "posts": {}, "states": {}}
+        # Monotonic sequence per buffered row/state. A checkpoint
+        # state may persist in a flush slice once every row buffered
+        # BEFORE it has committed (its seq is below the oldest
+        # remaining row seq) -- previously states only rode along
+        # when the buffer fully emptied, so under a permanent
+        # backlog (flush slower than scrape) cursors NEVER persisted
+        # and every restart re-scraped from page 1, re-upserting
+        # duplicates while the posts count looked frozen.
+        self._buffer_seq = 0
+        self._buf_seqs: dict[str, dict[Any, int]] = {
+            "categories": {}, "topics": {}, "posts": {}}
+        self._buf_state_seqs: dict[str, int] = {}
         self._buffer_bytes = 0
         self._flushing = False
         self._flush_count = 0
@@ -1037,6 +1049,8 @@ class Database:
                 buffer[key] = row
                 sizes[key] = self._row_bytes(row)
                 self._buffer_bytes += sizes[key]
+                self._buffer_seq += 1
+                self._buf_seqs[table][key] = self._buffer_seq
             buffered = self._buffered_count_locked()
             over_cap = (buffered >= self.buffer_max_rows
                         or self._buffer_bytes >= self.buffer_max_bytes)
@@ -1069,6 +1083,8 @@ class Database:
                 sizes[key] = len(key.encode()) + len(
                     str(value).encode()) + 64
                 self._buffer_bytes += sizes[key]
+                self._buffer_seq += 1
+                self._buf_state_seqs[key] = self._buffer_seq
 
     def flush_buffer(self, reason: str = "manual",
                      max_rows: int | None = None,
@@ -1166,20 +1182,34 @@ class Database:
                 for key in keys:
                     snapshot[table][key] = buffer.pop(key)
                     self._buffer_bytes -= sizes.pop(key, 0)
-            remaining_rows = (len(self._buf_categories)
-                              + len(self._buf_topics)
-                              + len(self._buf_posts))
+                    self._buf_seqs[table].pop(key, None)
+            # Checkpoints whose covered rows are all committed or in
+            # this slice ride along even with a backlog remaining:
+            # a state is safe when its seq is below the oldest row
+            # still buffered. (States are only written if the slice
+            # commits without failures -- see held_states below.)
+            # Previously states waited for a fully empty buffer,
+            # which never happens when flush is slower than scrape,
+            # so cursors never persisted and restarts re-scraped
+            # already-indexed posts as duplicates.
+            remaining_seqs = [
+                seq for table in ("categories", "topics", "posts")
+                for seq in self._buf_seqs[table].values()]
+            oldest_remaining = (min(remaining_seqs)
+                                if remaining_seqs else None)
             states: dict[str, str] = {}
-            if remaining_rows == 0:
-                # Slice covers every buffered row: checkpoints may
-                # ride along (up to the remaining slice budget).
-                keys = list(self._buf_states)
-                if budget is not None:
-                    keys = keys[:budget]
-                for key in keys:
-                    states[key] = self._buf_states.pop(key)
-                    self._buffer_bytes -= self._buf_sizes[
-                        "states"].pop(key, 0)
+            state_seqs: dict[str, int] = {}
+            for key in list(self._buf_states):
+                seq = self._buf_state_seqs.get(key, 0)
+                if oldest_remaining is not None \
+                        and seq >= oldest_remaining:
+                    continue
+                if len(states) >= 1000:
+                    break
+                states[key] = self._buf_states.pop(key)
+                state_seqs[key] = self._buf_state_seqs.pop(key, seq)
+                self._buffer_bytes -= self._buf_sizes[
+                    "states"].pop(key, 0)
             self._flushing = True
         attempted = (sum(len(snap) for snap in snapshot.values())
                      + len(states))
@@ -1249,6 +1279,8 @@ class Database:
                                 str(snap[key]).encode()) + 64
                             self._buf_sizes["states"][key] = size
                             self._buffer_bytes += size
+                            self._buf_state_seqs[key] = \
+                                state_seqs.get(key, 0)
                     continue
                 buffer = self._buffer_table(table)
                 sizes = self._buf_sizes[table]
@@ -1257,6 +1289,9 @@ class Database:
                         buffer[key] = snap[key]
                         sizes[key] = self._row_bytes(snap[key])
                         self._buffer_bytes += sizes[key]
+                        # Seq 0: oldest possible, so no checkpoint
+                        # persists ahead of this uncommitted row.
+                        self._buf_seqs[table][key] = 0
             for key, value in held_states.items():
                 if key not in self._buf_states:
                     self._buf_states[key] = value
@@ -1264,6 +1299,7 @@ class Database:
                         str(value).encode()) + 64
                     self._buf_sizes["states"][key] = size
                     self._buffer_bytes += size
+                    self._buf_state_seqs[key] = state_seqs.get(key, 0)
             self._flushing = False
             self._flush_progress.update({
                 "active": False,
@@ -1661,7 +1697,7 @@ class Database:
     # -- multi-row upserts ------------------------------------------------
     def _upsert_rows(self, table: str, columns: Sequence[str],
                      rows: Sequence[Sequence[Any]], conflict: str,
-                     progress=None) -> int:
+                     progress=None, conflict_where: str = "") -> int:
         """INSERT many rows per statement, deduped by primary key (id).
 
         Dedupe matters: SQLite/libSQL rejects a multi-row
@@ -1682,7 +1718,9 @@ class Database:
             chunk = unique[i:i + self.write_batch_rows]
             sql = (f"INSERT INTO {table} ({cols}) VALUES "
                    + ",".join(one for _ in chunk)
-                   + f" ON CONFLICT(id) DO UPDATE SET {conflict}")
+                   + f" ON CONFLICT(id) DO UPDATE SET {conflict}"
+                   + (f" WHERE {conflict_where}"
+                      if conflict_where else ""))
             args: list[Any] = []
             for row in chunk:
                 args.extend(row)
@@ -1907,7 +1945,15 @@ class Database:
                created_at=CASE WHEN excluded.created_at<>''
                  THEN excluded.created_at ELSE posts.created_at END,
                edited_at=excluded.edited_at, position=excluded.position,
-               scraped_at=excluded.scraped_at""", progress=progress)
+               scraped_at=excluded.scraped_at""", progress=progress,
+            # Re-scraped duplicates are a cheap no-op on Turso
+            # instead of a full row+index rewrite; only fill missing
+            # fields (e.g. BBCode backfill) or apply real edits.
+            conflict_where="""posts.body_bbcode='' OR posts.body_text=''
+               OR posts.author='' OR posts.created_at=''
+               OR excluded.body_text<>posts.body_text
+               OR excluded.body_bbcode<>posts.body_bbcode
+               OR excluded.edited_at<>posts.edited_at""")
 
     # -- scrape state (resumable cursors) -------------------------------
     def get_state(self, key: str, default: str = "") -> str:
@@ -1928,6 +1974,7 @@ class Database:
             with self._buffer_lock:
                 self._buffer_bytes -= self._buf_sizes["states"].pop(key, 0)
                 self._buf_states.pop(key, None)
+                self._buf_state_seqs.pop(key, None)
             self._write_states({key: value})
             return
         self._buffer_add_states({key: value})
@@ -1992,6 +2039,39 @@ class Database:
                 topic_id = int(post.get("topic_id") or 0)
                 if topic_id in wanted:
                     out.add(topic_id)
+        return out
+
+    def topic_post_counts(self, topic_ids: Sequence[int]) -> dict[int, int]:
+        """Indexed post count per topic (DB + buffer, bulk queries).
+
+        Backfill uses this to skip topics already fully indexed when
+        cursors were lost (restart before checkpoints persisted):
+        re-scraping them only re-upserts duplicates and the posts
+        count looks frozen for as long as the redo takes."""
+        out: dict[int, int] = {}
+        ids = list(dict.fromkeys(int(t) for t in topic_ids))
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            marks = ",".join("?" * len(chunk))
+            for row in self.query(
+                    f"SELECT topic_id, COUNT(*) AS n FROM posts "
+                    f"WHERE topic_id IN ({marks}) GROUP BY topic_id",
+                    chunk):
+                out[int(row["topic_id"])] = int(row["n"])
+        wanted = set(ids)
+        with self._buffer_lock:
+            # Buffered posts may duplicate DB rows; count distinct
+            # buffered IDs per topic as an upper bound only when the
+            # topic has no DB rows yet (exactness matters for the
+            # fully-indexed skip, which must never skip missing
+            # posts -- overcounting buffered duplicates could).
+            per_topic: dict[int, set] = {}
+            for post_id, post in self._buf_posts.items():
+                topic_id = int(post.get("topic_id") or 0)
+                if topic_id in wanted and topic_id not in out:
+                    per_topic.setdefault(topic_id, set()).add(post_id)
+            for topic_id, post_ids in per_topic.items():
+                out[topic_id] = len(post_ids)
         return out
 
     def record_run(self, mode: str, started: str, pages: int, topics: int,
