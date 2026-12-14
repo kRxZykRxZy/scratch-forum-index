@@ -1300,7 +1300,7 @@ static Response b2_request_once(const std::string& method,
 // retried: it will not fix itself.
 static Response b2_request(const std::string& method,
                            const std::string& key,
-                           const std::string* payload = nullptr) {
+                           const std::string* payload) {
     long attempts = std::max(1L, std::min(8L, CFG.b2_retries));
     Response r;
     for (long attempt = 1; attempt <= attempts; ++attempt) {
