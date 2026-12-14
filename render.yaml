@@ -70,9 +70,9 @@ services:
       - key: JSONPAD_TOKEN
         sync: false  # api.jsonpad.io x-api-token (secret; set in dashboard)
       - key: JSONPAD_LIST
-        value: "posts-counter"
+        value: "b3ddd329-c492-4f56-8fa7-ee58bb30f820"
       - key: JSONPAD_ITEM
-        value: "posts-counter"
+        value: "4c528d19-5698-4dd4-b4ff-5a04c0727d0c"
       - key: JSONPAD_SYNC_SECONDS
         value: "120"  # update counter JSON every 2 min (720/day, mind plan limits); Turso authoritative
       - key: CACHE_MB

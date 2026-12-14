@@ -257,9 +257,9 @@ class Config:
     jsonpad_token: str = os.environ.get(
         "JSONPAD_TOKEN", "").strip()
     jsonpad_list: str = os.environ.get(
-        "JSONPAD_LIST", "posts-counter").strip()
+        "JSONPAD_LIST", "b3ddd329-c492-4f56-8fa7-ee58bb30f820").strip()
     jsonpad_item: str = os.environ.get(
-        "JSONPAD_ITEM", "posts-counter").strip()
+        "JSONPAD_ITEM", "4c528d19-5698-4dd4-b4ff-5a04c0727d0c").strip()
     jsonpad_sync_seconds: float = max(
         10.0, min(_float("JSONPAD_SYNC_SECONDS", 120.0), 86400.0))
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")

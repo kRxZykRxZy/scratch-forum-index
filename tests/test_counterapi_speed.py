@@ -129,11 +129,11 @@ class JsonPadTests(unittest.TestCase):
                 db.close()
 
     def test_defaults(self):
-        self.assertEqual(CONFIG.jsonpad_list, "posts-counter")
-        self.assertEqual(CONFIG.jsonpad_item, "posts-counter")
+        self.assertEqual(CONFIG.jsonpad_list, "b3ddd329-c492-4f56-8fa7-ee58bb30f820")
+        self.assertEqual(CONFIG.jsonpad_item, "4c528d19-5698-4dd4-b4ff-5a04c0727d0c")
         self.assertEqual(CONFIG.jsonpad_sync_seconds, 120.0)
         with open(os.path.join(ROOT, ".env.example")) as fh:
-            self.assertIn("JSONPAD_LIST=posts-counter", fh.read())
+            self.assertIn("JSONPAD_LIST=b3ddd329-c492-4f56-8fa7-ee58bb30f820", fh.read())
         with open(os.path.join(ROOT, "render.yaml")) as fh:
             self.assertIn("key: JSONPAD_TOKEN", fh.read())
 
