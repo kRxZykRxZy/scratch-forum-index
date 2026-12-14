@@ -292,6 +292,50 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(len(pool), 4)
         self.assertTrue(all(x["kind"] == "public-prefix"
                             for x in pool.stats()))
+    def test_cors_lol_api_key_env_header_and_masking(self):
+        import os
+        from unittest import mock
+        from scraper import CORS_LOL_TEMPLATE, ProxyPool
+        # Key alone opts cors.lol in; other public proxies stay off.
+        pool = ProxyPool([], public=False, cors_lol_api_key="clol_live_test")
+        self.assertEqual(len(pool), 1)
+        self.assertEqual(pool.next(), CORS_LOL_TEMPLATE)
+        self.assertNotIn("clol_live_test", json.dumps(pool.stats()))
+        with mock.patch.dict(os.environ,
+                             {"CORS_LOL_API_KEY": " clol_live_test "}):
+            cfg = Config.from_env()
+        self.assertEqual(cfg.cors_lol_api_key, "clol_live_test")
+        self.assertTrue(cfg.public()["cors_lol_api_key_set"])
+        self.assertNotIn("clol_live_test", json.dumps(cfg.public()))
+        # Header sent to cors.lol only, never in the URL.
+        seen = {}
+        class Resp:
+            headers = {}
+            def read(self): return b"<html>ok</html>"
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        class Opener:
+            def open(self, req, timeout=None):
+                seen["url"] = req.full_url
+                seen["key"] = req.get_header("X-api-key")
+                return Resp()
+        cfg = Config(db_root="db", cors_lol_api_key="clol_live_test")
+        scraper = Scraper(cfg)
+        with mock.patch("urllib.request.build_opener",
+                        return_value=Opener()):
+            html = scraper._fetch_via_proxy(
+                "https://scratch.mit.edu/discuss/", CORS_LOL_TEMPLATE)
+        self.assertIn("ok", html)
+        self.assertEqual(seen["key"], "clol_live_test")
+        self.assertNotIn("clol_live_test", seen["url"])
+        # UI update: blank keeps key, null clears it, snapshot hides it.
+        scraper.update_config({"cors_lol_api_key": ""})
+        self.assertEqual(scraper.config.cors_lol_api_key, "clol_live_test")
+        self.assertNotIn("clol_live_test",
+                         json.dumps(scraper.snapshot()))
+        scraper.update_config({"cors_lol_api_key": None})
+        self.assertEqual(scraper.config.cors_lol_api_key, "")
+        self.assertEqual(len(scraper.proxies), 0)
     def test_fetch_rotates_past_bad_proxy(self):
         # Two dead proxies + direct fallback: fetch still succeeds via
         # a local server standing in for Scratch, proxies cooled down.
@@ -397,3 +441,18 @@ class SqliteColabTests(unittest.TestCase):
         self.assertEqual(c.db_root, COLAB_DRIVE_ROOT)
         self.assertEqual(c.auto_flush_seconds, 300.0)
         self.assertEqual(c.cache_mb, 1024.0)
+    def test_drive_safe_no_wal_no_mmap(self):
+        # Drive FUSE mount: WAL/mmap unsafe, must use rollback journal.
+        with tempfile.TemporaryDirectory() as d:
+            s = SqliteStore(d, drive_safe=True)
+            s.write_posts(7, [{"id": 1, "topic_id": 42, "category_id": 7,
+                               "author": "a", "body_text": "x",
+                               "body_bbcode": "x", "position": 1}])
+            conn, _ = s._conn(7)
+            self.assertEqual(conn.execute(
+                "PRAGMA journal_mode").fetchone()[0], "truncate")
+            self.assertEqual(conn.execute(
+                "PRAGMA mmap_size").fetchone()[0], 0)
+            s.checkpoint()  # must not error without WAL
+            self.assertEqual(s.count_all()["posts"], 1)
+            self.assertFalse((Path(d) / "7.db-wal").exists())

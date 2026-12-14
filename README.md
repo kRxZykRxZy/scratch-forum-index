@@ -41,6 +41,13 @@ run and counter.txt may overcount until "Count posts in DB" repairs it.
 Proxies rotate per request with per-proxy health/backoff; direct is
 fallback. `PROXY_URLS=http://host1:port;http://host2:port`, UI box, or
 `--proxies`. Public keyless proxies opt-in only (`PUBLIC_PROXIES=1`).
+**cors.lol needs an API key:** set `CORS_LOL_API_KEY=clol_live_…`
+(env / Docker / Colab secret) or paste it into the UI password field.
+That alone adds `api.cors.lol` to the rotation (other public proxies
+stay off), sent as the `X-API-Key` header per cors.lol docs. The key
+is never echoed in the UI/logs/stats — only "key set" is shown. Never
+commit it. Free tier is ~30 req/min / 1,000 req/day, so it is a
+fallback in the rotation, not a primary route at high req/s.
 
 ## Run (Windows)
 

@@ -518,10 +518,15 @@ class SqliteStore:
 
     COUNTER_FLUSH_SECONDS = 0.1
 
-    def __init__(self, root, fsync=False, fts=True):
+    def __init__(self, root, fsync=False, fts=True, drive_safe=None):
         self.root = Path(root)
         self.fsync = fsync
         self.fts = fts
+        # Google Drive (Colab mount) is FUSE: WAL needs shared-memory
+        # mmap and mmap_size can SIGBUS there. Use a rollback journal,
+        # no mmap, full sync when the DBs live on Drive.
+        self.drive_safe = (str(self.root).startswith("/content/drive")
+                           if drive_safe is None else drive_safe)
         self._conns = {}
         self._locks = {}
         self._guard = threading.Lock()
@@ -544,12 +549,17 @@ class SqliteStore:
                 conn = sqlite3.connect(str(self.db_path(cid)),
                                        check_same_thread=False,
                                        timeout=60)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=%s" %
-                             ("FULL" if self.fsync else "NORMAL"))
+                if self.drive_safe:
+                    conn.execute("PRAGMA journal_mode=TRUNCATE")
+                    conn.execute("PRAGMA synchronous=FULL")
+                    conn.execute("PRAGMA mmap_size=0")
+                else:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=%s" %
+                                 ("FULL" if self.fsync else "NORMAL"))
+                    conn.execute("PRAGMA mmap_size=268435456")
                 conn.execute("PRAGMA temp_store=MEMORY")
                 conn.execute("PRAGMA cache_size=-65536")
-                conn.execute("PRAGMA mmap_size=268435456")
                 conn.executescript(SCHEMA)
                 if self.fts:
                     try:
@@ -1094,10 +1104,11 @@ class RamCache:
 # ------------------------------------------------------------------ proxies
 # Keyless public URL-prefix proxies (opt-in only: they are unreliable
 # and have returned 401/521 under load before).
+CORS_LOL_TEMPLATE = "https://api.cors.lol/?url={url}"
 PUBLIC_PROXY_TEMPLATES = [
     "https://api.allorigins.win/raw?url={url}",
     "https://api.codetabs.com/v1/proxy/?quest={url}",
-    "https://api.cors.lol/?url={url}",
+    CORS_LOL_TEMPLATE,
     "https://proxy.cors.dev/{url}",
 ]
 
@@ -1122,16 +1133,20 @@ class ProxyPool:
     caller falls back to a direct request.
     """
 
-    def __init__(self, proxies=(), public=False):
+    def __init__(self, proxies=(), public=False, cors_lol_api_key=""):
         self._lock = threading.Lock()
         self._i = 0
-        self.set(proxies, public)
+        self.set(proxies, public, cors_lol_api_key)
 
-    def set(self, proxies=(), public=False):
+    def set(self, proxies=(), public=False, cors_lol_api_key=""):
         entries = [str(p).strip() for p in (proxies or []) if str(p).strip()]
         if public:
             entries += [t for t in PUBLIC_PROXY_TEMPLATES
                         if t not in entries]
+        elif cors_lol_api_key and CORS_LOL_TEMPLATE not in entries:
+            # A configured key opts cors.lol in on its own, without
+            # enabling the other (keyless, unreliable) public proxies.
+            entries.append(CORS_LOL_TEMPLATE)
         with self._lock:
             old = {e["proxy"]: e for e in getattr(self, "_entries", [])}
             self._entries = [old.get(p) or {
@@ -1214,6 +1229,7 @@ class Config:
     fsync: bool = False
     proxies: list = field(default_factory=list)
     public_proxies: bool = False    # keyless public proxies, opt-in
+    cors_lol_api_key: str = ""      # CORS_LOL_API_KEY env / UI, never echoed
     cache_mb: float = 5120.0        # RAM cache total: 5GB
     cache_flush_mb: float = 5120.0  # flush ONLY at 5GB / manual button
     fts: bool = True
@@ -1235,6 +1251,7 @@ class Config:
         c.proxies = [p.strip() for p in re.split(r"[;,\n]+", proxies) if p.strip()]
         c.public_proxies = os.environ.get(
             "PUBLIC_PROXIES", "").lower() in ("1", "true", "yes", "on")
+        c.cors_lol_api_key = os.environ.get("CORS_LOL_API_KEY", "").strip()
         c.cache_mb = float(os.environ.get(
             "CACHE_MB", os.environ.get("RAM_CACHE_MB", c.cache_mb)))
         c.cache_flush_mb = float(os.environ.get(
@@ -1277,6 +1294,7 @@ class Config:
                 "timeout": self.timeout, "retries": self.retries,
                 "fsync": self.fsync, "proxy_count": len(self.proxies),
                 "public_proxies": self.public_proxies,
+                "cors_lol_api_key_set": bool(self.cors_lol_api_key),
                 "cache_mb": self.cache_mb,
                 "cache_flush_mb": self.cache_flush_mb, "fts": self.fts, "colab": self.colab, "auto_flush_seconds": self.auto_flush_seconds}
 
@@ -1402,7 +1420,8 @@ class Scraper:
         self._thread = None
         self._lock = threading.Lock()
         self.proxies = ProxyPool(self.config.proxies,
-                                 self.config.public_proxies)
+                                 self.config.public_proxies,
+                                 self.config.cors_lol_api_key)
         self._fetch_local = threading.local()
         self.logs = deque(maxlen=200)
         self.errors = deque(maxlen=50)
@@ -1484,6 +1503,10 @@ class Scraper:
         from urllib.parse import quote
         headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip",
                    "Accept": "text/html,application/xhtml+xml"}
+        if proxy == CORS_LOL_TEMPLATE and self.config.cors_lol_api_key:
+            # cors.lol docs: X-API-Key header (recommended over ?key=,
+            # which would leak the key into URLs/logs).
+            headers["X-API-Key"] = self.config.cors_lol_api_key
         if "{url}" in proxy:            # public URL-prefix proxy
             target = proxy.replace("{url}", quote(url, safe=""))
             opener = urllib.request.build_opener()
@@ -1688,7 +1711,8 @@ class Scraper:
         self.store = SqliteStore(cfg.db_root, cfg.fsync, cfg.fts)
         self.cache.store = self.store
         self.cache.set_limits(cfg.cache_cap_bytes, cfg.cache_flush_bytes)
-        self.proxies.set(cfg.proxies, cfg.public_proxies)
+        self.proxies.set(cfg.proxies, cfg.public_proxies,
+                         cfg.cors_lol_api_key)
         with self._lock:
             self.stats.update(running=True, phase="categories",
                               started_at=datetime.now().isoformat(),
@@ -1709,7 +1733,10 @@ class Scraper:
             self.log(f"RAM cache {cfg.cache_mb:.0f} MB total, flush to "
                      f"disk at {cfg.cache_flush_mb:.0f} MB / manual / stop; "
                      f"{len(self.proxies)} proxies in rotation"
-                     + (" (incl. public)" if cfg.public_proxies else ""))
+                     + (" (incl. public)" if cfg.public_proxies else "")
+                     + (" (incl. cors.lol, key set)"
+                        if cfg.cors_lol_api_key and not cfg.public_proxies
+                        else ""))
             html = self.fetch(f"{BASE}/discuss/")
             cats = parse_categories(html) if html else []
             if cfg.categories:
@@ -1892,8 +1919,18 @@ class Scraper:
             cfg.proxies = [str(p).strip() for p in raw if str(p).strip()]
         if "public_proxies" in data:
             cfg.public_proxies = bool(data["public_proxies"])
-        if "proxies" in data or "public_proxies" in data:
-            self.proxies.set(cfg.proxies, cfg.public_proxies)   # live
+        if "cors_lol_api_key" in data:
+            # Blank keeps the existing key (UI never shows it back, so
+            # Apply must not wipe it); send null/false to clear it.
+            value = data["cors_lol_api_key"]
+            if value is None or value is False:
+                cfg.cors_lol_api_key = ""
+            elif str(value).strip():
+                cfg.cors_lol_api_key = str(value).strip()
+        if any(k in data for k in
+               ("proxies", "public_proxies", "cors_lol_api_key")):
+            self.proxies.set(cfg.proxies, cfg.public_proxies,
+                             cfg.cors_lol_api_key)   # live
         if "cache_mb" in data:
             cfg.cache_mb = max(0.001, min(65536.0, float(data["cache_mb"])))
         if "cache_flush_mb" in data:

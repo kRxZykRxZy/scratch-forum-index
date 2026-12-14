@@ -76,13 +76,15 @@ Legacy JSONL folders auto-migrate into SQLite on start.</div>
 <label>Proxies (one per line, rotation)<textarea id="proxies" rows="3"
 placeholder="http://host:port"></textarea></label>
 <label>Public proxies<input id="public_proxies" type="checkbox"></label>
+<label>cors.lol API key<input id="cors_lol_api_key" type="password"
+autocomplete="off" placeholder="clol_live_… (blank = keep)"></label>
 <button id="apply">Apply</button>
 <button class="ghost" id="count">Count posts in DB + migrate legacy</button>
 </div><div class="sub">Req/s, cache size, flush threshold and proxies apply
 instantly (rotation with per-proxy cooldown; direct is fallback when all
 proxies cool down). Workers / DB root / mode / categories apply on next
 Start. Proxy credentials are never shown back. Public proxies are keyless
-and unreliable — off unless ticked.</div>
+and unreliable — off unless ticked. Setting a cors.lol API key (or CORS_LOL_API_KEY env) adds cors.lol to the rotation on its own, sent as the X-API-Key header; the key is never shown back.</div>
 </section>
 <section class="card"><h2>RAM cache</h2>
 <div class="bar"><i id="cachebar"></i></div><div class="sub" id="cachetext"></div>
@@ -113,6 +115,7 @@ queue_size:+$('queue').value,mode:$('mode').value,
 categories:$('categories').value,max_topics:+$('max_topics').value,
 db_root:$('db_root').value,proxies:$('proxies').value,
 public_proxies:$('public_proxies').checked,
+cors_lol_api_key:$('cors_lol_api_key').value,
 cache_mb:+$('cache_mb').value,cache_flush_mb:+$('cache_flush_mb').value});
 let filled=false;
 function card(t,v,s){return `<div class="card"><h2>${t}</h2>
@@ -135,7 +138,8 @@ $('workers').value=s.config.workers;$('cpu').value=Math.round(s.config.cpu_fract
 $('categories').value=(s.config.categories||[]).join(',');
 $('max_topics').value=s.config.max_topics;$('db_root').value=s.config.db_root;
 $('cache_mb').value=s.config.cache_mb;$('cache_flush_mb').value=s.config.cache_flush_mb;
-$('public_proxies').checked=!!s.config.public_proxies}
+$('public_proxies').checked=!!s.config.public_proxies;
+$('cors_lol_api_key').placeholder=s.config.cors_lol_api_key_set?'key set (hidden) — blank = keep':'clol_live_…'}
 hist.push([s.posts_per_second,s.measured_rps]);if(hist.length>120)hist.shift();
 draw();
 const disk=s.disk_count?fmt(s.disk_count.posts)+' posts in SQLite':'not counted';
