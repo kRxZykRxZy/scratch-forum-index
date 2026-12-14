@@ -134,6 +134,32 @@ static std::string url_encode(const std::string& s) {
     return o;
 }
 
+// B2_ENDPOINT is often pasted without a scheme (just
+// "s3.us-east-005.backblazeb2.com"), with a trailing slash, or with the
+// bucket path appended. Normalize all of those to https://<host> so the
+// SigV4 host header and the request URL always agree.
+static std::string normalize_b2_endpoint(std::string e) {
+    e = trim(e);
+    while (e.size() >= 2 &&
+           ((e.front() == '"' && e.back() == '"') ||
+            (e.front() == '\'' && e.back() == '\'')))
+        e = trim(e.substr(1, e.size() - 2));
+    size_t scheme = e.find("://");
+    if (scheme != std::string::npos) e = e.substr(scheme + 3);
+    size_t slash = e.find('/');
+    if (slash != std::string::npos) e = e.substr(0, slash);  // drop path
+    e = trim(e);
+    while (!e.empty() && (e.back() == '/' || e.back() == '.')) e.pop_back();
+    if (e.empty()) e = "s3.us-east-005.backblazeb2.com";
+    return "https://" + e;
+}
+static std::string normalize_b2_bucket(std::string b) {
+    b = trim(b);
+    while (!b.empty() && b.front() == '/') b.erase(b.begin());
+    while (!b.empty() && b.back() == '/') b.pop_back();
+    return b.empty() ? "scratch-indexer" : b;
+}
+
 // ------------------------------------------------------------------ config
 struct Config {
     int port = (int)envl("PORT", 10000);
@@ -141,10 +167,12 @@ struct Config {
     long rps = envl("SCRAPE_RPS", 100);
     int workers = (int)envl("WORKERS", 48);
     long b2_sync_seconds = envl("B2_SYNC_SECONDS", 60);
-    std::string b2_bucket = envs("B2_BUCKET", "scratch-indexer");
-    std::string b2_endpoint =
-        envs("B2_ENDPOINT", "https://s3.us-east-005.backblazeb2.com");
-    std::string b2_region = envs("B2_REGION", "us-east-005");
+    std::string b2_bucket =
+        normalize_b2_bucket(envs("B2_BUCKET", "scratch-indexer"));
+    std::string b2_endpoint = normalize_b2_endpoint(
+        envs("B2_ENDPOINT", "https://s3.us-east-005.backblazeb2.com"));
+    std::string b2_region = trim(envs("B2_REGION", "us-east-005"));
+    long b2_retries = envl("B2_RETRIES", 4);
     std::string b2_key = envs("B2_KEY_ID", envs("AWS_ACCESS_KEY_ID"));
     std::string b2_secret =
         envs("B2_APPLICATION_KEY", envs("AWS_SECRET_ACCESS_KEY"));
@@ -310,7 +338,12 @@ static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
     s->append(ptr, size * nmemb);
     return size * nmemb;
 }
-struct Response { long status = 0; std::string body; };
+struct Response {
+    long status = 0;          // HTTP status, 0 = no response received
+    std::string body;
+    std::string error;        // curl error text when status == 0
+    long curl_code = 0;       // CURLcode when status == 0
+};
 static thread_local CURL* tl_curl = nullptr;
 static CURL* get_curl() {
     if (!tl_curl) {
@@ -386,9 +419,17 @@ static Response fetch_route(const std::string& url,
         curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, nullptr);
         curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
     }
+    char errbuf[CURL_ERROR_SIZE] = {};
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     CURLcode rc = curl_easy_perform(c);
-    if (rc == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
-    else r.status = 0;
+    if (rc == CURLE_OK) {
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
+    } else {
+        r.status = 0;
+        r.curl_code = long(rc);
+        r.error = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+    }
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, nullptr);
     curl_slist_free_all(headers);
     return r;
 }
@@ -743,10 +784,32 @@ static bool b2_ready() {
     return !CFG.b2_key.empty() && !CFG.b2_secret.empty() &&
            !CFG.b2_bucket.empty();
 }
-// SigV4-signed S3 request against Backblaze B2. Keys come only from env.
-static Response b2_request(const std::string& method,
-                           const std::string& key,
-                           const std::string* payload = nullptr) {
+// Last B2 outcome, surfaced on /health so a silent sync failure is visible
+// without digging through Render logs.
+static std::mutex g_b2_mu;
+static std::string g_b2_last_error;
+static long long g_b2_last_ok_epoch = 0;  // unix seconds, 0 = never
+static void b2_note(bool ok, const std::string& what, const Response& r) {
+    std::lock_guard<std::mutex> lk(g_b2_mu);
+    if (ok) {
+        g_b2_last_ok_epoch = (long long)std::time(nullptr);
+        g_b2_last_error.clear();
+    } else {
+        g_b2_last_error = what + " -> " + std::to_string(r.status) +
+            (r.error.empty() ? "" : " curl(" + std::to_string(r.curl_code) +
+                                    "): " + r.error);
+        if (g_b2_last_error.size() > 240)
+            g_b2_last_error.resize(240);
+    }
+}
+
+// One SigV4-signed S3 attempt against Backblaze B2. Keys come only from env.
+// A fresh curl handle per attempt: the thread-local scraping handle carries
+// proxy/timeout/Expect state that must not leak into B2 uploads.
+static Response b2_request_once(const std::string& method,
+                                const std::string& key,
+                                const std::string* payload) {
+    // CFG.b2_endpoint is normalized to https://<host> at startup.
     std::string host = CFG.b2_endpoint;
     size_t scheme = host.find("://");
     if (scheme != std::string::npos) host = host.substr(scheme + 3);
@@ -776,8 +839,12 @@ static Response b2_request(const std::string& method,
     std::string auth = "Authorization: AWS4-HMAC-SHA256 Credential=" +
                        CFG.b2_key + "/" + scope + ", SignedHeaders=" +
                        signed_headers + ", Signature=" + sig;
-    CURL* c = get_curl();
     Response r;
+    CURL* c = curl_easy_init();
+    if (!c) {
+        r.error = "curl_easy_init failed";
+        return r;
+    }
     std::string url = "https://" + host + uri;
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, auth.c_str());
@@ -785,13 +852,36 @@ static Response b2_request(const std::string& method,
         headers, ("x-amz-content-sha256: " + payload_hash).c_str());
     headers = curl_slist_append(
         headers, (std::string("x-amz-date: ") + stamp).c_str());
+    // Disable Expect: 100-continue: libcurl adds it for large PUT bodies and
+    // a stalled 100 response looks exactly like "put -> 0" after a timeout.
+    headers = curl_slist_append(headers, "Expect:");
+    if (method == "PUT") {
+        headers = curl_slist_append(
+            headers, "Content-Type: application/octet-stream");
+        headers = curl_slist_append(
+            headers, ("Content-Length: " +
+                      std::to_string(payload ? payload->size() : 0)).c_str());
+    }
+    char errbuf[CURL_ERROR_SIZE] = {};
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
-    { const char* ep = std::getenv("https_proxy");
-      curl_easy_setopt(c, CURLOPT_PROXY, ep ? ep : ""); }
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "identity");
+    curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L);
+    // Abort a stalled upload in ~60s instead of hanging the sync thread
+    // for the full 600s timeout; the retry below then gets a fresh route.
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+    { const char* ep = std::getenv("https_proxy");
+      if (!ep) ep = std::getenv("HTTPS_PROXY");
+      curl_easy_setopt(c, CURLOPT_PROXY, ep ? ep : ""); }
     if (method == "PUT") {
         curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "PUT");
         curl_easy_setopt(c, CURLOPT_POSTFIELDS,
@@ -799,13 +889,49 @@ static Response b2_request(const std::string& method,
         curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE,
                          (curl_off_t)(payload ? payload->size() : 0));
     } else {
-        curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, nullptr);
         curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
     }
-    if (curl_easy_perform(c) == CURLE_OK)
+    CURLcode rc = curl_easy_perform(c);
+    if (rc == CURLE_OK) {
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
+    } else {
+        r.status = 0;
+        r.curl_code = long(rc);
+        r.error = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+    }
     curl_slist_free_all(headers);
+    curl_easy_cleanup(c);
+    return r;
+}
+
+// B2 request with retry on transient failures (no response / 429 / 5xx).
+// Every attempt is re-signed and every failure logs the real curl error,
+// so "-> 0" in the logs always says why. 4xx (bad key/bucket) is not
+// retried: it will not fix itself.
+static Response b2_request(const std::string& method,
+                           const std::string& key,
+                           const std::string* payload = nullptr) {
+    long attempts = std::max(1L, std::min(8L, CFG.b2_retries));
+    Response r;
+    for (long attempt = 1; attempt <= attempts; ++attempt) {
+        r = b2_request_once(method, key, payload);
+        bool ok = r.status >= 200 && r.status < 300;
+        bool transient = r.status == 0 || r.status == 429 || r.status >= 500;
+        if (ok) {
+            if (attempt > 1)
+                LOG("b2 %s %s ok on attempt %ld/%ld", method.c_str(),
+                    key.c_str(), attempt, attempts);
+            b2_note(true, method + " " + key, r);
+            return r;
+        }
+        LOG("b2 %s %s attempt %ld/%ld -> %ld curl(%ld): %s %.200s",
+            method.c_str(), key.c_str(), attempt, attempts, r.status,
+            r.curl_code, r.error.c_str(), r.body.c_str());
+        b2_note(false, method + " " + key, r);
+        if (!transient || attempt == attempts) return r;
+        long backoff = attempt == 1 ? 2 : attempt == 2 ? 5 : 15;
+        std::this_thread::sleep_for(std::chrono::seconds(backoff));
+    }
     return r;
 }
 static bool read_file(const std::string& path, std::string& out) {
@@ -817,15 +943,23 @@ static bool read_file(const std::string& path, std::string& out) {
 }
 static bool b2_put_file(const std::string& key, const std::string& path) {
     std::string data;
-    if (!read_file(path, data)) return false;
+    if (!read_file(path, data)) {
+        LOG("b2 put %s: cannot read %s", key.c_str(), path.c_str());
+        return false;
+    }
     Response r = b2_request("PUT", key, &data);
     if (r.status != 200)
-        LOG("b2 put %s -> %ld %.200s", key.c_str(), r.status, r.body.c_str());
+        LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+            r.curl_code, r.error.c_str());
     return r.status == 200;
 }
 static bool b2_get_file(const std::string& key, const std::string& path) {
     Response r = b2_request("GET", key);
-    if (r.status != 200) return false;
+    if (r.status != 200) {
+        LOG("b2 get %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+            r.curl_code, r.error.c_str());
+        return false;
+    }
     fs::create_directories(fs::path(path).parent_path());
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f << r.body;
@@ -878,9 +1012,15 @@ static void b2_sync_all(const std::vector<int>& cats) {
         std::error_code ec; fs::remove(tmp, ec);
     }
     manifest += "]}";
-    b2_request("PUT", "manifest.json", &manifest);
+    Response rm = b2_request("PUT", "manifest.json", &manifest);
     std::string counter = std::to_string(STATS.total.load()) + "\n";
-    b2_request("PUT", "counter.txt", &counter);
+    Response rc = b2_request("PUT", "counter.txt", &counter);
+    if (rm.status == 200 && rc.status == 200)
+        LOG("b2: sync complete, manifest+counter pushed (total %lld)",
+            STATS.total.load());
+    else
+        LOG("b2: sync incomplete, manifest -> %ld (%s), counter -> %ld (%s)",
+            rm.status, rm.error.c_str(), rc.status, rc.error.c_str());
     STATS.set_phase("backfilling");
 }
 
@@ -1146,15 +1286,28 @@ static void worker_loop() {
 
 // ------------------------------------------------------------------ HTTP API
 static std::string health_json() {
-    char buf[1536];
+    char buf[3072];
     long long up = std::chrono::duration_cast<std::chrono::seconds>(
                        Clock::now() - STATS.started).count();
+    std::string b2_err;
+    long long b2_ok_ago = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_b2_mu);
+        for (char ch : g_b2_last_error) {
+            if (ch == '"' || ch == '\\') b2_err += '\\';
+            if ((unsigned char)ch >= 0x20) b2_err += ch;
+        }
+        if (g_b2_last_ok_epoch)
+            b2_ok_ago = (long long)std::time(nullptr) - g_b2_last_ok_epoch;
+    }
     std::snprintf(buf, sizeof buf,
         "{\"ok\":true,\"posts\":%lld,\"posts_per_second\":%.2f,"
         "\"requests_per_second\":%.2f,\"requests\":%lld,\"errors\":%lld,"
         "\"topics_done\":%lld,\"queue\":%d,\"category\":%d,\"page\":%d,"
         "\"phase\":\"%s\",\"scraper_running\":%s,\"proxies\":%zu,"
-        "\"b2\":%s,\"bucket\":\"%s\",\"rps_cap\":%ld,\"uptime_s\":%lld,"
+        "\"b2\":%s,\"bucket\":\"%s\",\"b2_endpoint\":\"%s\","
+        "\"b2_last_ok_ago_s\":%lld,\"b2_last_error\":\"%s\","
+        "\"rps_cap\":%ld,\"uptime_s\":%lld,"
         "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
         "\"proxies_good\":%lld}",
         STATS.total.load(), STATS.rate(true), STATS.rate(false),
@@ -1163,7 +1316,9 @@ static std::string health_json() {
         STATS.category.load(), STATS.page.load(),
         STATS.get_phase().c_str(),
         STATS.running.load() ? "true" : "false", PROXIES.size(),
-        b2_ready() ? "true" : "false", CFG.b2_bucket.c_str(), CFG.rps, up,
+        b2_ready() ? "true" : "false", CFG.b2_bucket.c_str(),
+        CFG.b2_endpoint.c_str(), b2_ok_ago, b2_err.c_str(),
+        CFG.rps, up,
         STATS.err_blocked.load(), STATS.err_timeout.load(),
         STATS.err_other.load(), PROXIES.good_count());
     return buf;
@@ -1247,7 +1402,8 @@ static void b2_pull() {
     fs::create_directories(CFG.db_dir);
     Response m = b2_request("GET", "manifest.json");
     if (m.status != 200) {
-        LOG("b2: no manifest yet (%ld), starting fresh", m.status);
+        LOG("b2: no manifest yet (%ld curl(%ld): %s), starting fresh",
+            m.status, m.curl_code, m.error.c_str());
         return;
     }
     std::vector<int> cats;

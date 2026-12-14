@@ -38,9 +38,10 @@ cache, admin, scrape lifecycle, etc.). Keep/set only:
 | `WORKERS` | `48` |
 | `DB_DIR` | `/tmp/db` |
 | `B2_BUCKET` | `scratch-indexer` |
-| `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` |
+| `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` (scheme optional — a bare host is normalized to `https://<host>`) |
 | `B2_REGION` | `us-east-005` |
-| `B2_SYNC_SECONDS` | `300` |
+| `B2_SYNC_SECONDS` | `60` |
+| `B2_RETRIES` | `4` (transient B2 failures: no response / 429 / 5xx, re-signed each attempt) |
 | `GEONIX_PROXIES` | `1` |
 | `GEONIX_LIMIT` | `100` |
 | `B2_KEY_ID` | *(secret, dashboard only)* |
