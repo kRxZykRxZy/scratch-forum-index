@@ -271,13 +271,13 @@ struct Stats {
 struct Limiter {
     std::mutex mu;
     double tokens = 4;
-    double cur = 18;
+    double cur = 12;
     Clock::time_point last = Clock::now();
     double rate() { std::lock_guard<std::mutex> lk(mu); return cur; }
     void feedback(bool good, bool bad) {
         std::lock_guard<std::mutex> lk(mu);
         if (good) cur = std::min<double>(CFG.rps, cur + 0.4);
-        else if (bad) cur = std::max(8.0, cur * 0.96);
+        else if (bad) cur = std::max(5.0, cur * 0.96);
     }
     void wait() {
         for (;;) {
@@ -377,9 +377,17 @@ struct ProxyPool {
             else avail.push_back(&p);
         }
         size_t turn = rr.fetch_add(1);
-        // WARP is the primary Scratch route; direct is fallback only
-        // (hedge/retry when WARP fails, or while it rotates).
-        for (auto* p : avail) if (p->kind == "warp") return *p;
+        // WARP primary, direct fallback. But if WARP is mostly
+        // failing, direct becomes primary and WARP is sampled 1/10
+        // (still enough to trigger rotation / notice recovery).
+        for (auto* p : avail) if (p->kind == "warp") {
+            long long ok = STATS.warp_ok.load();
+            long long fail = STATS.warp_fail.load();
+            if (direct && ok + fail >= 20 && fail > ok * 2 &&
+                turn % 10 != 0)
+                return *direct;
+            return *p;
+        }
         if (!avail.empty() && !(direct && direct->ok > 0 && turn % 50 == 0)) {
             std::sort(avail.begin(), avail.end(),
                       [](const Proxy* a, const Proxy* b) {
@@ -657,7 +665,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             std::thread([shared, url, route] {
                 // Cap concurrent fetches: detached hedge/retry threads
                 // otherwise pile past the worker count and thrash TLS.
-                while (g_inflight.load() >= 24)
+                while (g_inflight.load() >= 20)
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(50));
                 g_inflight++;
@@ -2242,17 +2250,18 @@ static std::vector<int> categories_snapshot() {
     return g_categories;
 }
 // Pull manifest + category DBs from B2 so a fresh Render instance resumes.
-static void b2_pull() {
+static std::atomic<bool> g_b2_sync_disabled{false};
+static int b2_pull() {
     if (!b2_ready()) {
         LOG("b2: B2_KEY_ID/B2_APPLICATION_KEY not set, local-only mode");
-        return;
+        return 0;
     }
     fs::create_directories(CFG.db_dir);
     Response m = b2_request("GET", "manifest.json");
     if (m.status != 200) {
-        LOG("b2: no manifest yet (%ld curl(%ld): %s), starting fresh",
-            m.status, m.curl_code, m.error.c_str());
-        return;
+        LOG("b2: manifest GET %ld curl(%ld): %s", m.status,
+            m.curl_code, m.error.c_str());
+        return m.status == 404 ? 0 : -1;  // 404 = fresh bucket
     }
     std::vector<int> cats;
     for (long long id : ids_after(m.body, "\"id\":")) cats.push_back(int(id));
@@ -2263,6 +2272,7 @@ static void b2_pull() {
     }
     std::lock_guard<std::mutex> lk(g_categories_mu);
     g_categories = cats;
+    return 1;
 }
 // Enumerate one category. Backfill mode resumes from the persisted
 // page checkpoint; topics are inserted into the persistent queue
@@ -2461,7 +2471,18 @@ int main() {
     if (!CFG.geonix) LOG("free proxies off (PROXIES=1 to enable); WARP %s, direct fallback", CFG.warp ? "on" : "off");
 
     std::thread(server_loop).detach();
-    b2_pull();
+    for (int i = 0;; ++i) {
+        int pulled = b2_pull();
+        if (pulled >= 0) break;
+        if (i >= 4) {
+            // Never overwrite B2 with empty local DBs after a failed
+            // pull (403 etc.): disable sync for this instance.
+            g_b2_sync_disabled = true;
+            LOG("b2: pull failed repeatedly, sync disabled this run");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+    }
     if (CFG.warp) {
         PROXIES.ensure_warp();
         std::thread(warp_manager_loop).detach();
@@ -2490,7 +2511,8 @@ int main() {
             for (;;) {
                 std::this_thread::sleep_for(
                     std::chrono::seconds(CFG.b2_sync_seconds));
-                b2_sync_all(categories_snapshot());
+                if (!g_b2_sync_disabled.load())
+                    b2_sync_all(categories_snapshot());
             }
         }).detach();
     }
@@ -2508,7 +2530,7 @@ int main() {
     }
     // Cap workers: 96 threads + hedge threads on Render free
     // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 16);
+    int workers = std::min(CFG.workers, 12);
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
