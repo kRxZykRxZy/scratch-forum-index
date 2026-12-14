@@ -180,7 +180,7 @@ class Config:
         0, min(_int("SCRAPE_PREFETCH_PAGES", 0), 4096))
     # Scraped categories/topics/posts (and scrape_state checkpoints) are
     # buffered in memory and flushed to Turso/SQLite every
-    # DB_FLUSH_SECONDS (default 600 = 10 minutes) instead of writing
+    # DB_FLUSH_SECONDS (default 60 seconds) instead of writing
     # every page as it arrives. The latest-posts cache still updates
     # immediately, so the UI sees new posts at once. 0 = write
     # through immediately. There is NO row cap: the only early-flush
@@ -188,7 +188,7 @@ class Config:
     # on pause/shutdown, at the end of a scrape run, and via the
     # admin panel's async Flush now button.
     db_flush_seconds: float = max(
-        0.0, min(_float("DB_FLUSH_SECONDS", 600.0), 3600.0))
+        0.0, min(_float("DB_FLUSH_SECONDS", 60.0), 3600.0))
     db_buffer_max_bytes: int = max(
         1_048_576, min(_int("DB_BUFFER_MAX_BYTES", 100_000_000),
                        536_870_912))
@@ -227,6 +227,23 @@ class Config:
     posts_count_refresh_seconds: float = max(
         0.0, min(_float("POSTS_COUNT_REFRESH_SECONDS", 0.0), 86400.0))
     posts_count_baseline: int = max(0, _int("POSTS_COUNT_BASELINE", 0))
+    posts_counter_epoch: str = os.environ.get(
+        "POSTS_COUNTER_EPOCH", "").strip()
+    turso_secondaries_only: bool = os.environ.get(
+        "TURSO_SECONDARIES_ONLY", "1").lower() in ("1", "true", "yes")
+    # CounterAPI (counterapi.dev v2) external persistent counter.
+    # Defaults are the user's workspace/counter (private repo);
+    # COUNTERAPI_* env vars override. Token via env only here.
+    counterapi_namespace: str = os.environ.get(
+        "COUNTERAPI_NAMESPACE", "krxzys-team-6533").strip()
+    counterapi_counter: str = os.environ.get(
+        "COUNTERAPI_COUNTER", "post-counter").strip()
+    # CounterAPI sync interval (startup pull is immediate); the
+    # Turso buffer flush stays on DB_FLUSH_SECONDS (60s).
+    counterapi_sync_seconds: float = max(
+        10.0, min(_float("COUNTERAPI_SYNC_SECONDS", 120.0), 86400.0))
+    counterapi_token: str = os.environ.get(
+        "COUNTERAPI_TOKEN", "").strip()
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()
@@ -250,11 +267,13 @@ class Config:
         rollover off they are ignored completely."""
         if not self.using_turso:
             return []
-        accounts = [(self.turso_url, self.turso_token)]
-        if self.turso_rollover:
-            accounts.extend(parse_secondary_turso_accounts(
-                self.secondary_turso_accounts))
-        return accounts
+        secondaries = parse_secondary_turso_accounts(
+            self.secondary_turso_accounts) \
+            if self.turso_rollover else []
+        if self.turso_secondaries_only and secondaries:
+            # Never use primary (quota-blocked); cycle secondaries.
+            return secondaries
+        return [(self.turso_url, self.turso_token)] + secondaries
 
     @property
     def cache_max_bytes(self) -> int:

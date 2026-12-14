@@ -87,6 +87,14 @@ class PostsPerSecondTests(unittest.TestCase):
                 body = resp.read().decode()
             self.assertEqual(body, "12.5")  # just the number, no JSON
             self.assertEqual(float(body), 12.5)
+            for route in ("/api/posts-count", "/api/posts"):
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}{route}",
+                        timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("text/plain",
+                                  resp.headers["Content-Type"])
+                    self.assertTrue(resp.read().decode().isdigit())
         finally:
             server.shutdown()
 

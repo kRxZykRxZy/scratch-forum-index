@@ -251,7 +251,7 @@ API service URL at build time (API sends CORS headers).
 | Route | What |
 |---|---|
 | `/api/latest`, `/api/search`, `/api/topics`, `/api/trending`, `/api/categories`, `/api/stats` | Public JSON (search supports `q`, `author`, `category`, `limit`, `offset`) |
-| `/api/posts-count`, `/api/posts-per-second` | Plain text only, just the number: live posts total (all-accounts DB count + buffered unflushed posts not already in DB), and indexed posts/sec (live-total delta over a rolling 60s window, never 0 while scraping) — for phone notifications/widgets |
+| `/api/posts-count` (alias `/api/posts`), `/api/posts-per-second` | Plain text only, just the number: live posts total (all-accounts DB count + buffered unflushed posts not already in DB), and indexed posts/sec (live-total delta over a rolling 60s window, never 0 while scraping) — for phone notifications/widgets |
 | `/api/topic/{id}`, `/api/post/{id}`, `/api/category/{id}` | Direct ID lookup (404 + Scratch URL if not indexed) |
 | `/health` | UptimeRobot ping target |
 | `POST /api/admin/login` | Admin login (password from `ADMIN_PASSWORD` env only) → HMAC session token |
@@ -390,3 +390,18 @@ python3 -m unittest discover -s tests -v
 
 Unofficial project. Only public forum pages are indexed, at a polite rate,
 with links back to the original posts.
+
+## CounterAPI persistent counter (optional)
+Create a workspace + counter at counterapi.dev, set
+`COUNTERAPI_NAMESPACE` (workspace), `COUNTERAPI_COUNTER`
+(default `post-counter`, namespace default `krxzys-team-6533`) and `COUNTERAPI_TOKEN` if your
+workspace requires auth. On startup the total is pulled from
+CounterAPI; every 60s the buffer flushes to Turso (secondaries
+only, `TURSO_SECONDARIES_ONLY=1`), and CounterAPI is updated
+every 2 minutes (`COUNTERAPI_SYNC_SECONDS=120`) by the
+new-posts delta in one batch call. If CounterAPI is down,
+scraping/flushing continue and the delta retries next sync.
+No periodic COUNT(*)/MAX(id) reads; per-category counter is
+persisted in `scrape_state` on flush and restored with one
+small state-row read. Admin manual recount: POST
+`/api/admin/recount`.

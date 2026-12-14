@@ -69,6 +69,7 @@ def quota(statements):
 
 def make_db(tmp, fakes, rollover=True, flush_seconds=0):
     config = Config()
+    config.turso_secondaries_only = False
     config.turso_url = "turso://primary.turso.io"
     config.turso_token = "token-primary"
     config.turso_rollover = rollover
@@ -113,6 +114,7 @@ class ParseTests(unittest.TestCase):
 
     def test_rollover_off_ignores_secondaries(self):
         config = Config()
+        config.turso_secondaries_only = False
         config.turso_url = "turso://primary.turso.io"
         config.turso_token = "tok"
         config.secondary_turso_accounts = "turso://b.turso.io;tok-b"

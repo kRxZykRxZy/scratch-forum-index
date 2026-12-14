@@ -205,24 +205,29 @@ class AsyncFlushTests(unittest.TestCase):
         self.assertEqual(db.buffer_stats()
                          ["write_pipeline_timeout_seconds"], 7)
 
-    def test_flush_defaults_600s_100mb_no_row_cap(self):
+    def test_flush_defaults_60s_100mb_no_row_cap(self):
         # Local .env / Render dashboard can override; defaults and
-        # shipped templates must agree on 10 minutes / 100MB.
+        # shipped templates must agree: flush 60s, CounterAPI sync
+        # 120s (2 minutes), 100MB buffer cap.
         self.assertFalse(hasattr(CONFIG, "db_buffer_max_rows"))
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(root, "forum_index", "config.py")) as fh:
             source = fh.read()
-        self.assertIn('_float("DB_FLUSH_SECONDS", 600.0)', source)
+        self.assertIn('_float("DB_FLUSH_SECONDS", 60.0)', source)
+        self.assertIn('_float("COUNTERAPI_SYNC_SECONDS", 120.0)', source)
         self.assertIn('_int("DB_BUFFER_MAX_BYTES", 100_000_000)', source)
         self.assertNotIn("DB_BUFFER_MAX_ROWS", source)
         with open(os.path.join(root, ".env.example")) as fh:
             example = fh.read()
-        self.assertIn("DB_FLUSH_SECONDS=600", example)
+        self.assertIn("DB_FLUSH_SECONDS=60", example)
+        self.assertIn("COUNTERAPI_SYNC_SECONDS=120", example)
         self.assertIn("DB_BUFFER_MAX_BYTES=100000000", example)
         self.assertNotIn("DB_BUFFER_MAX_ROWS", example)
         with open(os.path.join(root, "render.yaml")) as fh:
             text = fh.read()
-        self.assertIn('key: DB_FLUSH_SECONDS\n        value: "600"', text)
+        self.assertIn('key: DB_FLUSH_SECONDS\n        value: "60"', text)
+        self.assertIn('key: COUNTERAPI_SYNC_SECONDS\n'
+                      '        value: "120"', text)
         self.assertIn('key: DB_BUFFER_MAX_BYTES\n'
                       '        value: "100000000"', text)
         self.assertNotIn("DB_BUFFER_MAX_ROWS", text)

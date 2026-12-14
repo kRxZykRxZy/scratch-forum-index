@@ -27,7 +27,7 @@ rows in failed chunks merge back into the buffer for the next flush.
 Write buffering: scraped categories/topics/posts and scrape_state
 checkpoints are buffered in memory (deduped by ID, last scrape wins)
 and flushed by a DEDICATED async worker thread every
-DB_FLUSH_SECONDS (default 600 = 10 minutes), in 500-row slices
+DB_FLUSH_SECONDS (default 60 seconds), in 500-row slices
 (DB_FLUSH_SLICE_ROWS) drained back-to-back. There is no row cap:
 the only early trigger is the 100MB buffer byte cap
 (DB_BUFFER_MAX_BYTES), which flushes early until back under the
@@ -76,6 +76,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
@@ -448,6 +449,10 @@ class Database:
             {"uncategorised": baseline} if baseline else {})
         self._posts_count_seeded = bool(baseline)
         self._counted_post_ids: set = set()
+        self._counterapi_pending = 0
+        self._counterapi_synced_total: int | None = None
+        self._counterapi_error = ""
+        self._counterapi_thread: threading.Thread | None = None
         self._posts_count_per_account: list[dict] = []
         self._posts_count_updated_at = ""
         self._posts_count_updated_monotonic = 0.0
@@ -574,6 +579,7 @@ class Database:
             # flush on pause/shutdown/admin is the primary path.
             atexit.register(self._flush_at_exit)
         self._start_posts_count_refresher()
+        self._start_counterapi_sync()
 
     @property
     def buffering_enabled(self) -> bool:
@@ -678,6 +684,15 @@ class Database:
             state = {"total": self._posts_count_total,
                      "per_account": self._posts_count_per_account,
                      "by_category": dict(self._posts_by_category),
+            "counterapi": {
+                "enabled": bool(getattr(
+                    self.config, "counterapi_namespace", "")),
+                "pending": self._counterapi_pending,
+                "synced_total": self._counterapi_synced_total,
+                "sync_seconds": float(getattr(
+                    self.config, "counterapi_sync_seconds", 120.0)
+                    or 120.0),
+                "error": self._counterapi_error},
                      "seeded": self._posts_count_seeded,
                      "updated_at": self._posts_count_updated_at}
         if state["total"] is None:
@@ -722,6 +737,7 @@ class Database:
                     break
             self._posts_count_updated_at = utcnow()
             self._posts_count_updated_monotonic = time.monotonic()
+        self._counterapi_pending += len(new)
         self._persist_posts_count_state()
 
     _POSTS_COUNTER_KEY = "posts_counter_v1"
@@ -731,7 +747,17 @@ class Database:
             return json.dumps({
                 "total": self._posts_count_total,
                 "by_category": dict(self._posts_by_category),
+            "counterapi": {
+                "enabled": bool(getattr(
+                    self.config, "counterapi_namespace", "")),
+                "pending": self._counterapi_pending,
+                "synced_total": self._counterapi_synced_total,
+                "sync_seconds": float(getattr(
+                    self.config, "counterapi_sync_seconds", 120.0)
+                    or 120.0),
+                "error": self._counterapi_error},
                 "seeded": self._posts_count_seeded,
+                "epoch": getattr(self.config, "posts_counter_epoch", ""),
                 "updated_at": self._posts_count_updated_at})
 
     def _restore_posts_counter_state(self) -> None:
@@ -742,6 +768,9 @@ class Database:
             if not rows:
                 return
             state = json.loads(rows[0].get("value") or "{}")
+            if state.get("epoch", "") != getattr(
+                    self.config, "posts_counter_epoch", ""):
+                return  # counter reset epoch: start from zero
             by_cat = {str(k): int(v) for k, v in
                       (state.get("by_category") or {}).items()}
             total = int(state.get("total") or sum(by_cat.values()))
@@ -756,6 +785,82 @@ class Database:
                     state.get("updated_at", ""))
                 self._live_posts_high_water = \
                     self._posts_count_total
+
+    # -- CounterAPI external persistent counter -------------------
+    def _counterapi_url(self, suffix: str = "") -> str:
+        ns = urllib.parse.quote(
+            str(getattr(self.config, "counterapi_namespace", "")),
+            safe="")
+        counter = urllib.parse.quote(
+            str(getattr(self.config, "counterapi_counter",
+                        "posts-indexed")), safe="")
+        return f"https://api.counterapi.dev/v2/{ns}/{counter}{suffix}"
+
+    def _counterapi_request(self, suffix: str = "") -> int:
+        headers = {"Accept": "application/json"}
+        token = str(getattr(self.config, "counterapi_token", ""))
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(
+            self._counterapi_url(suffix), headers=headers)
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            data = json.loads(resp.read().decode() or "{}")
+        node = data.get("data") or data
+        for key in ("up_count", "count", "value"):
+            if isinstance(node, dict) and node.get(key) is not None:
+                return int(node[key])
+        raise RuntimeError(f"unexpected CounterAPI response: {data!r:.120}")
+
+    def _start_counterapi_sync(self) -> None:
+        if not getattr(self.config, "counterapi_namespace", ""):
+            return
+        if self._counterapi_thread and \
+                self._counterapi_thread.is_alive():
+            return
+        self._counterapi_thread = threading.Thread(
+            target=self._counterapi_worker,
+            name="counterapi-sync", daemon=True)
+        self._counterapi_thread.start()
+
+    def _counterapi_worker(self) -> None:
+        """Restore total on startup, then sync absolute total in
+        batches (one reset-to-value call per flush batch, never
+        per post). Fire-and-forget: failures keep pending delta
+        and retry; scraper/flush never block on CounterAPI."""
+        try:
+            remote = self._counterapi_request()
+            with self._posts_count_lock:
+                if remote > (self._posts_count_total or 0):
+                    delta = remote - (self._posts_count_total or 0)
+                    self._posts_by_category["uncategorised"] = \
+                        self._posts_by_category.get(
+                            "uncategorised", 0) + delta
+                    self._posts_count_total = remote
+                    self._live_posts_high_water = remote
+            self._counterapi_synced_total = remote
+            self._counterapi_error = ""
+        except Exception as exc:
+            self._counterapi_error = str(exc)[:200]
+        interval = max(10.0, min(float(getattr(
+            self.config, "counterapi_sync_seconds", 120.0) or 120.0),
+            86400.0))
+        while not self._posts_count_stop.is_set():
+            if self._posts_count_stop.wait(interval):
+                break
+            with self._posts_count_lock:
+                total = self._posts_count_total or 0
+            if not self._counterapi_pending and \
+                    total == self._counterapi_synced_total:
+                continue
+            try:
+                # reset(name, value) sets absolute value in v2.
+                remote = self._counterapi_request(
+                    f"/reset?value={total}")
+                self._counterapi_synced_total = remote
+                self._counterapi_pending = 0
+                self._counterapi_error = ""
+            except Exception as exc:
+                self._counterapi_error = str(exc)[:200]
 
     def _sample_live_posts(self) -> None:
         """Record live total (last real COUNT + buffered new)
@@ -1045,6 +1150,7 @@ class Database:
             missing = self._posts_count_total is None
         if not self._closed:
             self._start_posts_count_refresher()
+        self._start_counterapi_sync()
         with self._posts_count_lock:
             total = self._posts_count_total
             per_account = [dict(entry) for entry
@@ -1080,6 +1186,15 @@ class Database:
             "seeded": self._posts_count_seeded,
             "estimate_method": "per_category_incremental",
             "by_category": dict(self._posts_by_category),
+            "counterapi": {
+                "enabled": bool(getattr(
+                    self.config, "counterapi_namespace", "")),
+                "pending": self._counterapi_pending,
+                "synced_total": self._counterapi_synced_total,
+                "sync_seconds": float(getattr(
+                    self.config, "counterapi_sync_seconds", 120.0)
+                    or 120.0),
+                "error": self._counterapi_error},
             "posts_per_second": self.posts_per_second(),
         }
 
@@ -1204,8 +1319,17 @@ class Database:
             reason = self._sanitise_rollover_reason(
                 f"account {failed_index + 1} limit: {exc}")
             last_error: Exception | None = None
-            for index in range(failed_index + 1,
-                               len(self._turso_clients)):
+            self._turso_failed_at = getattr(
+                self, "_turso_failed_at", {})
+            self._turso_failed_at[failed_index] = time.monotonic()
+            order = [i for i in range(len(self._turso_clients))
+                     if i != failed_index]
+            order.sort(key=lambda i: (
+                (i - failed_index) % len(self._turso_clients)))
+            for index in order:
+                if time.monotonic() - self._turso_failed_at.get(
+                        index, -1e18) < 3600:
+                    continue  # recently quota-blocked; cycle later
                 client = self._turso_clients[index]
                 switched_at = utcnow()
                 try:

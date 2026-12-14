@@ -40,7 +40,7 @@ services:
       - key: WRITE_PIPELINE_TIMEOUT_SECONDS
         value: "10"
       - key: DB_FLUSH_SECONDS
-        value: "600"  # flush to Turso every 10 minutes (500-row slices)
+        value: "60"  # flush to Turso every 60 seconds (500-row slices)
       - key: DB_FLUSH_SLICE_ROWS
         value: "500"
       - key: DB_BUFFER_MAX_BYTES
@@ -56,6 +56,18 @@ services:
       - key: POSTS_COUNT_REFRESH_SECONDS
         value: "0"  # NO periodic COUNT(*) (burns Turso row reads); incremental counter only, admin manual recount
       - key: POSTS_COUNT_BASELINE
-        value: "957931"  # last known total seed for incremental counter
+        value: "0"  # fresh start, counter from zero
+      - key: POSTS_COUNTER_EPOCH
+        value: "2026-12-14-reset"
+      - key: TURSO_SECONDARIES_ONLY
+        value: "1"  # never primary; rollover cycles secondaries
+      - key: COUNTERAPI_NAMESPACE
+        value: "krxzys-team-6533"
+      - key: COUNTERAPI_COUNTER
+        value: "post-counter"
+      - key: COUNTERAPI_SYNC_SECONDS
+        value: "120"  # CounterAPI update every 2 minutes; Turso flush stays 60s
+      - key: COUNTERAPI_TOKEN
+        sync: false  # counterapi.dev access token (secret, optional)
       - key: CACHE_MB
         value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)
