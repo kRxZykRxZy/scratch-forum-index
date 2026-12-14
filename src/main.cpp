@@ -180,7 +180,7 @@ struct Config {
     std::string cors_lol_key = envs("CORS_LOL_API_KEY");
     bool geonix = envl("GEONIX_PROXIES", 1) != 0;  // free-proxy pool
     long geonix_limit = envl("GEONIX_LIMIT", 200);
-    long hedge_ms = envl("HEDGE_MS", 1200);  // hedge slow fetches
+    long hedge_ms = envl("HEDGE_MS", 2500);  // hedge slow fetches
     std::string proxy_urls = envs("PROXY_URLS");
     bool scrape = envl("SCRAPE", 1) != 0;
 } CFG;
@@ -190,6 +190,7 @@ struct Stats {
     std::atomic<long long> total{0}, requests{0}, errors{0}, topics_done{0};
     std::atomic<long long> err_blocked{0}, err_timeout{0}, err_other{0};
     std::atomic<int> queue_depth{0}, category{0}, page{0};
+    std::atomic<long long> pending_topics{0};
     std::atomic<bool> running{false};
     std::string phase = "starting";
     std::mutex phase_mu;
@@ -313,7 +314,7 @@ struct ProxyPool {
             else avail.push_back(&p);
         }
         size_t turn = rr.fetch_add(1);
-        if (!avail.empty() && !(direct && turn % 20 == 0)) {
+        if (!avail.empty() && !(direct && direct->ok > 0 && turn % 50 == 0)) {
             std::sort(avail.begin(), avail.end(),
                       [](const Proxy* a, const Proxy* b) {
                           return a->score() < b->score();
@@ -461,12 +462,23 @@ static Response fetch_route(const std::string& url,
     r.body.reserve(65536);  // arena: one alloc per response
     // Short timeouts: a dead proxy must not hold a worker for 25s.
     bool via_proxy = !proxy_url.empty() && proxy_url != "corslol";
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, via_proxy ? 2L : 3L);
+    // Explicit-timeout calls are proxy health checks / source lists:
+    // free proxies are slow (median ~2s just to answer), so give them
+    // a real connect window and no low-speed abort, or 0/700 pass.
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT,
+                     timeout_s ? (via_proxy ? 5L : 3L)
+                               : (via_proxy ? 3L : 3L));
     curl_easy_setopt(c, CURLOPT_TIMEOUT,
-                     timeout_s ? timeout_s : (via_proxy ? 6L : 8L));
+                     timeout_s ? timeout_s : (via_proxy ? 10L : 8L));
     // Abort transfers that crawl: <2KB/s for 4s is a dead route.
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 2048L);
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 4L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 2048L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 4L);
+    if (proxy_url.rfind("https://", 0) == 0) {
+        // TLS to the proxy itself: its cert is meaningless (free proxy),
+        // the CONNECT tunnel to Scratch is still end-to-end verified.
+        curl_easy_setopt(c, CURLOPT_PROXY_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(c, CURLOPT_PROXY_SSL_VERIFYHOST, 0L);
+    }
     curl_easy_setopt(c, CURLOPT_URL, target.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
@@ -516,7 +528,7 @@ static bool blocked_status(long s) {
 // slow proxies get dropped by the pool. Never the same route twice.
 static thread_local std::string tl_sticky;
 static thread_local int tl_sticky_left = 0;
-static Response fetch(const std::string& url, int retries = 3) {
+static Response fetch(const std::string& url, int retries = 2) {
     struct Shared {
         std::mutex mu;
         std::condition_variable cv;
@@ -639,8 +651,11 @@ static void parse_ip_port_lines(const std::string& body,
             line = line.substr(sp + 3);
         }
         if (sch == "socks4") continue;
-        if (sch == "https") sch = "http";  // CONNECT-capable http proxy
-        if (sch != "http" && sch != "socks5" && sch != "socks5h") continue;
+        // "https://ip:port" in a list = TLS to the proxy itself; libcurl
+        // speaks that natively. Rewriting it to http:// breaks every
+        // such proxy. socks5 -> socks5h so DNS resolves at the proxy.
+        if (sch == "socks5") sch = "socks5h";
+        if (sch != "http" && sch != "https" && sch != "socks5h") continue;
         size_t at = line.rfind('@');
         if (at != std::string::npos) line = line.substr(at + 1);
         size_t colon = line.rfind(':');
@@ -673,13 +688,13 @@ static void parse_geonode(const std::string& body,
         size_t pr = body.find("\"protocols\":[", pb);
         if (pr != std::string::npos && pr < pb + 600 &&
             body.compare(pr, 30, "\"protocols\":[\"socks5\"") == 0)
-            scheme = "socks5";
+            scheme = "socks5h";
         if (port > 0 && port < 65536)
             out.push_back(scheme + "://" + ip + ":" + std::to_string(port));
         pos = pb;
     }
 }
-static void geonix_refresh() {
+static bool geonix_refresh() {
     struct Src { const char* name; const char* url; const char* scheme;
                  bool geonode; };
     static const Src srcs[] = {
@@ -760,10 +775,11 @@ static void geonix_refresh() {
     if (cand.size() > 700) cand.resize(700);
     if (cand.empty()) {
         LOG("free proxies: no candidates, keeping previous rotation");
-        return;
+        return PROXIES.size() > 1;
     }
-    // Health-check against Scratch: keep only 200s, fastest first.
-    // Short 5s timeout: a proxy slower than that is not worth a worker.
+    // Health-check against Scratch: keep 200s, fastest first. 12s
+    // timeout: the old 5s/2s-connect check passed 0/700 on Render
+    // (free proxies + 63KB page), leaving direct-only and pps=0.
     std::atomic<size_t> next{0};
     std::mutex good_mu;
     std::vector<std::pair<double, std::string>> good;
@@ -774,30 +790,45 @@ static void geonix_refresh() {
             auto t0 = Clock::now();
             Response r = fetch_route(
                 "https://scratch.mit.edu/discuss/1/?page=1", cand[i],
-                "", "", nullptr, 5);
+                "", "", nullptr, 12);
             double dt = std::chrono::duration<double>(Clock::now() - t0)
                             .count();
-            if (r.status == 200 && r.body.size() > 5000) {
+            if (r.status == 200 && r.body.size() > 1000) {
                 std::lock_guard<std::mutex> lk(good_mu);
                 good.push_back({dt, cand[i]});
             }
         }
     };
     std::vector<std::thread> th;
-    for (int i = 0; i < 60; ++i) th.emplace_back(check);
+    for (int i = 0; i < 40; ++i) th.emplace_back(check);
     for (auto& t : th) t.join();
     std::sort(good.begin(), good.end());
     if ((long)good.size() > CFG.geonix_limit)
         good.resize(size_t(CFG.geonix_limit));
+    // Never end up direct-only: if the strict check passes too few,
+    // top up with unchecked best-first candidates seeded slow. Live
+    // traffic ranks them and the pool drops dead ones after 3 fails;
+    // a working unchecked proxy beats a blocked direct route.
+    size_t checked_ok = good.size();
+    if (good.size() < 100) {
+        std::unordered_set<std::string> have;
+        for (auto& g : good) have.insert(g.second);
+        for (auto& c : cand) {
+            if ((long)good.size() >= std::min<long>(CFG.geonix_limit, 200))
+                break;
+            if (have.insert(c).second) good.push_back({4.0, c});
+        }
+    }
     if (!good.empty()) {
         PROXIES.replace_kind("geonix", good);
-        LOG("free proxies: %zu/%zu health-checked OK, in rotation "
-            "(fastest %.2fs, slowest kept %.2fs)", good.size(),
-            cand.size(), good.front().first, good.back().first);
-    } else {
-        LOG("free proxies: 0/%zu passed Scratch health check, "
-            "keeping previous rotation", cand.size());
+        LOG("free proxies: %zu/%zu health-checked OK, %zu in rotation "
+            "(fastest %.2fs)", checked_ok, cand.size(), good.size(),
+            good.front().first);
+        return true;
     }
+    LOG("free proxies: 0/%zu passed and no candidates to fall back on",
+        cand.size());
+    return false;
 }
 
 // ------------------------------------------------------------------ SQLite
@@ -853,6 +884,27 @@ static CatDb* open_cat(int cat) {
         " topic_author TEXT DEFAULT '', scraped_at TEXT DEFAULT '');"
         "CREATE INDEX IF NOT EXISTS idx_posts_topic ON posts(topic_id,position);"
         "DROP INDEX IF EXISTS idx_posts_author;");  // no FTS/author idx: write speed
+    // Persistent topic queue: topics.done survives restarts/deploys, so
+    // enumeration checkpoints can be trusted (topics are inserted
+    // before the checkpoint advances) and pending topics requeue on
+    // startup instead of being lost with the in-memory queue.
+    {
+        sqlite3_stmt* st = nullptr;
+        bool has_done = false;
+        sqlite3_prepare_v2(c->db, "PRAGMA table_info(topics)", -1, &st,
+                           nullptr);
+        while (st && sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* t = sqlite3_column_text(st, 1);
+            if (t && std::string(reinterpret_cast<const char*>(t)) == "done")
+                has_done = true;
+        }
+        sqlite3_finalize(st);
+        if (!has_done)
+            exec_sql(c->db, "ALTER TABLE topics ADD COLUMN "
+                            "done INTEGER DEFAULT 0;");
+        exec_sql(c->db, "CREATE INDEX IF NOT EXISTS idx_topics_done "
+                        "ON topics(done);");
+    }
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(c->db, "SELECT COUNT(*) FROM posts", -1, &st, nullptr);
     if (st && sqlite3_step(st) == SQLITE_ROW)
@@ -947,6 +999,95 @@ static void meta_set(int cat, const std::string& key, const std::string& v) {
     sqlite3_step(st);
     sqlite3_finalize(st);
     c->dirty = true;
+}
+
+static void insert_topics_pending(int cat,
+                                  const std::vector<long long>& topics) {
+    if (topics.empty()) return;
+    CatDb* c = open_cat(cat);
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->mu);
+    exec_sql(c->db, "BEGIN IMMEDIATE");
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db,
+        "INSERT OR IGNORE INTO topics(id,category_id,done) VALUES(?,?,0)",
+        -1, &st, nullptr);
+    long long added = 0;
+    for (long long t : topics) {
+        sqlite3_bind_int64(st, 1, t);
+        sqlite3_bind_int(st, 2, cat);
+        sqlite3_step(st);
+        added += sqlite3_changes(c->db);
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+    }
+    sqlite3_finalize(st);
+    exec_sql(c->db, "COMMIT");
+    c->dirty = true;
+    STATS.pending_topics += added;
+}
+static bool topic_is_done(int cat, long long topic) {
+    CatDb* c = open_cat(cat);
+    if (!c) return false;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db, "SELECT done FROM topics WHERE id=?",
+                       -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, topic);
+    bool done = st && sqlite3_step(st) == SQLITE_ROW &&
+                sqlite3_column_int(st, 0) != 0;
+    sqlite3_finalize(st);
+    return done;
+}
+static void mark_topic_done(int cat, long long topic) {
+    CatDb* c = open_cat(cat);
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* chk = nullptr;
+    sqlite3_prepare_v2(c->db, "SELECT done FROM topics WHERE id=?",
+                       -1, &chk, nullptr);
+    sqlite3_bind_int64(chk, 1, topic);
+    bool was_pending = chk && sqlite3_step(chk) == SQLITE_ROW &&
+                       sqlite3_column_int(chk, 0) == 0;
+    sqlite3_finalize(chk);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db,
+        "INSERT INTO topics(id,category_id,done) VALUES(?,?,1) "
+        "ON CONFLICT(id) DO UPDATE SET done=1",
+        -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, topic);
+    sqlite3_bind_int(st, 2, cat);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    c->dirty = true;
+    if (was_pending) STATS.pending_topics--;
+}
+static long long pending_count(int cat) {
+    CatDb* c = open_cat(cat);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db,
+        "SELECT COUNT(*) FROM topics WHERE done=0", -1, &st, nullptr);
+    long long n = (st && sqlite3_step(st) == SQLITE_ROW)
+                      ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    return n;
+}
+static std::vector<long long> pending_topics(int cat, int limit) {
+    std::vector<long long> out;
+    CatDb* c = open_cat(cat);
+    if (!c) return out;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db,
+        "SELECT id FROM topics WHERE done=0 ORDER BY rowid LIMIT ?",
+        -1, &st, nullptr);
+    sqlite3_bind_int(st, 1, limit);
+    while (st && sqlite3_step(st) == SQLITE_ROW)
+        out.push_back(sqlite3_column_int64(st, 0));
+    sqlite3_finalize(st);
+    return out;
 }
 
 // ------------------------------------------------------------------ B2 (S3)
@@ -1174,6 +1315,7 @@ static bool b2_get_file(const std::string& key, const std::string& path) {
 // plus counter.txt + manifest.json. Called periodically + on shutdown.
 static void b2_sync_all(const std::vector<int>& cats) {
     if (!b2_ready()) return;
+    std::string prev_phase = STATS.get_phase();
     STATS.set_phase("b2-sync");
     std::string manifest = "{\"total\":" +
                            std::to_string(STATS.total.load()) +
@@ -1226,7 +1368,9 @@ static void b2_sync_all(const std::vector<int>& cats) {
     else
         LOG("b2: sync incomplete, manifest -> %ld (%s), counter -> %ld (%s)",
             rm.status, rm.error.c_str(), rc.status, rc.error.c_str());
-    STATS.set_phase("backfilling");
+    // Restore the real phase; forcing "backfilling" here hid the
+    // stuck-reindex state (phase flipped every sync).
+    STATS.set_phase(prev_phase == "b2-sync" ? "backfilling" : prev_phase);
 }
 
 // ------------------------------------------------------------------ parser
@@ -1386,7 +1530,7 @@ static std::string parse_title(const std::string& html) {
 }
 
 // ------------------------------------------------------------------ queue
-struct Job { int category = 0; long long topic = 0; };
+struct Job { int category = 0; long long topic = 0; bool force = false; };
 // Lock-free bounded MPMC ring (Vyukov): producers = category threads,
 // consumers = workers. No mutex on the hot path; full/empty spin-yield.
 struct JobQueue {
@@ -1445,6 +1589,28 @@ struct JobQueue {
     }
 } QUEUE;
 
+// In-flight dedupe: a topic is queued/scraping at most once, so
+// requeue sweeps and re-enumeration cannot flood the queue with
+// duplicates. Erased by the worker when the scrape finishes; a
+// failed topic stays pending in SQLite and the next sweep retries it.
+static std::mutex g_queued_mu;
+static std::unordered_set<long long> g_queued;
+static long long queued_key(int cat, long long topic) {
+    return (static_cast<long long>(cat) << 56) | topic;
+}
+static bool enqueue_job(int cat, long long topic, bool force = false) {
+    {
+        std::lock_guard<std::mutex> lk(g_queued_mu);
+        if (!g_queued.insert(queued_key(cat, topic)).second) return false;
+    }
+    QUEUE.push({cat, topic, force});
+    return true;
+}
+static void erase_queued(int cat, long long topic) {
+    std::lock_guard<std::mutex> lk(g_queued_mu);
+    g_queued.erase(queued_key(cat, topic));
+}
+
 static thread_local std::unordered_map<int, std::vector<Post>> tl_batch;
 static thread_local size_t tl_batch_n = 0;
 static void flush_batch() {
@@ -1462,29 +1628,51 @@ static void batch_posts(int cat, std::vector<Post>&& posts) {
     tl_batch_n += posts.size();
     if (tl_batch_n >= 200) flush_batch();
 }
-static void scrape_topic(int cat, long long topic) {
+// Returns true only when the topic is fully scraped (or deleted /
+// already done). False leaves it pending in SQLite for a later retry
+// instead of silently dropping it, which is how backfill stalled.
+static bool scrape_topic(int cat, long long topic, bool force = false) {
+    if (!force && topic_is_done(cat, topic)) return true;
     std::string url = std::string(BASE) + "/discuss/topic/" +
                       std::to_string(topic) + "/";
     Response first = fetch(url);
-    if (first.status != 200) return;
+    if (first.status == 404) {  // deleted topic: never retry
+        mark_topic_done(cat, topic);
+        return true;
+    }
+    if (first.status != 200) return false;
     std::string title = parse_title(first.body);
     int pages = max_page(first.body);
     long long have = topic_post_count(cat, topic);
-    if (have >= (long long)pages * 20) return;  // complete already
-    batch_posts(cat, parse_posts(first.body, topic, cat, 1, title));
+    std::vector<Post> first_posts =
+        parse_posts(first.body, topic, cat, 1, title);
+    if (first_posts.empty()) return false;  // challenge/block page
+    if (have >= (long long)pages * 20) {  // complete already
+        mark_topic_done(cat, topic);
+        STATS.topics_done++;
+        return true;
+    }
+    batch_posts(cat, std::move(first_posts));
+    bool complete = true;
     for (int page = 2; page <= pages; ++page) {
         Response r = fetch(url + "?page=" + std::to_string(page));
-        if (r.status != 200) continue;
+        if (r.status != 200) { complete = false; continue; }
         batch_posts(cat, parse_posts(r.body, topic, cat, page, title));
     }
-    STATS.topics_done++;
+    flush_batch();  // count/pps visible now, not 8 topics later
+    if (complete) {
+        mark_topic_done(cat, topic);
+        STATS.topics_done++;
+    }
+    return complete;
 }
 static void worker_loop() {
     long long done = 0;
     for (;;) {
         Job j = QUEUE.pop();
-        try { scrape_topic(j.category, j.topic); }
+        try { scrape_topic(j.category, j.topic, j.force); }
         catch (...) { STATS.errors++; }
+        erase_queued(j.category, j.topic);
         if (++done % 8 == 0 && tl_batch_n) flush_batch();
     }
 }
@@ -1514,7 +1702,8 @@ static std::string health_json() {
         "\"b2_last_ok_ago_s\":%lld,\"b2_last_error\":\"%s\","
         "\"rps_cap\":%ld,\"uptime_s\":%lld,"
         "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
-        "\"proxies_good\":%lld,\"proxies_fast\":%lld}",
+        "\"proxies_good\":%lld,\"proxies_fast\":%lld,"
+        "\"pending_topics\":%lld}",
         STATS.total.load(), STATS.rate(true), STATS.rate(false),
         STATS.requests.load(), STATS.errors.load(),
         STATS.topics_done.load(), STATS.queue_depth.load(),
@@ -1526,7 +1715,7 @@ static std::string health_json() {
         CFG.rps, up,
         STATS.err_blocked.load(), STATS.err_timeout.load(),
         STATS.err_other.load(), PROXIES.good_count(),
-        PROXIES.fast_count());
+        PROXIES.fast_count(), STATS.pending_topics.load());
     return buf;
 }
 static void handle_client(int fd) {
@@ -1622,38 +1811,82 @@ static void b2_pull() {
     std::lock_guard<std::mutex> lk(g_categories_mu);
     g_categories = cats;
 }
-static void producer_cat(int cat, bool first_cycle) {
+// Enumerate one category. Backfill mode resumes from the persisted
+// page checkpoint; topics are inserted into the persistent queue
+// BEFORE the checkpoint advances, so a restart loses nothing.
+// Returns true only when enumeration is complete. A fetch failure
+// returns false and the caller retries the same category later --
+// the old code broke out, flipped to reindex after one failed cycle,
+// and never backfilled again (queue 0, pps 0, phase reindex).
+static bool producer_cat(int cat, bool backfill) {
     int start_page = 1;
-    if (first_cycle) {
+    if (backfill) {
         std::string cp = meta_get(cat, "category_page");
-        if (cp == "done") return;
+        if (cp == "done") return true;
         if (!cp.empty()) start_page = std::max(1, std::atoi(cp.c_str()));
     }
-    int last_page = first_cycle ? INT_MAX : 5;
+    int last_page = backfill ? INT_MAX : 5;
     for (int page = start_page; page <= last_page; ++page) {
         while (QUEUE.size() > 12000)
             std::this_thread::sleep_for(std::chrono::seconds(2));
+        STATS.category = cat;
+        STATS.page = page;
         std::string url = std::string(BASE) + "/discuss/" +
                           std::to_string(cat) + "/?page=" +
                           std::to_string(page);
-        Response r = fetch(url);
-        if (r.status != 200) break;
+        Response r;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            r = fetch(url);
+            if (r.status == 200) break;
+            std::this_thread::sleep_for(
+                std::chrono::seconds(3 * (attempt + 1)));
+        }
+        if (r.status != 200) {
+            if (backfill)
+                meta_set(cat, "category_page", std::to_string(page));
+            LOG("category %d page %d fetch failed (%ld), will retry "
+                "backfill later", cat, page, r.status);
+            return false;
+        }
         std::vector<long long> topics = ids_after(r.body, "/discuss/topic/");
         if (topics.empty()) {
-            if (first_cycle) meta_set(cat, "category_page", "done");
-            break;
+            if (page == 1) return false;  // block/challenge page
+            if (backfill) meta_set(cat, "category_page", "done");
+            return true;
         }
-        for (long long t : topics) QUEUE.push({cat, t});  // prefetch queue
-        if (first_cycle && page % 10 == 0)
+        insert_topics_pending(cat, topics);
+        for (long long t : topics) {
+            if (backfill && topic_is_done(cat, t)) continue;
+            enqueue_job(cat, t, !backfill);  // reindex forces re-scrape
+        }
+        if (backfill)
             meta_set(cat, "category_page", std::to_string(page + 1));
         if (page >= max_page(r.body)) {
-            if (first_cycle) meta_set(cat, "category_page", "done");
-            break;
+            if (backfill) meta_set(cat, "category_page", "done");
+            LOG("category %d enumerated, total %lld, queue %zu, "
+                "pending %lld", cat, STATS.total.load(), QUEUE.size(),
+                pending_count(cat));
+            return true;
         }
     }
-    LOG("category %d enumerated, total %lld, queue %zu", cat,
-        STATS.total.load(), QUEUE.size());
+    return true;  // reindex: first 5 pages done
 }
+
+// Phase is derived, never assumed: backfilling until every category
+// is enumerated AND its persistent topic queue is empty.
+static void refresh_phase(const std::vector<int>& cats) {
+    long long pending = 0;
+    bool all_done = true;
+    for (int cat : cats) {
+        pending += pending_count(cat);
+        if (meta_get(cat, "category_page") != "done") all_done = false;
+    }
+    (void)pending;
+    if (STATS.get_phase() != "b2-sync")
+        STATS.set_phase(all_done && pending == 0 ? "reindex"
+                                                 : "backfilling");
+}
+
 static void producer_loop() {
     STATS.running = true;
     std::vector<int> cats = categories_snapshot();
@@ -1679,25 +1912,65 @@ static void producer_loop() {
     for (int cat : cats) {
         CatDb* c = open_cat(cat);
         if (c) total += c->count;
+        // Legacy DBs (pre persistent queue) have category_page
+        // checkpoints/"done" for topics that only ever lived in the
+        // in-memory queue and were lost on restart. Reset enumeration
+        // once; topics already scraped are skipped via topics.done /
+        // post counts, so this re-queues exactly what was lost.
+        if (meta_get(cat, "queue_v2") != "1") {
+            meta_set(cat, "category_page", "1");
+            meta_set(cat, "queue_v2", "1");
+            LOG("category %d: legacy checkpoint reset, re-enumerating "
+                "into persistent queue", cat);
+        }
     }
     STATS.total = total;
+    {
+        long long pending = 0;
+        for (int cat : cats) pending += pending_count(cat);
+        STATS.pending_topics = pending;
+    }
     LOG("resumed with %lld posts across %zu categories", total, cats.size());
     STATS.set_phase("backfilling");
-    // Parallel categories: 16 producer threads, cats striped across
-    // them, prefetching topic jobs into the lock-free queue ahead of
-    // workers (39 categories, so ~2-3 categories per thread).
-    const int P = 16;
+    refresh_phase(cats);
+    // Parallel categories: 8 producer threads, cats striped across
+    // them. Each thread stays in backfill for its categories until
+    // enumeration is complete and no pending topics remain; only
+    // then does it reindex. Failed categories retry in backfill.
+    const int P = 8;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
-            bool first = true;
             for (;;) {
+                bool backfill_left = false;
                 for (size_t k = i; k < cats.size(); k += P) {
-                    STATS.category = cats[k];
-                    producer_cat(cats[k], first);
+                    int cat = cats[k];
+                    // Requeue persisted pending topics (startup /
+                    // failed scrapes). Dedupe makes this safe to
+                    // repeat while workers are busy.
+                    for (long long t : pending_topics(cat, 2000))
+                        enqueue_job(cat, t);
+                    if (meta_get(cat, "category_page") != "done") {
+                        backfill_left = true;
+                        producer_cat(cat, true);
+                    } else if (pending_count(cat) > 0) {
+                        backfill_left = true;
+                    }
                 }
-                first = false;
-                STATS.set_phase("reindex");
+                refresh_phase(cats);
+                if (backfill_left) {
+                    // Still backfilling: short pause, then retry
+                    // failed categories / requeue failed topics.
+                    // Never fall through to the reindex loop.
+                    std::this_thread::sleep_for(
+                        std::chrono::seconds(QUEUE.size() > 4000 ? 20 : 5));
+                    continue;
+                }
+                // Backfill complete for this stripe: reindex newest
+                // pages for new posts, then re-check.
+                for (size_t k = i; k < cats.size(); k += P)
+                    producer_cat(cats[k], false);
+                refresh_phase(cats);
                 std::this_thread::sleep_for(std::chrono::seconds(60));
             }
         });
@@ -1734,11 +2007,15 @@ int main() {
     std::thread(server_loop).detach();
     b2_pull();
     if (CFG.geonix) {
-        geonix_refresh();  // pool ready before workers start hammering
+        // Async: health-checking hundreds of free proxies must not
+        // block workers/producer from resuming backfill. Direct
+        // covers the gap; the pool joins rotation when ready and
+        // retries in 2 min while it is still empty.
         std::thread([] {
             for (;;) {
-                std::this_thread::sleep_for(std::chrono::minutes(10));
-                geonix_refresh();
+                bool ok = geonix_refresh();
+                std::this_thread::sleep_for(
+                    std::chrono::minutes(ok && PROXIES.size() > 1 ? 10 : 2));
             }
         }).detach();
     }
@@ -1755,7 +2032,12 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    for (int i = 0; i < CFG.workers; ++i)
+    // Cap workers: 96 threads + hedge threads on Render free
+    // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
+    int workers = std::min(CFG.workers, 64);
+    if (workers != CFG.workers)
+        LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
+    for (int i = 0; i < workers; ++i)
         std::thread(worker_loop).detach();
     producer_loop();
     return 0;
