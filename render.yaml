@@ -19,8 +19,8 @@ services:
         value: us-east-005
       - key: B2_SYNC_SECONDS
         value: "60"
-      - key: GEONIX_PROXIES
-        value: "1"
+      - key: PROXIES
+        value: "0"
       - key: GEONIX_LIMIT
         value: "200"
       # Secrets: set in Render dashboard only, never in the repo.

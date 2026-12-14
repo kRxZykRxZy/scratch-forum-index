@@ -178,7 +178,11 @@ struct Config {
     std::string b2_secret =
         envs("B2_APPLICATION_KEY", envs("AWS_SECRET_ACCESS_KEY"));
     std::string cors_lol_key = envs("CORS_LOL_API_KEY");
-    bool geonix = envl("GEONIX_PROXIES", 1) != 0;  // free-proxy pool
+    // Direct only by default: proxies (free pool, manual, cors.lol)
+    // run only if PROXIES=1 is explicitly set. The old
+    // GEONIX_PROXIES dashboard env is ignored so a stale =1 there
+    // cannot silently re-enable proxy routes.
+    bool geonix = envl("PROXIES", 0) != 0;
     long geonix_limit = envl("GEONIX_LIMIT", 200);
     long hedge_ms = envl("HEDGE_MS", 4000);  // hedge slow fetches
     std::string proxy_urls = envs("PROXY_URLS");
@@ -498,12 +502,10 @@ static Response fetch_route(const std::string& url,
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
-    // Direct route respects https_proxy env (dev VMs); Render has none.
-    const char* env_proxy = std::getenv("https_proxy");
-    if (!env_proxy) env_proxy = std::getenv("HTTPS_PROXY");
+    // Direct means direct: never inherit https_proxy from the env.
     curl_easy_setopt(c, CURLOPT_PROXY,
                      (proxy_url.empty() || proxy_url == "corslol")
-                         ? (env_proxy ? env_proxy : "")
+                         ? ""
                          : proxy_url.c_str());
     if (method == "PUT") {
         curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "PUT");
@@ -2052,8 +2054,9 @@ int main() {
 #if defined(__AVX2__)
     LOG("simd: AVX2 %s", __builtin_cpu_supports("avx2") ? "on" : "off");
 #endif
-    // Manual proxies + cors.lol from env (keys never hardcoded/logged).
-    {
+    // Manual proxies + cors.lol from env, only when proxies are
+    // explicitly enabled (direct only by default).
+    if (CFG.geonix) {
         std::string s = CFG.proxy_urls;
         for (char& ch : s) if (ch == ';' || ch == '\n') ch = ',';
         size_t p = 0;
@@ -2066,7 +2069,9 @@ int main() {
             p = comma + 1;
         }
     }
-    if (!CFG.cors_lol_key.empty()) PROXIES.add("corslol", "corslol");
+    if (CFG.geonix && !CFG.cors_lol_key.empty())
+        PROXIES.add("corslol", "corslol");
+    if (!CFG.geonix) LOG("proxies off: direct only (set PROXIES=1 to enable)");
 
     std::thread(server_loop).detach();
     b2_pull();
