@@ -699,7 +699,27 @@ static void parse_geonode(const std::string& body,
         pos = pb;
     }
 }
+static bool b2_ready();
+static Response b2_request(const std::string& method,
+                           const std::string& key,
+                           const std::string* payload = nullptr);
 static bool geonix_refresh() {
+    // Instant seed from proven proxies saved to B2 last run, so a
+    // restart/deploy does not spend minutes direct-only at pps=0.
+    if (PROXIES.size() < 20 && b2_ready()) {
+        Response saved = b2_request("GET", "proxies.txt");
+        if (saved.status == 200 && !saved.body.empty()) {
+            std::vector<std::string> urls;
+            parse_ip_port_lines(saved.body, "http", urls, 200);
+            if (!urls.empty()) {
+                std::vector<std::pair<double, std::string>> seed;
+                for (auto& u : urls) seed.push_back({3.0, u});
+                PROXIES.replace_kind("geonix", seed);
+                LOG("free proxies: seeded %zu proven proxies from B2",
+                    seed.size());
+            }
+        }
+    }
     struct Src { const char* name; const char* url; const char* scheme;
                  bool geonode; };
     static const Src srcs[] = {
@@ -838,6 +858,11 @@ static bool geonix_refresh() {
                 break;
             if (have.insert(c).second) good.push_back({4.0, c});
         }
+    }
+    if (checked_ok > 0 && b2_ready()) {
+        std::string saved;
+        for (size_t i = 0; i < checked_ok; ++i) saved += good[i].second + "\n";
+        b2_request("PUT", "proxies.txt", &saved);
     }
     if (!good.empty()) {
         PROXIES.replace_kind("geonix", good);
@@ -2047,13 +2072,21 @@ int main() {
             }
         }).detach();
     }
+    if (CFG.geonix && CFG.scrape) {
+        // Give source fetch/seed first claim on the 0.1 CPU: with
+        // workers direct-hammering, source threads starved and the
+        // pool never seeded (proxies=1 for 3+ min, pps=0).
+        for (int i = 0; i < 90 && PROXIES.size() <= 1; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        LOG("proxy pool size %zu before workers start", PROXIES.size());
+    }
     if (!CFG.scrape) {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
     // Cap workers: 96 threads + hedge threads on Render free
     // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 64);
+    int workers = std::min(CFG.workers, 32);
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
