@@ -714,6 +714,7 @@ static Response b2_request(const std::string& method,
                            const std::string& key,
                            const std::string* payload = nullptr);
 static bool geonix_refresh() {
+    bool proven_seeded = false;
     // Instant seed from proven proxies saved to B2 last run, so a
     // restart/deploy does not spend minutes direct-only at pps=0.
     if (PROXIES.size() < 20 && b2_ready()) {
@@ -725,6 +726,7 @@ static bool geonix_refresh() {
                 std::vector<std::pair<double, std::string>> seed;
                 for (auto& u : urls) seed.push_back({3.0, u});
                 PROXIES.replace_kind("geonix", seed);
+                proven_seeded = seed.size() >= 5;
                 LOG("free proxies: seeded %zu proven proxies from B2",
                     seed.size());
             }
@@ -816,7 +818,7 @@ static bool geonix_refresh() {
     // when the pool is (near-)empty: health-checking takes ~1-2 min
     // and direct-only in that window is pps=0 (Render IP timed out
     // 745/769). Checked results replace this seed below.
-    if (PROXIES.size() < 20) {
+    if (!proven_seeded && PROXIES.size() < 20) {
         std::vector<std::pair<double, std::string>> seed;
         for (auto& c : cand) {
             if ((long)seed.size() >= std::min<long>(CFG.geonix_limit, 200))
