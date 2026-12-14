@@ -191,12 +191,12 @@ struct Config {
     // cannot silently re-enable proxy routes.
     bool geonix = envl("PROXIES", 0) != 0;
     long geonix_limit = envl("GEONIX_LIMIT", 200);
-    long hedge_ms = envl("HEDGE_MS", 2000);  // hedge slow fetches
+    long hedge_ms = envl("HEDGE_MS", 2500);  // hedge slow fetches
     // Cloudflare WARP (unauthenticated wgcf registration) via userspace
     // wireproxy SOCKS5; direct is the fallback route.
     bool warp = envl("WARP", 1) != 0;
     long warp_port = envl("WARP_PORT", 1080);
-    long warp_rotate_fails = envl("WARP_ROTATE_FAILS", 12);
+    long warp_rotate_fails = envl("WARP_ROTATE_FAILS", 30);
     long warp_min_rotate_s = envl("WARP_MIN_ROTATE_S", 60);
     std::string proxy_urls = envs("PROXY_URLS");
     bool scrape = envl("SCRAPE", 1) != 0;
@@ -271,13 +271,13 @@ struct Stats {
 struct Limiter {
     std::mutex mu;
     double tokens = 4;
-    double cur = 35;
+    double cur = 25;
     Clock::time_point last = Clock::now();
     double rate() { std::lock_guard<std::mutex> lk(mu); return cur; }
     void feedback(bool good, bool bad) {
         std::lock_guard<std::mutex> lk(mu);
-        if (good) cur = std::min<double>(CFG.rps, cur + 0.5);
-        else if (bad) cur = std::max(15.0, cur * 0.98);
+        if (good) cur = std::min<double>(CFG.rps, cur + 0.4);
+        else if (bad) cur = std::max(10.0, cur * 0.97);
     }
     void wait() {
         for (;;) {
@@ -392,13 +392,8 @@ struct ProxyPool {
         }
         if (direct) return *direct;
         if (!avail.empty()) return *avail[0];
-        // Everything cooling/excluded: earliest-cooldown route.
-        Proxy best = pool[0];
-        for (auto& p : pool)
-            if (!exclude.count(p.url) &&
-                p.cooldown_until < best.cooldown_until)
-                best = p;
-        return best;
+        for (auto& p : pool) if (p.url.empty()) return p;
+        return pool[0];
     }
     void report(const std::string& url, bool good, long status = 0,
                 double elapsed_ms = 0) {
@@ -412,7 +407,8 @@ struct ProxyPool {
             } else if (status != 404) {
                 STATS.warp_fail++;
                 long long streak = ++STATS.warp_fail_streak;
-                if (streak >= CFG.warp_rotate_fails &&
+                if (STATS.warp_up.load() &&
+                    streak >= CFG.warp_rotate_fails &&
                     !g_warp_rotate.exchange(true))
                     LOG("warp: %lld consecutive failures (last %ld), "
                         "rotating registration/IP", streak, status);
@@ -478,6 +474,14 @@ struct ProxyPool {
         return n;
     }
     size_t size() { std::lock_guard<std::mutex> lk(mu); return pool.size(); }
+    bool has_available(const std::unordered_set<std::string>& exclude) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto now = Clock::now();
+        for (auto& p : pool)
+            if (now >= p.cooldown_until && !exclude.count(p.url))
+                return true;
+        return false;
+    }
     std::string warp_url() {
         return "socks5h://127.0.0.1:" + std::to_string(CFG.warp_port);
     }
@@ -653,7 +657,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             std::thread([shared, url, route] {
                 // Cap concurrent fetches: detached hedge/retry threads
                 // otherwise pile past the worker count and thrash TLS.
-                while (g_inflight.load() >= 48)
+                while (g_inflight.load() >= 28)
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(50));
                 g_inflight++;
@@ -706,7 +710,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             }
             if (!have) {
                 if (!hedged && launched < 2 &&
-                    PROXIES.size() > tried.size()) {
+                    PROXIES.has_available(tried)) {
                     hedged = true;
                     launch(PROXIES.pick(tried).url);  // hedge route
                     continue;
@@ -731,7 +735,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             }
             if (r.status == 404) return r;
             if (!hedged && launched < 2 &&
-                PROXIES.size() > tried.size()) {
+                PROXIES.has_available(tried)) {
                 hedged = true;
                 launch(PROXIES.pick(tried).url);  // fail fast -> hedge now
                 continue;
@@ -1343,6 +1347,24 @@ static long long topic_post_count(int cat, long long topic) {
     sqlite3_prepare_v2(c->db,
         "SELECT COUNT(*) FROM posts WHERE topic_id=?", -1, &st, nullptr);
     sqlite3_bind_int64(st, 1, topic);
+    long long n = (st && sqlite3_step(st) == SQLITE_ROW)
+                      ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    return n;
+}
+
+static long long topic_page_count(int cat, long long topic, int page) {
+    CatDb* c = open_cat(cat);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db,
+        "SELECT COUNT(*) FROM posts WHERE topic_id=? "
+        "AND position>? AND position<=?",
+        -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, topic);
+    sqlite3_bind_int(st, 2, (page - 1) * 20);
+    sqlite3_bind_int(st, 3, page * 20);
     long long n = (st && sqlite3_step(st) == SQLITE_ROW)
                       ? sqlite3_column_int64(st, 0) : 0;
     sqlite3_finalize(st);
@@ -2033,6 +2055,7 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
     batch_posts(cat, std::move(first_posts));
     bool complete = true;
     for (int page = 2; page <= pages; ++page) {
+        if (topic_page_count(cat, topic, page) >= 20) continue;
         Response r = fetch(url + "?page=" + std::to_string(page));
         if (r.status != 200) { complete = false; continue; }
         batch_posts(cat, parse_posts(r.body, topic, cat, page, title));
@@ -2440,7 +2463,7 @@ int main() {
     }
     // Cap workers: 96 threads + hedge threads on Render free
     // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 32);
+    int workers = std::min(CFG.workers, 20);
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
