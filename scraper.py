@@ -2,12 +2,26 @@
 
 Layout (exactly):
     <db-root>/<category-id>/<topic-id>/<post-id>.jsonl
+    <db-root>/counter.txt          live total posts indexed
 
 Default db-root is C:/db on Windows, ./db elsewhere. Each .jsonl file
 contains one JSON object on one line. Resume is by existing files: a
 topic whose folder already holds replies+1 post files is skipped
 without any network request; individual existing post files are never
 rewritten in backfill mode.
+
+Posts are NOT written straight to disk. They accumulate in a RAM cache
+(5GB total by default) and are flushed to the files above ONLY
+when the cache reaches 5GB or the UI "Flush cache" button is
+pressed (plus a safety flush on stop/finish so RAM posts are not
+lost when the process exits). Never flushed periodically. counter.txt is incremented live as posts enter the
+cache. Trade-off: a crash/power loss before a flush loses the cached
+posts (they are re-scraped next run; counter.txt may then overcount
+until "Count files on disk" repairs it).
+
+Fetching rotates through configured proxies (PROXY_URLS / UI) with
+per-proxy health and backoff; direct is the fallback when every proxy
+is cooling down. Keyless public proxies are opt-in (PUBLIC_PROXIES=1).
 """
 from __future__ import annotations
 
@@ -559,6 +573,15 @@ class FileStore:
             self._flush_counter_locked()        # throttled, still live
             return self._counter
 
+    def adjust_counter(self, delta):
+        """Repair counter (e.g. cached post found already on disk)."""
+        self.ensure_counter()
+        with self._counter_lock:
+            self._counter = max(0, self._counter + int(delta))
+            self._counter_dirty = True
+            self._flush_counter_locked()
+            return self._counter
+
     def set_counter(self, value):
         """Authoritative recount: overwrite counter.txt with value."""
         with self._counter_lock:
@@ -586,21 +609,26 @@ class FileStore:
     def existing_count(self, category_id, topic_id):
         return len(self.existing_ids(category_id, topic_id))
 
-    def write_post(self, post):
-        """Atomically write one post file. False if it already existed."""
-        path = self.post_path(post["category_id"], post["topic_id"], post["id"])
+    def write_line(self, category_id, topic_id, post_id, line):
+        """Atomically write one pre-serialised post file (bytes or str).
+
+        False if it already existed. Does NOT touch counter.txt: the
+        RAM cache increments it when the post is accepted, so flushing
+        must not count it again.
+        """
+        path = self.post_path(category_id, topic_id, post_id)
         if path.exists():
             return False
-        self.ensure_counter()   # seed from disk before this file exists
         with self._lock:
             if path.parent not in self._dirs:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self._dirs.add(path.parent)
+        if isinstance(line, str):
+            line = line.encode("utf-8")
         tmp = path.with_name(f".{path.name}.{os.getpid()}."
                              f"{threading.get_ident()}.tmp")
-        line = json.dumps(post, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            with open(tmp, "wb") as f:
                 f.write(line)
                 if self.fsync:
                     f.flush()
@@ -613,15 +641,27 @@ class FileStore:
                 if path.exists():
                     return False
                 os.replace(tmp, path)
-                self.increment_counter()
                 return True
-            self.increment_counter()
             return True
         finally:
             try:
                 tmp.unlink()
             except OSError:
                 pass
+
+    def write_post(self, post):
+        """Direct-to-disk write (tests/tools). The scraper itself goes
+        through the RAM cache; see RamCache.add / flush."""
+        path = self.post_path(post["category_id"], post["topic_id"], post["id"])
+        if path.exists():
+            return False
+        self.ensure_counter()   # seed from disk before this file exists
+        line = json.dumps(post, ensure_ascii=False, separators=(",", ":")) + "\n"
+        if self.write_line(post["category_id"], post["topic_id"],
+                           post["id"], line):
+            self.increment_counter()
+            return True
+        return False
 
     def count_all(self):
         """Count every post file. Slow with millions of files: opt-in only."""
@@ -641,6 +681,344 @@ class FileStore:
         return {"posts": total, "topics": topics, "categories": categories}
 
 
+# ---------------------------------------------------------------- RAM cache
+class RamCache:
+    """5GB RAM cache of scraped posts; disk only on flush.
+
+    Posts are serialised once, held as bytes keyed by
+    (category, topic, post), and written to
+    <root>/<category>/<topic>/<post>.jsonl when the cache reaches the
+    flush threshold (default = the 5GB cap: never auto-flush
+    below 5GB), on manual flush (UI button), or safety flush on
+    stop/finish. Flushing swaps the buffer out and
+    writes it in a background thread; producers keep filling the new
+    buffer until cached + flushing bytes would exceed the cap, then
+    they wait (backpressure) so total RAM stays bounded. With the
+    default flush-at-cap that means scraping pauses while the 5GB
+    empties to disk, then continues automatically.
+
+    counter.txt increments when a post enters the cache (live total),
+    not on flush. Failed flush writes are put back in the cache, never
+    dropped. A crash before flush loses cached posts; they re-scrape
+    next run because resume is by files on disk.
+    """
+
+    ENTRY_OVERHEAD = 160        # dict/key/topic-index RAM per post, approx
+
+    def __init__(self, store, cap_bytes=5 * 1024 ** 3, flush_bytes=None,
+                 log=None):
+        self.store = store
+        self.cap_bytes = max(1, int(cap_bytes))
+        self.flush_bytes = max(1, int(flush_bytes or cap_bytes))
+        self._log = log or (lambda msg: None)
+        self._cond = threading.Condition()
+        self._posts = {}                    # key -> line bytes
+        self._topic_ids = {}                # (cat, topic) -> {post ids}
+        self._bytes = 0
+        self._flushing = False
+        self._flushing_bytes = 0
+        self._flushing_count = 0
+        self._flush_thread = None
+        self.flush_count = 0
+        self.posts_flushed = 0
+        self.flush_errors = 0
+        self.last_flush_at = ""
+        self.last_flush_reason = ""
+        self.last_flush_posts = 0
+        self.last_flush_seconds = 0.0
+        self._auto_flush_cooldown_until = 0.0   # after failed flush
+        self._last_flush_failed = 0
+
+    # -- limits -----------------------------------------------------------
+    def set_limits(self, cap_bytes=None, flush_bytes=None):
+        with self._cond:
+            if cap_bytes:
+                self.cap_bytes = max(1, int(cap_bytes))
+            if flush_bytes:
+                self.flush_bytes = max(1, int(flush_bytes))
+            self._cond.notify_all()
+        if self._bytes >= self.flush_bytes:
+            self.flush_async("limit lowered")
+
+    def _total_bytes_locked(self):
+        return self._bytes + self._flushing_bytes
+
+    # -- intake -------------------------------------------------------------
+    def contains(self, category_id, topic_id, post_id):
+        with self._cond:
+            return (int(category_id), int(topic_id), int(post_id)) in self._posts
+
+    def topic_ids(self, category_id, topic_id):
+        with self._cond:
+            return set(self._topic_ids.get(
+                (int(category_id), int(topic_id)), ()))
+
+    def add(self, post, stop=None):
+        """Cache one post. True if newly cached (counter incremented),
+        False if already cached / stopping while waiting for space."""
+        key = (int(post["category_id"]), int(post["topic_id"]),
+               int(post["id"]))
+        line = (json.dumps(post, ensure_ascii=False,
+                           separators=(",", ":")) + "\n").encode("utf-8")
+        size = len(line) + self.ENTRY_OVERHEAD
+        with self._cond:
+            while True:
+                if key in self._posts:
+                    return False
+                total = self._total_bytes_locked()
+                # A single post bigger than the cap is accepted alone
+                # (then flushed at once) rather than deadlocking.
+                alone = not self._posts and not self._flushing
+                if alone or total + size <= self.cap_bytes:
+                    break
+                if self._bytes >= self.flush_bytes or not self._flushing:
+                    self._start_flush_locked("cache full")
+                if stop is not None and stop.is_set():
+                    return False     # not counted; re-scraped next run
+                self._cond.wait(timeout=0.25)
+            self._posts[key] = line
+            self._topic_ids.setdefault(key[:2], set()).add(key[2])
+            self._bytes += size
+            over = self._bytes >= self.flush_bytes
+        self.store.increment_counter()       # live counter.txt
+        if over:
+            self.flush_async("cache full")
+        return True
+
+    # -- flushing -------------------------------------------------------------
+    def _start_flush_locked(self, reason, force=False):
+        """Swap buffer out and write it in a thread. Caller holds _cond.
+        Returns True if a flush was started. Auto flushes respect a
+        cooldown after write failures (no hammering a full disk);
+        manual/stop flushes force."""
+        if self._flushing or not self._posts:
+            return False
+        if not force and time.monotonic() < self._auto_flush_cooldown_until:
+            return False
+        snapshot, self._posts = self._posts, {}
+        self._topic_ids = {}
+        self._flushing_bytes, self._bytes = self._bytes, 0
+        self._flushing_count = len(snapshot)
+        self._flushing = True
+        self.last_flush_reason = reason
+        self._flush_thread = threading.Thread(
+            target=self._flush_worker, args=(snapshot, reason),
+            daemon=True, name="cache-flush")
+        self._flush_thread.start()
+        self._log(f"cache flush started ({reason}): "
+                  f"{len(snapshot):,} posts, "
+                  f"{self._flushing_bytes / 1048576:.1f} MB -> "
+                  f"{self.store.root}")
+        return True
+
+    def flush_async(self, reason="manual"):
+        with self._cond:
+            started = self._start_flush_locked(
+                reason, force=(reason == "manual"))
+        return started
+
+    def flush_sync(self, reason="manual", timeout=None):
+        """Flush everything cached (and wait out any flush in flight).
+
+        Bounded rounds: if writes keep failing the failed posts stay
+        in cache and this returns False instead of looping forever.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        rounds = 0
+        while True:
+            with self._cond:
+                if not self._flushing and not self._posts:
+                    return True
+                if not self._flushing:
+                    if rounds and self._last_flush_failed and \
+                            not self.last_flush_posts:
+                        return False    # no progress: failures cached
+                    if rounds >= 3:
+                        return False    # failures remain cached
+                    rounds += 1
+                    self._start_flush_locked(reason, force=True)
+                wait = 0.25
+                if deadline is not None:
+                    wait = min(wait, max(0.0, deadline - time.monotonic()))
+                    if wait <= 0:
+                        return False
+                self._cond.wait(timeout=wait)
+
+    def _flush_worker(self, snapshot, reason):
+        started = time.monotonic()
+        written = existed = 0
+        failed = {}
+        for (cid, tid, pid), line in snapshot.items():
+            try:
+                if self.store.write_line(cid, tid, pid, line):
+                    written += 1
+                else:
+                    existed += 1
+            except OSError as e:
+                failed[(cid, tid, pid)] = line
+                self._log(f"ERROR cache flush write {cid}/{tid}/{pid}: {e}")
+        if existed:
+            # Counted on cache entry but already on disk (counted in a
+            # previous run): repair counter.txt downwards.
+            self.store.adjust_counter(-existed)
+        with self._cond:
+            if failed:      # never drop posts: back into the cache
+                for key, line in failed.items():
+                    if key not in self._posts:
+                        self._posts[key] = line
+                        self._topic_ids.setdefault(key[:2], set()).add(key[2])
+                        self._bytes += len(line) + self.ENTRY_OVERHEAD
+                self.flush_errors += len(failed)
+                self._auto_flush_cooldown_until = time.monotonic() + 60
+            self._flushing = False
+            self._flushing_bytes = 0
+            self._flushing_count = 0
+            self.flush_count += 1
+            self._last_flush_failed = len(failed)
+            self.posts_flushed += written
+            self.last_flush_at = datetime.now().isoformat(timespec="seconds")
+            self.last_flush_posts = written
+            self.last_flush_seconds = round(time.monotonic() - started, 2)
+            self._cond.notify_all()
+        try:
+            self.store.flush_counter(force=True)
+        except OSError:
+            pass
+        self._log(f"cache flush done ({reason}): {written:,} files written"
+                  + (f", {existed:,} already on disk" if existed else "")
+                  + (f", {len(failed):,} FAILED kept in cache" if failed else "")
+                  + f" in {self.last_flush_seconds:.1f}s; cache empty, "
+                    f"scraping continues")
+
+    def stats(self):
+        with self._cond:
+            return {
+                "cache_posts": len(self._posts),
+                "cache_bytes": self._bytes,
+                "cache_mb": round(self._bytes / 1048576, 2),
+                "cache_cap_mb": round(self.cap_bytes / 1048576, 2),
+                "cache_flush_at_mb": round(self.flush_bytes / 1048576, 2),
+                "cache_percent": round(
+                    100.0 * self._total_bytes_locked() / self.cap_bytes, 2),
+                "cache_flushing": self._flushing,
+                "cache_flushing_posts": self._flushing_count,
+                "cache_flushing_mb": round(self._flushing_bytes / 1048576, 2),
+                "cache_flush_count": self.flush_count,
+                "posts_flushed": self.posts_flushed,
+                "cache_flush_errors": self.flush_errors,
+                "last_flush_at": self.last_flush_at,
+                "last_flush_reason": self.last_flush_reason,
+                "last_flush_posts": self.last_flush_posts,
+                "last_flush_seconds": self.last_flush_seconds,
+            }
+
+
+# ------------------------------------------------------------------ proxies
+# Keyless public URL-prefix proxies (opt-in only: they are unreliable
+# and have returned 401/521 under load before).
+PUBLIC_PROXY_TEMPLATES = [
+    "https://api.allorigins.win/raw?url={url}",
+    "https://api.codetabs.com/v1/proxy/?quest={url}",
+    "https://api.cors.lol/?url={url}",
+    "https://proxy.cors.dev/{url}",
+]
+
+
+def mask_proxy(proxy):
+    """scheme://host:port with credentials stripped, safe for UI/logs."""
+    from urllib.parse import urlsplit
+    if "{url}" in proxy or proxy.endswith("/"):
+        return proxy.split("{url}")[0]
+    parts = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    return f"{parts.scheme}://{parts.hostname or ''}" + \
+        (f":{parts.port}" if parts.port else "")
+
+
+class ProxyPool:
+    """Round-robin proxy rotation with per-proxy health/backoff.
+
+    Entries are either http(s) proxies (CONNECT, auth in the URL ok)
+    or URL-prefix templates containing {url} (public proxies).
+    A failing proxy cools down 60s, doubling per consecutive failure
+    to 30min; success resets it. When every proxy is cooling down the
+    caller falls back to a direct request.
+    """
+
+    def __init__(self, proxies=(), public=False):
+        self._lock = threading.Lock()
+        self._i = 0
+        self.set(proxies, public)
+
+    def set(self, proxies=(), public=False):
+        entries = [str(p).strip() for p in (proxies or []) if str(p).strip()]
+        if public:
+            entries += [t for t in PUBLIC_PROXY_TEMPLATES
+                        if t not in entries]
+        with self._lock:
+            old = {e["proxy"]: e for e in getattr(self, "_entries", [])}
+            self._entries = [old.get(p) or {
+                "proxy": p, "ok": 0, "fail": 0, "streak": 0,
+                "bad_until": 0.0, "last_error": ""} for p in entries]
+            self._i = 0
+
+    def __len__(self):
+        with self._lock:
+            return len(self._entries)
+
+    def next(self, exclude=()):
+        """Next healthy proxy in rotation, or None (use direct)."""
+        now = time.monotonic()
+        with self._lock:
+            n = len(self._entries)
+            for _ in range(n):
+                entry = self._entries[self._i % n]
+                self._i += 1
+                if entry["proxy"] in exclude:
+                    continue
+                if entry["bad_until"] <= now:
+                    return entry["proxy"]
+        return None
+
+    def has_healthy(self, exclude=()):
+        now = time.monotonic()
+        with self._lock:
+            return any(e["proxy"] not in exclude and e["bad_until"] <= now
+                       for e in self._entries)
+
+    def mark_ok(self, proxy):
+        with self._lock:
+            for e in self._entries:
+                if e["proxy"] == proxy:
+                    e["ok"] += 1
+                    e["streak"] = 0
+                    e["bad_until"] = 0.0
+
+    def mark_bad(self, proxy, error=""):
+        with self._lock:
+            for e in self._entries:
+                if e["proxy"] == proxy:
+                    e["fail"] += 1
+                    e["streak"] += 1
+                    cooldown = min(1800.0, 60.0 * (2 ** (e["streak"] - 1)))
+                    e["bad_until"] = time.monotonic() + cooldown
+                    e["last_error"] = str(error)[:120]
+                    return cooldown
+        return 0.0
+
+    def stats(self):
+        now = time.monotonic()
+        with self._lock:
+            return [{
+                "proxy": mask_proxy(e["proxy"]),
+                "kind": "public-prefix" if "{url}" in e["proxy"]
+                        or e["proxy"] in PUBLIC_PROXY_TEMPLATES else "proxy",
+                "ok": e["ok"], "fail": e["fail"],
+                "cooling_down_seconds": round(
+                    max(0.0, e["bad_until"] - now), 1),
+                "last_error": e["last_error"],
+            } for e in self._entries]
+
+
 # ------------------------------------------------------------------ config
 @dataclass
 class Config:
@@ -657,6 +1035,9 @@ class Config:
     retries: int = 4
     fsync: bool = False
     proxies: list = field(default_factory=list)
+    public_proxies: bool = False    # keyless public proxies, opt-in
+    cache_mb: float = 5120.0        # RAM cache total: 5GB
+    cache_flush_mb: float = 5120.0  # flush ONLY at 5GB / manual button
 
     @classmethod
     def from_env(cls):
@@ -671,7 +1052,21 @@ class Config:
         c.categories = [int(x) for x in re.split(r"[,\s]+", cats) if x.isdigit()]
         proxies = os.environ.get("PROXY_URLS", "")
         c.proxies = [p.strip() for p in re.split(r"[;,\n]+", proxies) if p.strip()]
+        c.public_proxies = os.environ.get(
+            "PUBLIC_PROXIES", "").lower() in ("1", "true", "yes", "on")
+        c.cache_mb = float(os.environ.get(
+            "CACHE_MB", os.environ.get("RAM_CACHE_MB", c.cache_mb)))
+        c.cache_flush_mb = float(os.environ.get(
+            "CACHE_FLUSH_MB", c.cache_flush_mb))
         return c
+
+    @property
+    def cache_cap_bytes(self):
+        return max(1, int(self.cache_mb * 1048576))
+
+    @property
+    def cache_flush_bytes(self):
+        return max(1, int(min(self.cache_flush_mb, self.cache_mb) * 1048576))
 
     def effective_workers(self):
         if self.workers and self.workers > 0:
@@ -690,7 +1085,10 @@ class Config:
                 "categories": self.categories, "max_topics": self.max_topics,
                 "max_category_pages": self.max_category_pages,
                 "timeout": self.timeout, "retries": self.retries,
-                "fsync": self.fsync, "proxy_count": len(self.proxies)}
+                "fsync": self.fsync, "proxy_count": len(self.proxies),
+                "public_proxies": self.public_proxies,
+                "cache_mb": self.cache_mb,
+                "cache_flush_mb": self.cache_flush_mb}
 
 
 class RateLimiter:
@@ -813,11 +1211,14 @@ class Scraper:
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
-        self._proxy_i = 0
-        self._proxy_bad_until = {}
-        self._reset_stats()
+        self.proxies = ProxyPool(self.config.proxies,
+                                 self.config.public_proxies)
+        self._fetch_local = threading.local()
         self.logs = deque(maxlen=200)
         self.errors = deque(maxlen=50)
+        self.cache = RamCache(self.store, self.config.cache_cap_bytes,
+                              self.config.cache_flush_bytes, log=self.log)
+        self._reset_stats()
         self.categories = []
         self._blocked_until = 0.0
         self._block_streak = 0
@@ -882,44 +1283,59 @@ class Scraper:
             "errors": list(self.errors)[-20:],
             "layout": "<db-root>/<category>/<topic>/<post>.jsonl",
             "http": self._http.stats(),
+            "proxies": self.proxies.stats(),
+            "proxy_count": len(self.proxies),
         })
+        s.update(self.cache.stats())
         return s
 
     # -- fetching ---------------------------------------------------------
-    def _next_proxy(self):
-        proxies = self.config.proxies
-        if not proxies:
-            return None
-        now = time.monotonic()
-        for _ in range(len(proxies)):
-            with self._lock:
-                proxy = proxies[self._proxy_i % len(proxies)]
-                self._proxy_i += 1
-            if self._proxy_bad_until.get(proxy, 0) <= now:
-                return proxy
-        return None
+    def _fetch_via_proxy(self, url, proxy):
+        from urllib.parse import quote
+        headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip",
+                   "Accept": "text/html,application/xhtml+xml"}
+        if "{url}" in proxy:            # public URL-prefix proxy
+            target = proxy.replace("{url}", quote(url, safe=""))
+            opener = urllib.request.build_opener()
+        elif proxy in PUBLIC_PROXY_TEMPLATES:   # prefix, no placeholder
+            target = proxy + url
+            opener = urllib.request.build_opener()
+        else:                           # http(s) CONNECT proxy, auth ok
+            target = url
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        req = urllib.request.Request(target, headers=headers)
+        with opener.open(req, timeout=self.config.timeout) as r:
+            raw = r.read()
+            if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            return raw.decode("utf-8", "replace")
 
-    def _fetch_once(self, url):
+    def _fetch_once(self, url, tried=None):
+        """One attempt. Rotates proxies; direct only when no proxy is
+        configured/healthy. Returns (html, proxy_or_None)."""
+        self._fetch_local.proxy = None
         if self._fetcher:
-            return self._fetcher(url)
-        proxy = self._next_proxy()
+            return self._fetcher(url), None
+        proxy = self.proxies.next(exclude=tried or ())
+        self._fetch_local.proxy = proxy
+        if tried is not None and proxy is not None:
+            tried.add(proxy)
         if not proxy:
             self._http.timeout = self.config.timeout
-            return self._http.get(url)   # keepalive + gzip pipeline
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        req = urllib.request.Request(url, headers={
-            "User-Agent": USER_AGENT, "Accept-Encoding": "gzip",
-            "Accept": "text/html,application/xhtml+xml"})
+            return self._http.get(url), None   # keepalive + gzip pipeline
         try:
-            with opener.open(req, timeout=self.config.timeout) as r:
-                raw = r.read()
-                if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
-                    raw = gzip.decompress(raw)
-                return raw.decode("utf-8", "replace")
-        except Exception:
-            self._proxy_bad_until[proxy] = time.monotonic() + 300
+            html = self._fetch_via_proxy(url, proxy)
+        except Exception as e:
+            code = getattr(e, "code", "")
+            cooldown = self.proxies.mark_bad(
+                proxy, f"HTTP {code}" if code else type(e).__name__)
+            self.log(f"proxy {mask_proxy(proxy)} failed "
+                     f"({f'HTTP {code}' if code else type(e).__name__}), "
+                     f"cooling down {cooldown:.0f}s, rotating")
             raise
+        self.proxies.mark_ok(proxy)
+        return html, proxy
 
     def _note_block(self, code, url):
         """Adaptive global cooldown: 30s doubling to 300s cap on
@@ -938,10 +1354,19 @@ class Scraper:
         return wait
 
     def fetch(self, url):
-        """Rate-limited fetch with adaptive backoff. None on give-up."""
+        """Rate-limited fetch, proxy rotation, adaptive backoff.
+
+        A proxy failure (incl. 401/521 through that proxy) cools that
+        proxy down and rotates to the next one immediately; the global
+        cooldown only applies to direct requests, or once every proxy
+        is cooling down. None on give-up.
+        """
         delay = 1.0
         attempt = blocks = 0
-        while attempt < max(1, self.config.retries) and blocks <= 20:
+        tried_proxies = set()
+        # Each configured proxy gets a turn before giving up.
+        max_attempts = max(1, self.config.retries) + len(self.proxies)
+        while attempt < max_attempts and blocks <= 20:
             cooldown = self._blocked_until - time.monotonic()
             if cooldown > 0 and self._stop.wait(min(cooldown, 5)):
                 return None
@@ -954,17 +1379,29 @@ class Scraper:
                 self.stats["requests"] += 1
                 self._req_times.append(time.monotonic())
             try:
-                result = self._fetch_once(url)
+                result, _proxy = self._fetch_once(url, tried_proxies)
                 with self._lock:
                     self._block_streak = 0
                 return result
             except urllib.error.HTTPError as e:
-                if e.code == 404:
+                via_proxy = bool(getattr(self._fetch_local, "proxy", None))
+                if e.code == 404 and not via_proxy:
                     return None
+                if via_proxy:
+                    # Already cooled down in _fetch_once; rotate on.
+                    if self.proxies.has_healthy(exclude=tried_proxies):
+                        continue
+                    if e.code == 404:
+                        return None
+                    # All proxies tried: fall through to direct next
+                    # attempt (tried set keeps them excluded).
+                    tried_proxies = set(tried_proxies)
+                    if attempt < max_attempts:
+                        continue
                 if e.code in (401, 403, 429, 521):
                     blocks += 1
                     wait = self._note_block(e.code, url)
-                    if attempt >= max(1, self.config.retries):
+                    if attempt >= max_attempts:
                         return None     # cooldown pauses later fetches
                     if self._stop.wait(min(wait, 5)):
                         return None
@@ -974,6 +1411,9 @@ class Scraper:
                     return None
                 delay = min(delay * 2, 30)
             except Exception as e:  # network, timeout, proxy, decode
+                via_proxy = bool(getattr(self._fetch_local, "proxy", None))
+                if via_proxy and self.proxies.has_healthy(exclude=tried_proxies):
+                    continue            # rotate, no global penalty
                 self._err(f"{type(e).__name__}: {e} {url}")
                 if self._stop.wait(delay):
                     return None
@@ -984,7 +1424,9 @@ class Scraper:
     def _scrape_topic(self, topic):
         cid, tid = topic["category_id"], topic["id"]
         expected = int(topic.get("replies") or 0) + 1
-        existing = self.store.existing_ids(cid, tid)
+        # Already have = on disk OR still in the RAM cache.
+        existing = self.store.existing_ids(cid, tid) | \
+            self.cache.topic_ids(cid, tid)
         if self.config.mode == "backfill" and len(existing) >= expected:
             self._bump("topics_skipped_complete")
             self._bump("posts_skipped_existing", len(existing))
@@ -1020,23 +1462,29 @@ class Scraper:
                 post["topic_title"] = title
                 post["topic_author"] = topic.get("author", "")
                 post["scraped_at"] = datetime.now(timezone.utc).isoformat()
-                try:
-                    if self.store.write_post(post):
-                        existing.add(post["id"])
-                        self._bump("posts_written")
-                        with self._lock:
-                            self._write_times.append(time.monotonic())
-                            self.stats["bytes_written"] += len(
-                                json.dumps(post, ensure_ascii=False))
-                    else:
-                        self._bump("posts_skipped_existing")
-                except OSError as e:
-                    self._err(f"write failed {cid}/{tid}/{post['id']}: {e}")
+                # RAM cache only; disk happens on flush (5GB/manual/
+                # stop safety). Never auto-flush below 5GB. counter.txt increments live inside add().
+                if self.cache.add(post, stop=self._stop):
+                    existing.add(post["id"])
+                    self._bump("posts_written")   # = posts cached, run
+                    with self._lock:
+                        self._write_times.append(time.monotonic())
+                        self.stats["bytes_written"] += len(
+                            json.dumps(post, ensure_ascii=False))
+                else:
+                    self._bump("posts_skipped_existing")
         self._bump("topics_done")
 
     def _run(self):
         cfg = self.config
+        if self.cache.stats()["cache_posts"] or \
+                self.cache.stats()["cache_flushing"]:
+            self.log("flushing leftover RAM cache before start…")
+            self.cache.flush_sync("before start")
         self.store = FileStore(cfg.db_root, cfg.fsync)
+        self.cache.store = self.store
+        self.cache.set_limits(cfg.cache_cap_bytes, cfg.cache_flush_bytes)
+        self.proxies.set(cfg.proxies, cfg.public_proxies)
         with self._lock:
             self.stats.update(running=True, phase="categories",
                               started_at=datetime.now().isoformat(),
@@ -1048,6 +1496,10 @@ class Scraper:
                      f"layout <category>/<topic>/<post>.jsonl")
             self.log(f"counter.txt total {total:,} "
                      f"(resumed from {self.store.counter_source})")
+            self.log(f"RAM cache {cfg.cache_mb:.0f} MB total, flush to "
+                     f"disk at {cfg.cache_flush_mb:.0f} MB / manual / stop; "
+                     f"{len(self.proxies)} proxies in rotation"
+                     + (" (incl. public)" if cfg.public_proxies else ""))
             html = self.fetch(f"{BASE}/discuss/")
             cats = parse_categories(html) if html else []
             if cfg.categories:
@@ -1138,10 +1590,19 @@ class Scraper:
                     jobs.put(None)
                 for w in workers:
                     w.join(timeout=5)
-            self.log("stopped" if self._stop.is_set() else "finished")
+            self.log("stopped, flushing cache" if self._stop.is_set()
+                     else "scraping finished, flushing cache")
         except Exception as e:
             self._err(f"fatal {type(e).__name__}: {e}")
         finally:
+            # Stop/finish: empty the RAM cache to disk, always.
+            try:
+                with self._lock:
+                    self.stats["phase"] = "flushing cache"
+                self.cache.flush_sync(
+                    "stop" if self._stop.is_set() else "finished")
+            except Exception as e:
+                self._err(f"cache flush failed: {e}")
             try:
                 self.store.flush_counter(force=True)
             except OSError as e:
@@ -1168,7 +1629,19 @@ class Scraper:
             self.store.flush_counter(force=True)
         except OSError:
             pass
+        if not (self._thread and self._thread.is_alive()):
+            # Idle but posts still cached: empty cache to disk now.
+            # (While running, _run's finally flushes after workers end.)
+            self.cache.flush_async("stop")
         return True
+
+    def flush_cache(self):
+        """UI button: push RAM cache to files now, empty it, continue."""
+        started = self.cache.flush_async("manual")
+        if not started:
+            self.log("cache flush requested: nothing cached / already "
+                     "flushing")
+        return started
 
     def update_config(self, data):
         cfg = self.config
@@ -1185,8 +1658,10 @@ class Scraper:
             cfg.mode = data["mode"]
         if "db_root" in data and str(data["db_root"]).strip():
             cfg.db_root = str(data["db_root"]).strip()
-            if not self.stats["running"]:
+            if not self.stats["running"] and \
+                    not self.cache.stats()["cache_posts"]:
                 self.store = FileStore(cfg.db_root, cfg.fsync)
+                self.cache.store = self.store
                 self.store.load_counter()
         if "categories" in data:
             raw = data["categories"]
@@ -1205,14 +1680,33 @@ class Scraper:
             if isinstance(raw, str):
                 raw = re.split(r"[;,\n]+", raw)
             cfg.proxies = [str(p).strip() for p in raw if str(p).strip()]
+        if "public_proxies" in data:
+            cfg.public_proxies = bool(data["public_proxies"])
+        if "proxies" in data or "public_proxies" in data:
+            self.proxies.set(cfg.proxies, cfg.public_proxies)   # live
+        if "cache_mb" in data:
+            cfg.cache_mb = max(0.001, min(65536.0, float(data["cache_mb"])))
+        if "cache_flush_mb" in data:
+            cfg.cache_flush_mb = max(
+                0.001, min(65536.0, float(data["cache_flush_mb"])))
+        if "cache_mb" in data or "cache_flush_mb" in data:
+            cfg.cache_flush_mb = min(cfg.cache_flush_mb, cfg.cache_mb)
+            self.cache.set_limits(cfg.cache_cap_bytes,
+                                  cfg.cache_flush_bytes)        # live
         return cfg.public()
 
     def count_disk(self):
         self.disk_count = FileStore(self.config.db_root).count_all()
-        if not self.stats["running"]:
+        cached = self.cache.stats()["cache_posts"]
+        if not self.stats["running"] and not cached:
             # Recount is authoritative: repair any counter.txt drift.
+            # (Skipped while posts sit in RAM: disk count excludes them.)
             self.store = FileStore(self.config.db_root, self.config.fsync)
+            self.cache.store = self.store
             self.store.set_counter(self.disk_count["posts"])
+        elif cached:
+            self.log(f"counted {self.disk_count['posts']:,} files on disk; "
+                     f"{cached:,} more in RAM cache, counter.txt left as is")
         return self.disk_count
 
 
@@ -1230,6 +1724,14 @@ def main(argv=None):
     p.add_argument("--category", action="append", type=int, default=[])
     p.add_argument("--max-topics", type=int, default=0)
     p.add_argument("--max-category-pages", type=int, default=0)
+    p.add_argument("--cache-mb", type=float, default=None,
+                   help="RAM cache total MB (default 5120 = 5GB)")
+    p.add_argument("--cache-flush-mb", type=float, default=None,
+                   help="flush cache to disk at this MB (default 5120 = 5GB)")
+    p.add_argument("--proxies", default="",
+                   help="comma/semicolon separated http://host:port list")
+    p.add_argument("--public-proxies", action="store_true",
+                   help="also rotate keyless public proxies (unreliable)")
     p.add_argument("--ui", action="store_true", help="serve the UI instead")
     p.add_argument("--port", type=int, default=8010)
     p.add_argument("--count", action="store_true",
@@ -1240,6 +1742,16 @@ def main(argv=None):
     cfg.cpu_fraction, cfg.queue_size = a.cpu_fraction, a.queue_size
     cfg.mode, cfg.categories = a.mode, a.category
     cfg.max_topics, cfg.max_category_pages = a.max_topics, a.max_category_pages
+    if a.cache_mb:
+        cfg.cache_mb = a.cache_mb
+    if a.cache_flush_mb:
+        cfg.cache_flush_mb = a.cache_flush_mb
+    cfg.cache_flush_mb = min(cfg.cache_flush_mb, cfg.cache_mb)
+    if a.proxies:
+        cfg.proxies = [x.strip() for x in re.split(r"[;,\n]+", a.proxies)
+                       if x.strip()]
+    if a.public_proxies:
+        cfg.public_proxies = True
     scraper = Scraper(cfg)
     if a.count:
         print(json.dumps(scraper.count_disk(), indent=2))

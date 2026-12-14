@@ -30,8 +30,9 @@ padding:9px 16px;font-weight:600;cursor:pointer}button:hover{background:#1d4ed8}
 button.ghost{background:#1c2333;color:#e6e9f0}button.danger{background:#b91c1c}
 .row{display:flex;gap:9px;flex-wrap:wrap;align-items:end}
 label{display:grid;gap:4px;color:#8b94a7;font-size:12px}
-input,select{background:#0b0e14;color:#e6e9f0;border:1px solid #2a3348;
+input,select,textarea{background:#0b0e14;color:#e6e9f0;border:1px solid #2a3348;
 border-radius:8px;padding:8px 10px;min-width:90px}input.wide{min-width:230px}
+textarea{min-width:260px;font:12px ui-monospace,Consolas,monospace}
 table{width:100%;border-collapse:collapse}td,th{padding:6px 8px;text-align:left;
 border-bottom:1px solid #1e2534}th{color:#8b94a7;font-size:12px}
 pre{margin:0;max-height:240px;overflow:auto;white-space:pre-wrap;
@@ -43,13 +44,18 @@ canvas{width:100%;height:110px;display:block}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>Scratch Forum Scraper</h1>
 <span class="sub" id="phase">idle</span><span style="flex:1"></span>
-<button id="start">Start</button><button class="danger" id="stop">Stop</button>
+<button id="start">Start</button>
+<button class="ghost" id="flush">Flush cache to disk</button>
+<button class="danger" id="stop">Stop</button>
 </header><main>
-<div class="card warn"><b>Filesystem only.</b> One file per post:
-<code id="layout"></code>. Millions of files will be slow to list, back up
-and scan — use an SSD and exclude the folder from antivirus real-time scans.
-Resume is by existing files; nothing is stored in a database.
-Live total is in <code>counter.txt</code> in the DB root.</div>
+<div class="card warn"><b>RAM cache first, disk on flush.</b> Posts are
+held in a <b>5GB RAM cache</b> and written one file per post
+(<code id="layout"></code>) ONLY when the cache hits 5GB, you press
+<b>Flush cache to disk</b> (safety flush on Stop/finish) — then it empties and
+scraping continues. A crash before a flush loses cached posts (re-scraped
+next run). Live total is in <code>counter.txt</code> in the DB root.
+Millions of files will be slow to list/back up/scan — SSD, exclude from
+antivirus real-time scans.</div>
 <section class="grid" id="stats"></section>
 <section class="card"><h2>Posts / second (new files) &amp; requests / second</h2>
 <canvas id="chart" width="1000" height="220"></canvas>
@@ -65,13 +71,26 @@ Live total is in <code>counter.txt</code> in the DB root.</div>
 <label>Categories (blank = all)<input id="categories" placeholder="5,6,7"></label>
 <label>Max topics (0 = ∞)<input id="max_topics" type="number" min="0"></label>
 <label>DB root<input id="db_root" class="wide"></label>
-<label>Proxies (one per line)<input id="proxies" class="wide"
-placeholder="http://host:port"></label>
+<label>RAM cache total MB<input id="cache_mb" type="number" min="1"></label>
+<label>Flush at MB<input id="cache_flush_mb" type="number" min="1"></label>
+<label>Proxies (one per line, rotation)<textarea id="proxies" rows="3"
+placeholder="http://host:port"></textarea></label>
+<label>Public proxies<input id="public_proxies" type="checkbox"></label>
 <button id="apply">Apply</button>
 <button class="ghost" id="count">Count files on disk (slow)</button>
-</div><div class="sub">Req/s applies instantly. Workers / DB root / mode /
-categories apply on next Start. Proxy credentials are never shown back.</div>
+</div><div class="sub">Req/s, cache size, flush threshold and proxies apply
+instantly (rotation with per-proxy cooldown; direct is fallback when all
+proxies cool down). Workers / DB root / mode / categories apply on next
+Start. Proxy credentials are never shown back. Public proxies are keyless
+and unreliable — off unless ticked.</div>
 </section>
+<section class="card"><h2>RAM cache</h2>
+<div class="bar"><i id="cachebar"></i></div><div class="sub" id="cachetext"></div>
+</section>
+<section class="card"><h2>Proxies (rotation)</h2>
+<table><thead><tr><th>Proxy</th><th>Kind</th><th>OK</th><th>Failed</th>
+<th>Cooldown</th><th>Last error</th></tr></thead><tbody id="proxies_t"></tbody>
+</table><div class="sub" id="proxies_none"></div></section>
 <section class="card"><h2>Progress</h2>
 <div class="bar"><i id="catbar"></i></div><div class="sub" id="cattext"></div>
 <table><thead><tr><th>Category</th><th>Name</th><th>Topics seen</th>
@@ -85,13 +104,16 @@ const fmt=n=>(n??0).toLocaleString();
 async function post(path,body){await fetch(path,{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});tick()}
 $('start').onclick=()=>post('/api/control',{action:'start'});
+$('flush').onclick=()=>post('/api/control',{action:'flush'});
 $('stop').onclick=()=>post('/api/control',{action:'stop'});
 $('count').onclick=()=>post('/api/control',{action:'count'});
 $('apply').onclick=()=>post('/api/config',{rps:+$('rps').value,
 workers:+$('workers').value,cpu_fraction:+$('cpu').value/100,
 queue_size:+$('queue').value,mode:$('mode').value,
 categories:$('categories').value,max_topics:+$('max_topics').value,
-db_root:$('db_root').value,proxies:$('proxies').value});
+db_root:$('db_root').value,proxies:$('proxies').value,
+public_proxies:$('public_proxies').checked,
+cache_mb:+$('cache_mb').value,cache_flush_mb:+$('cache_flush_mb').value});
 let filled=false;
 function card(t,v,s){return `<div class="card"><h2>${t}</h2>
 <div class="big">${v}</div><div class="sub">${s||''}</div></div>`}
@@ -111,14 +133,23 @@ $('layout').textContent=s.config.db_root+'/<category>/<topic>/<post>.jsonl';
 if(!filled){filled=true;$('rps').value=s.config.rps;
 $('workers').value=s.config.workers;$('cpu').value=Math.round(s.config.cpu_fraction*100);$('queue').value=s.config.queue_size;$('mode').value=s.config.mode;
 $('categories').value=(s.config.categories||[]).join(',');
-$('max_topics').value=s.config.max_topics;$('db_root').value=s.config.db_root}
+$('max_topics').value=s.config.max_topics;$('db_root').value=s.config.db_root;
+$('cache_mb').value=s.config.cache_mb;$('cache_flush_mb').value=s.config.cache_flush_mb;
+$('public_proxies').checked=!!s.config.public_proxies}
 hist.push([s.posts_per_second,s.measured_rps]);if(hist.length>120)hist.shift();
 draw();
 const disk=s.disk_count?fmt(s.disk_count.posts)+' files on disk':'not counted';
 $('stats').innerHTML=[
 card('Total posts',fmt(s.counter_total),s.counter_path+' · live counter'),
-card('Posts written',fmt(s.posts_written),'this run · '+disk),
-card('Posts / second',s.posts_per_second,'new files only'),
+card('Posts cached',fmt(s.posts_written),'this run · '+disk),
+card('RAM cache',s.cache_mb+' / '+s.cache_cap_mb+' MB',
+fmt(s.cache_posts)+' posts in RAM'+(s.cache_flushing?
+' · FLUSHING '+fmt(s.cache_flushing_posts)+' posts ('+s.cache_flushing_mb+' MB)':'')),
+card('Flushed to disk',fmt(s.posts_flushed),
+s.cache_flush_count+' flushes'+(s.last_flush_at?' · last '+s.last_flush_at+
+' ('+s.last_flush_reason+', '+fmt(s.last_flush_posts)+' posts, '+
+s.last_flush_seconds+'s)':'')+(s.cache_flush_errors?' · '+s.cache_flush_errors+' errors kept in cache':'')),
+card('Posts / second',s.posts_per_second,'new posts into cache'),
 card('Requests / second',s.measured_rps,fmt(s.requests)+' total'),
 card('Skipped existing',fmt(s.posts_skipped_existing),'resume by files'),
 card('Topics done',fmt(s.topics_done),fmt(s.topics_seen)+' seen · '+
@@ -128,6 +159,16 @@ card('Errors',fmt(s.request_errors),(s.blocked_for_seconds?('blocked '+s.blocked
 card('Queue',fmt(s.queue_depth),'max '+fmt(s.config.queue_size)+' · '+s.config.effective_workers+' workers · '+Math.round(s.config.cpu_fraction*100)+'% CPU'),
 card('DB root',s.config.db_root,'<category>/<topic>/<post>.jsonl')
 ].join('');
+$('cachebar').style.width=Math.min(100,s.cache_percent)+'%';
+$('cachetext').textContent=s.cache_mb+' MB cached + '+s.cache_flushing_mb+
+' MB flushing of '+s.cache_cap_mb+' MB total · flushes at '+
+s.cache_flush_at_mb+' MB or Flush button · '+fmt(s.cache_posts)+' posts in RAM';
+$('proxies_t').innerHTML=(s.proxies||[]).map(x=>`<tr><td>${x.proxy}</td>
+<td>${x.kind}</td><td>${fmt(x.ok)}</td><td>${fmt(x.fail)}</td>
+<td>${x.cooling_down_seconds?x.cooling_down_seconds+'s':'—'}</td>
+<td>${x.last_error||''}</td></tr>`).join('');
+$('proxies_none').textContent=(s.proxies&&s.proxies.length)?'':
+'No proxies configured — direct connection. Add proxies above or set PROXY_URLS.';
 const pct=s.categories_total?100*s.categories_done/s.categories_total:0;
 $('catbar').style.width=pct+'%';
 $('cattext').textContent=fmt(s.categories_done)+' of '+
@@ -168,7 +209,13 @@ def make_handler(scraper):
                             "counter_total": s["counter_total"],
                             "counter_path": s["counter_path"],
                             "posts_written": s["posts_written"],
-                            "posts_per_second": s["posts_per_second"]})
+                            "posts_per_second": s["posts_per_second"],
+                            "cache_posts": s["cache_posts"],
+                            "cache_mb": s["cache_mb"],
+                            "cache_cap_mb": s["cache_cap_mb"],
+                            "cache_flushing": s["cache_flushing"],
+                            "posts_flushed": s["posts_flushed"],
+                            "proxy_count": s["proxy_count"]})
             else:
                 self._send({"error": "not found"}, status=404)
 
@@ -186,6 +233,8 @@ def make_handler(scraper):
                     scraper.stop()
                 elif action == "count":
                     scraper.count_disk()
+                elif action == "flush":
+                    scraper.flush_cache()
                 else:
                     return self._send({"error": "unknown action"}, status=400)
                 self._send({"ok": True})

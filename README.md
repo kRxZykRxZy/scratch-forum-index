@@ -25,7 +25,32 @@ position, url, scraped_at). Default root is `C:/db` on Windows,
 Resume is by existing files: a topic folder already holding
 `replies + 1` post files is skipped with no network request, and
 existing post files are never overwritten. Stop any time (UI Stop,
-Ctrl+C, kill it) and start again to continue.
+Ctrl+C) and start again to continue.
+
+## RAM cache (5GB) + proxies
+
+Posts are **not written straight to disk**. They accumulate in a
+**5GB RAM cache** (`CACHE_MB=5120`) and are flushed to the files above
+**only when the cache hits 5GB** (`CACHE_FLUSH_MB=5120`), when you press
+**Flush cache to disk** in the UI, or as a safety flush on Stop/finish
+so RAM posts are not lost when the process exits. Never flushed
+periodically. Flushing empties the cache and scraping continues
+automatically; while a 5GB flush is writing, producers wait
+(backpressure) so total RAM stays within the 5GB cap. `counter.txt`
+increments live as posts enter the cache. **Crash/power loss before a
+flush loses cached posts** — they are re-scraped next run (resume is by
+files), and `counter.txt` may overcount until "Count files on disk"
+repairs it. Cache size / flush threshold are editable live in the UI
+(`--cache-mb` / `--cache-flush-mb` on the CLI).
+
+Proxies rotate per request with per-proxy health/backoff (failing proxy
+cools down 60s, doubling to 30min; direct is the fallback when all
+proxies are cooling down). Set `PROXY_URLS=http://host1:port;http://host2:port`
+(auth in URL ok, never shown in UI/logs), the UI proxies box, or
+`--proxies`. Keyless public proxies (allorigins/codetabs/cors.lol/
+cors.dev) are opt-in only: `PUBLIC_PROXIES=1` / UI tickbox /
+`--public-proxies` — they are unreliable and have returned 401/521
+under load.
 
 > **Warning: millions of files are slow.** The full forum is ~8.2M
 > posts, so ~8.2M files plus ~750k topic folders. Listing, backing up,
@@ -55,7 +80,7 @@ Plain Python, UI or headless:
 
 ```powershell
 py scraper_ui.py                  # UI + autostart, localhost:8010
-py scraper.py --rps 10   # 50% CPU default, queue 5000
+py scraper.py --rps 10   # 50% CPU, queue 5000, 5GB RAM cache
 py scraper.py --category 7 --max-topics 100
 py scraper.py --mode latest
 py scraper.py --count             # count existing files (slow)
@@ -63,12 +88,16 @@ py scraper.py --count             # count existing files (slow)
 
 ## UI
 
-Dark app-like dashboard: live cards (posts written, posts/s = new
-files only, req/s, skipped existing, topics, categories, errors),
-posts/s + req/s chart, category progress table, logs/errors, and
-controls — Start/Stop, req/s (applies live), workers, mode
-(backfill/latest), categories, max topics, DB root, proxies.
-Workers/DB root/mode/categories apply on next Start.
+Dark app-like dashboard: live cards (total posts/counter.txt, posts
+cached, RAM cache MB/posts + flushing state, flushed to disk, posts/s,
+req/s, skipped existing, topics, categories, errors), cache bar,
+proxy rotation table (masked, ok/failed/cooldown), posts/s + req/s
+chart, category progress table, logs/errors, and controls —
+Start/Stop, **Flush cache to disk**, req/s (live), workers, CPU %,
+queue, mode (backfill/latest), categories, max topics, DB root,
+RAM cache MB, flush-at MB, proxies + public-proxies tickbox.
+Workers/DB root/mode/categories apply on next Start; req/s, cache
+limits and proxies apply instantly.
 
 HTTP 401/521 from Scratch usually means the IP (e.g. a VPN exit) is
 blocked; the scraper backs off 60s instead of hammering. Change VPN

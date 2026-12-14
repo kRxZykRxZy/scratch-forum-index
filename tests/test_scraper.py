@@ -190,3 +190,163 @@ class PipelineTests(unittest.TestCase):
         wait = s._note_block(521, "x")   # same window: no multiplication
         self.assertEqual(s._block_streak, 1)
         self.assertLessEqual(wait, 30)
+
+class RamCacheTests(unittest.TestCase):
+    def _post(self, pid, body="x"):
+        return {"id": pid, "topic_id": 42, "category_id": 7,
+                "body_text": body}
+    def test_manual_flush_counter_live_no_disk_until_flush(self):
+        from scraper import RamCache
+        with tempfile.TemporaryDirectory() as d:
+            store = FileStore(d); store.ensure_counter()
+            cache = RamCache(store, cap_bytes=10**9, flush_bytes=10**9)
+            self.assertTrue(cache.add(self._post(100)))
+            self.assertTrue(cache.add(self._post(101)))
+            self.assertFalse(cache.add(self._post(100)))   # dup in cache
+            # Nothing on disk yet, but counter.txt is live.
+            self.assertFalse((Path(d)/"7"/"42"/"100.jsonl").exists())
+            store.flush_counter()
+            self.assertEqual((Path(d)/"counter.txt").read_text().strip(), "2")
+            self.assertEqual(cache.topic_ids(7, 42), {100, 101})
+            self.assertTrue(cache.flush_sync("manual"))
+            self.assertTrue((Path(d)/"7"/"42"/"100.jsonl").exists())
+            self.assertEqual(cache.stats()["cache_posts"], 0)   # emptied
+            self.assertEqual(cache.stats()["posts_flushed"], 2)
+            store.flush_counter()
+            self.assertEqual((Path(d)/"counter.txt").read_text().strip(), "2")
+    def test_auto_flush_at_threshold_then_continue(self):
+        from scraper import RamCache
+        with tempfile.TemporaryDirectory() as d:
+            store = FileStore(d); store.ensure_counter()
+            # ~200B/entry with overhead: flush after ~3 posts.
+            cache = RamCache(store, cap_bytes=700, flush_bytes=700)
+            for pid in range(100, 110):
+                self.assertTrue(cache.add(self._post(pid)))
+            self.assertTrue(cache.flush_sync("manual"))
+            self.assertEqual(store.count_all()["posts"], 10)
+            self.assertEqual(store.counter_value(), 10)
+            self.assertGreaterEqual(cache.stats()["cache_flush_count"], 2)
+    def test_backpressure_cap_never_exceeded(self):
+        from scraper import RamCache
+        with tempfile.TemporaryDirectory() as d:
+            store = FileStore(d); store.ensure_counter()
+            cache = RamCache(store, cap_bytes=700, flush_bytes=700)
+            peak = 0
+            for pid in range(100, 130):
+                cache.add(self._post(pid, "y" * 50))
+                st = cache.stats()
+                peak = max(peak, st["cache_bytes"] +
+                           int(st["cache_flushing_mb"] * 1048576))
+            cache.flush_sync("manual")
+            self.assertEqual(store.count_all()["posts"], 30)
+            self.assertLessEqual(peak, 700 + 400)  # one entry slack
+    def test_flush_failure_kept_in_cache(self):
+        from scraper import RamCache
+        with tempfile.TemporaryDirectory() as d:
+            store = FileStore(d); store.ensure_counter()
+            cache = RamCache(store, cap_bytes=10**9, flush_bytes=10**9)
+            cache.add(self._post(100))
+            orig = store.write_line
+            store.write_line = lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+            cache.flush_sync("manual")
+            self.assertEqual(cache.stats()["cache_posts"], 1)  # not lost
+            self.assertEqual(cache.stats()["cache_flush_errors"], 1)
+            store.write_line = orig
+            cache.flush_sync("manual")
+            self.assertEqual(cache.stats()["cache_posts"], 0)
+            self.assertTrue((Path(d)/"7"/"42"/"100.jsonl").exists())
+    def test_defaults_5gb_never_flush_below(self):
+        c = Config()
+        self.assertEqual((c.cache_mb, c.cache_flush_mb), (5120.0, 5120.0))
+        self.assertEqual(c.cache_cap_bytes, 5 * 1024**3)
+        self.assertEqual(c.cache_flush_bytes, 5 * 1024**3)
+        s = Scraper(Config(db_root="db"))
+        s.update_config({"cache_mb": 512, "cache_flush_mb": 9999})
+        self.assertEqual(s.config.cache_flush_mb, 512)  # clamped to cap
+        self.assertEqual(s.cache.cap_bytes, 512 * 1048576)
+
+class ProxyTests(unittest.TestCase):
+    def test_rotation_health_masking(self):
+        from scraper import ProxyPool, mask_proxy
+        pool = ProxyPool(["http://user:secret@1.2.3.4:8080",
+                          "http://5.6.7.8:3128"])
+        self.assertEqual(pool.next(), "http://user:secret@1.2.3.4:8080")
+        self.assertEqual(pool.next(), "http://5.6.7.8:3128")
+        self.assertEqual(pool.next(), "http://user:secret@1.2.3.4:8080")
+        pool.mark_bad("http://user:secret@1.2.3.4:8080", "HTTP 521")
+        self.assertEqual(pool.next(), "http://5.6.7.8:3128")  # cooled down
+        self.assertFalse(pool.has_healthy(
+            exclude={"http://5.6.7.8:3128"}))
+        pool.mark_ok("http://5.6.7.8:3128")
+        stats = pool.stats()
+        self.assertNotIn("secret", json.dumps(stats))   # masked
+        self.assertEqual(stats[0]["proxy"], "http://1.2.3.4:8080")
+        self.assertGreater(stats[0]["cooling_down_seconds"], 0)
+        self.assertEqual(mask_proxy("http://u:p@h:9"), "http://h:9")
+    def test_public_proxies_opt_in(self):
+        from scraper import ProxyPool
+        self.assertEqual(len(ProxyPool([], public=False)), 0)
+        pool = ProxyPool([], public=True)
+        self.assertEqual(len(pool), 4)
+        self.assertTrue(all(x["kind"] == "public-prefix"
+                            for x in pool.stats()))
+    def test_fetch_rotates_past_bad_proxy(self):
+        # Two dead proxies + direct fallback: fetch still succeeds via
+        # a local server standing in for Scratch, proxies cooled down.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                body = b"<html>ok</html>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/discuss/"
+            cfg = Config(db_root="db", rps=1000, retries=4, timeout=2,
+                         proxies=["http://127.0.0.1:1", "http://127.0.0.1:2"])
+            s = Scraper(cfg)
+            import os
+            from unittest import mock
+            # urllib bypasses proxies for no_proxy hosts (127.0.0.1 in CI)
+            with mock.patch.dict(os.environ, {"no_proxy": "", "NO_PROXY": ""}):
+                self.assertIn("ok", s.fetch(url))
+            stats = s.snapshot()["proxies"]
+            self.assertEqual([x["fail"] for x in stats], [1, 1])
+            self.assertTrue(all(x["cooling_down_seconds"] > 0
+                                for x in stats))
+        finally:
+            server.shutdown()
+    def test_ui_flush_button_and_cache_stats(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Config(db_root=d, rps=1000, workers=1,
+                         cache_mb=5120, cache_flush_mb=5120)
+            s = Scraper(cfg, fetcher=fake_fetch)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(s))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                page = urllib.request.urlopen(base + "/").read().decode()
+                self.assertIn("Flush cache to disk", page)
+                self.assertIn("RAM cache", page)
+                s.store.ensure_counter()
+                s.cache.add({"id": 100, "topic_id": 42, "category_id": 7})
+                api = json.loads(urllib.request.urlopen(base + "/api").read())
+                self.assertEqual(api["cache_posts"], 1)
+                self.assertEqual(api["cache_cap_mb"], 5120)
+                self.assertFalse((Path(d)/"7"/"42"/"100.jsonl").exists())
+                req = urllib.request.Request(
+                    base + "/api/control",
+                    data=json.dumps({"action": "flush"}).encode(),
+                    headers={"Content-Type": "application/json"})
+                self.assertTrue(json.loads(
+                    urllib.request.urlopen(req).read())["ok"])
+                s.cache.flush_sync("manual")
+                self.assertTrue((Path(d)/"7"/"42"/"100.jsonl").exists())
+                health = json.loads(
+                    urllib.request.urlopen(base + "/health").read())
+                self.assertEqual(health["posts_flushed"], 1)
+            finally:
+                server.shutdown()

@@ -8,6 +8,10 @@ services:
       SCRAPE_WORKERS: "0"
       SCRAPE_CPU_FRACTION: "0.5"
       SCRAPE_QUEUE_SIZE: "5000"
+      CACHE_MB: "5120"        # 5GB RAM cache total
+      CACHE_FLUSH_MB: "5120"  # flush ONLY at 5GB / manual button
+      # PROXY_URLS: "http://host1:port;http://host2:port"
+      # PUBLIC_PROXIES: "1"   # keyless public proxies (unreliable)
     volumes:
       # Windows: C:/db on the host. Change the left side if needed.
       - C:/db:/db
