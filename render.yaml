@@ -16,13 +16,15 @@ services:
       - key: SECONDARY_TURSO_ACCOUNTS
         sync: false        # turso://host;token;turso://host2;token2 (secret, only used when TURSO_ROLLOVER=1)
       - key: SCRAPE_ON_START
-        value: "1"
+        value: "0"
       - key: SCRAPE_INTERVAL_MINUTES
         value: "30"
       - key: SCRAPE_MODE
-        value: "backfill"  # first run: full backfill, keep running, resume, then recheck loop
+        value: "off"  # SITE-ONLY on Render; local binary scrapes
       - key: SCRAPE_LIFECYCLE
-        value: "1"  # backfill all -> wait -> reindex newest -> loop
+        value: "0"
+      - key: SITE_ONLY
+        value: "1"
       - key: REINDEX_INTERVAL_MINUTES
         value: "30"
       - key: SCRAPE_RPS
@@ -74,6 +76,6 @@ services:
       - key: JSONPAD_ITEM
         value: "4c528d19-5698-4dd4-b4ff-5a04c0727d0c"
       - key: JSONPAD_SYNC_SECONDS
-        value: "120"  # update counter JSON every 2 min (720/day, mind plan limits); Turso authoritative
+        value: "30"  # site pulls counter JSON every 30s (read-only) (720/day, mind plan limits); Turso authoritative
       - key: CACHE_MB
         value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)

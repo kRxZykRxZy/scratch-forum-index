@@ -58,6 +58,7 @@ Speed design (Turso concurrent writes):
 """
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import contextlib
 import gzip
@@ -382,6 +383,57 @@ class _Redirect(Exception):
         self.location = location
 
 
+
+class ProxyPool:
+    """PROXY_URLS rotation (~100 IPs/locations): round-robin per
+    request, per-proxy health + exponential backoff on failure.
+    Format: comma/semicolon/newline separated
+    http://[user:pass@]host:port entries. Empty = direct."""
+    def __init__(self, raw: str | None = None):
+        raw = os.environ.get("PROXY_URLS", "") if raw is None else raw
+        self.proxies = [x.strip() for x in
+                        raw.replace(";", ",").replace("\n", ",").split(",")
+                        if x.strip()]
+        # Keyless public proxies + direct, rotated with PROXY_URLS.
+        # PUBLIC_PROXIES=1 (local scraper default via scraper.py/.env).
+        if os.environ.get("PUBLIC_PROXIES", "").lower() in ("1", "true", "yes"):
+            self.proxies = ["direct",
+                "prefix:https://api.allorigins.win/raw?url={url}",
+                "prefix:https://api.codetabs.com/v1/proxy?quest={url}",
+                "prefix:https://api.cors.lol/?url={url}",
+                "prefix:https://proxy.cors.dev/{url}"] + self.proxies
+        self._i = 0; self._lock = threading.Lock()
+        self._health = {p: {"ok": 0, "fail": 0, "backoff_until": 0.0,
+                            "fails_streak": 0} for p in self.proxies}
+    def next(self):
+        if not self.proxies: return None  # direct
+        now = time.monotonic()
+        with self._lock:
+            for _ in range(len(self.proxies)):
+                proxy = self.proxies[self._i % len(self.proxies)]; self._i += 1
+                if self._health[proxy]["backoff_until"] <= now: return proxy
+            return min(self.proxies, key=lambda p: self._health[p]["backoff_until"])
+    def record(self, proxy, ok: bool):
+        if not proxy or proxy not in self._health: return
+        with self._lock:
+            h = self._health[proxy]
+            if ok: h["ok"] += 1; h["fails_streak"] = 0; h["backoff_until"] = 0.0
+            else:
+                h["fail"] += 1; h["fails_streak"] += 1
+                h["backoff_until"] = time.monotonic() + min(300, 2 ** min(h["fails_streak"], 8))
+    def stats(self):
+        now = time.monotonic()
+        with self._lock:
+            return {"configured": len(self.proxies),
+                    "healthy": sum(1 for h in self._health.values() if h["backoff_until"] <= now),
+                    "ok": sum(h["ok"] for h in self._health.values()),
+                    "fail": sum(h["fail"] for h in self._health.values()),
+                    "proxies": [{"host": (p if p == "direct" else urllib.parse.urlsplit(p[7:] if p.startswith("prefix:") else p).hostname),
+                                 "port": urllib.parse.urlsplit(p).port,
+                                 **{k: h[k] for k in ("ok", "fail")},
+                                 "backoff_s": max(0, round(h["backoff_until"] - now, 1))}
+                                for p, h in list(self._health.items())[:20]]}
+
 class Fetcher:
     """Thread-safe fetcher; every attempt passes the shared limiter.
 
@@ -397,7 +449,8 @@ class Fetcher:
 
     def __init__(self, rps: float, user_agent: str,
                  limiter: RateLimiter | None = None,
-                 max_connections: int = 64):
+                 max_connections: int = 64, proxy_urls: str | None = None):
+        self.proxies = ProxyPool(proxy_urls)
         self.limiter = limiter if limiter is not None else RateLimiter(rps)
         self.user_agent = user_agent
         self.max_connections = max(1, int(max_connections))
@@ -433,9 +486,28 @@ class Fetcher:
                 if remaining <= 0:
                     raise TimeoutError("HTTP connection pool exhausted")
                 self._pool_cond.wait(timeout=min(remaining, 1.0))
-        scheme, host, port = key
+        scheme, host, port = key[:3]
+        proxy = key[3] if len(key) > 3 else None
         try:
-            if scheme == "https":
+            if proxy:
+                pp = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+                conn = http.client.HTTPConnection(pp.hostname, pp.port or 80, timeout=8)
+                if scheme == "https":
+                    headers = {}
+                    if pp.username:
+                        cred = base64.b64encode(f"{urllib.parse.unquote(pp.username)}:{urllib.parse.unquote(pp.password or '')}".encode()).decode()
+                        headers["Proxy-Authorization"] = f"Basic {cred}"
+                    conn.set_tunnel(host, port, headers=headers)
+                    if self._ssl_context is None:
+                        self._ssl_context = ssl.create_default_context()
+                    conn._context = self._ssl_context  # HTTPS via CONNECT
+                    # Wrap after connect below via connect() override:
+                    orig_connect = conn.connect
+                    def _connect(orig=orig_connect, c=conn):
+                        orig()
+                        c.sock = self._ssl_context.wrap_socket(c.sock, server_hostname=host)
+                    conn.connect = _connect
+            elif scheme == "https":
                 if self._ssl_context is None:
                     context = ssl.create_default_context()
                     try:
@@ -493,16 +565,24 @@ class Fetcher:
                     "pool_total": self._pool_total,
                     "pool_idle": sum(len(v) for v in self._idle.values()),
                     "encodings": dict(self._encodings),
-                    "accept_encoding": _accept_encoding()}
+                    "accept_encoding": _accept_encoding(), "proxies": self.proxies.stats()}
 
     # -- fetching -------------------------------------------------------
     def _fetch_once(self, url: str) -> str:
         """One GET (no redirect following; raises _Redirect)."""
+        entry = self.proxies.next()
+        if entry and entry.startswith("prefix:"):
+            template = entry[7:]
+            url = template.format(
+                url=urllib.parse.quote(url, safe="")) \
+                if "{url}" in template else template + url
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme or "https"
         host = parts.hostname or ""
         port = parts.port or (443 if scheme == "https" else 80)
-        key = (scheme, host, port)
+        proxy = None if entry in (None, "direct") or \
+            (entry or "").startswith("prefix:") else entry
+        key = (scheme, host, port, proxy)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
@@ -510,10 +590,17 @@ class Fetcher:
         for stale_retry in range(2):
             conn, reused = self._checkout(key, force_new=force_new)
             try:
-                conn.request("GET", path, headers={
+                req_path, headers = path, {
                     "User-Agent": self.user_agent, "Accept": "text/html",
                     "Accept-Encoding": _accept_encoding(),
-                    "Connection": "keep-alive"})
+                    "Connection": "keep-alive"}
+                if proxy and scheme == "http":
+                    req_path = url
+                    pp = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+                    if pp.username:
+                        cred = base64.b64encode(f"{urllib.parse.unquote(pp.username)}:{urllib.parse.unquote(pp.password or '')}".encode()).decode()
+                        headers["Proxy-Authorization"] = f"Basic {cred}"
+                conn.request("GET", req_path, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
             except (http.client.RemoteDisconnected, BrokenPipeError,
@@ -527,6 +614,7 @@ class Fetcher:
                     continue
                 raise
             except BaseException:
+                self.proxies.record(entry, False)
                 self._checkin(key, conn, reusable=False)
                 raise
             self._checkin(key, conn, reusable=not resp.will_close)
@@ -544,8 +632,11 @@ class Fetcher:
                     raise _Redirect(
                         urllib.parse.urljoin(url, location))
             if resp.status >= 400:
+                if resp.status in (407, 429, 502, 503):
+                    self.proxies.record(entry, False)
                 raise urllib.error.HTTPError(
                     url, resp.status, resp.reason, resp.headers, None)
+            self.proxies.record(entry, True)
             decoded = _decode_body(raw, encoding)
             with self._pool_cond:
                 self._stats["decoded_bytes"] += len(decoded)
@@ -1643,7 +1734,7 @@ class Scraper:
             categories = [c for c in categories if c["id"] in category_ids]
         category_cursors = self.db.get_states(
             [f"category_page:{c['id']}" for c in categories])
-        window_size = 32
+        window_size = 4  # small: cursor/checkpoints land often; 32-page windows looped on restart
 
         with self._writes():
             for category in categories:
@@ -1810,6 +1901,12 @@ class Scraper:
                     # before enumerating the next window/category.
                     self._scrape_topics_parallel(states)
                     topic_write.result()
+                    # Persist cursors/posts promptly: restart must
+                    # not re-enumerate this window for hours.
+                    try:
+                        self.db.request_flush_async(reason="window")
+                    except Exception:
+                        pass
 
                     done_topic_ids = skipped_done | {
                         s["topic"]["id"] for s in states if s["done"]}

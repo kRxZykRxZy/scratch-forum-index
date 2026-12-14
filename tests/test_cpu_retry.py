@@ -129,6 +129,7 @@ class FlakyScraper:
 
 class RetryResumeTests(unittest.TestCase):
     def setUp(self):
+        CONFIG.site_only = False
         self.tmp = tempfile.TemporaryDirectory()
         self.db = sqlite_db(self.tmp.name)
         self.cache = LatestPostsCache(100_000_000)

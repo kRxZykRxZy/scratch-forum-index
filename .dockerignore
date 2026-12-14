@@ -1,0 +1,7 @@
+.git
+frontend/node_modules
+dist
+build
+__pycache__
+*.spec
+forum_index/_embedded_env.py

@@ -38,6 +38,9 @@ def _candidates() -> list[str]:
     if explicit:
         return [explicit]  # explicit path is authoritative
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "_MEIPASS", None):  # PyInstaller onefile
+        for name in names:
+            paths.append(os.path.join(sys._MEIPASS, "cpp", name))
     for name in names:
         paths.append(os.path.join(root, "cpp", name))
         paths.append(os.path.join(root, name))

@@ -1193,7 +1193,11 @@ class Database:
             if self._closed:
                 break
             try:
-                self._jsonpad_update()
+                if getattr(self.config, "site_only", False):
+                    self._jsonpad_pull()  # site reads, never writes
+                    self._load_posts_count_state()
+                else:
+                    self._jsonpad_update()
             except Exception as exc:  # noqa: BLE001
                 self._jsonpad_error = str(exc)[:200]
 
@@ -1204,21 +1208,17 @@ class Database:
         with self._activity_lock:
             if new_count:
                 self._recent_new_post_events.append((at, int(new_count)))
-            if accepted_count:
-                self._recent_accepted_post_events.append(
-                    (at, int(accepted_count)))
-            if new_count or accepted_count:
+            # Accepted/duplicates/topic enumeration NEVER count
+            # toward posts/sec: real new unique posts only.
+            if new_count:
                 self._last_post_activity_at = at
             cutoff = at - 180.0
-            for events in (self._recent_new_post_events,
-                           self._recent_accepted_post_events):
+            for events in (self._recent_new_post_events,):
                 while events and events[0][0] < cutoff:
                     events.popleft()
 
     def note_topic_activity(self, count: int) -> None:
-        """Enumeration activity (topics seen on list pages).
-        PPS fallback while enumerating already-indexed regions:
-        topics/s activity instead of a frozen 0."""
+        """Enumeration activity. Diagnostic only; never PPS."""
         if not count:
             return
         at = time.monotonic()
@@ -1537,7 +1537,7 @@ class Database:
     def posts_per_second(
             self, window: float = POSTS_PER_SECOND_WINDOW,
             now: float | None = None) -> float | None:
-        """Indexed posts/sec, never 0 while scraping.
+        """Real new unique posts/sec (0 when none, incl. enumeration).
 
         Primary: live-total delta (DB counter + buffered new,
         high-water held) over rolling 60s and recent 15s windows,
@@ -1571,8 +1571,7 @@ class Database:
                          if live_total >= samples[-1][1] - max(
                              1000, samples[-1][1] // 20)
                          else live_total))
-        activity = max(self._activity_posts_per_second(now),
-                       self._topic_activity_per_second(now))
+        activity = self._activity_posts_per_second(now)
         if len(samples) < 2:
             return activity if activity > 0 else None
         latest_at, latest_total = samples[-1]
@@ -3245,10 +3244,21 @@ class Database:
             sql = (f"SELECT key, value FROM scrape_state "
                    f"WHERE key IN ({marks})")
             if self._parallel_secondaries:
-                shard_rows = [row for _idx, rows in
-                              self._query_all_shards(
-                                  sql, chunk, timeout=5.0)
-                              for row in rows]
+                # scrape_state replicates to every secondary:
+                # one shard answers (stale copy only re-scrapes
+                # duplicates, never loses posts). Querying all
+                # shards made enumeration wait on the slowest.
+                shard_rows = None
+                last_exc = None
+                for idx in self._available_shard_indices():
+                    try:
+                        shard_rows = self._query_shard(
+                            idx, sql, chunk, timeout=5.0)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                if shard_rows is None:
+                    raise last_exc or RuntimeError("no shard")
             else:
                 shard_rows = self.query(sql, chunk)
             for row in shard_rows:

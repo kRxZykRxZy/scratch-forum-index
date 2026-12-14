@@ -147,6 +147,46 @@ rate is the ceiling — they just make sure fetch+parse+Turso-write latency
 never leaves the allowed rate unused (the old single-threaded loop lost
 time on every Turso round-trip).
 
+### Split: Render site-only + local scraper binary
+
+Render runs **site only** (`SITE_ONLY=1`, `SCRAPE_MODE=off`,
+`SCRAPE_ON_START=0` in render.yaml): UI/search/admin read
+Turso + JSONPad, 100MB latest-posts cache for searches, count
+endpoints from Turso counter/JSONPad pull (read-only, never
+writes JSONPad). Scraping on Render free looped re-enumerating
+category 7 and flapped 503, so it is disabled there.
+
+Local scraper writes Turso secondaries + JSONPad, 100% CPU:
+
+    python3 scraper.py            # lifecycle (default)
+    python3 scraper.py backfill   # or latest / stats
+
+Single binary, .env embedded as defaults, no external files:
+
+    # Windows
+    py -m pip install pyinstaller
+    py build_scraper.py
+    dist\scratch-forum-scraper.exe
+    # Linux
+    python3 -m pip install pyinstaller
+    python3 build_scraper.py
+    ./dist/scratch-forum-scraper
+
+Real environment variables override embedded defaults.
+
+Proxies: set `PROXY_URLS=http://user:pass@host:port,...` (~100
+entries, comma/semicolon separated) in .env; keyless public proxies (allorigins raw, codetabs quest, cors.lol, proxy.cors.dev) + direct rotate by default locally (`PUBLIC_PROXIES=1`, set 0 to disable) before building the
+binary / docker compose; rotation per request, per-proxy health
++ exponential backoff, stats in scraper UI. Empty = direct.
+
+Docker (site + scraper + UI):
+    docker compose up --build
+    site http://localhost:8000  scraper UI http://localhost:8010
+    # or: docker build -t sfi-site . && docker run -p 8000:8000 --env-file .env sfi-site
+    #     docker build -f Dockerfile.scraper -t sfi-scraper . && docker run -p 8010:8010 --env-file .env sfi-scraper
+`/api/posts-per-second` = real new unique posts/sec only
+(enumeration/duplicates = 0).
+
 ### Scraper lifecycle (default, keeps running)
 
 On first deploy/start (`SCRAPE_MODE=backfill`, the render.yaml default;

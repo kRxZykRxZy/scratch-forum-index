@@ -229,7 +229,7 @@ class AsyncFlushTests(unittest.TestCase):
             text = fh.read()
         self.assertIn('key: DB_FLUSH_SECONDS\n        value: "60"', text)
         self.assertIn('key: JSONPAD_SYNC_SECONDS\n'
-                      '        value: "120"', text)
+                      '        value: "30"', text)
         self.assertIn('key: DB_BUFFER_MAX_BYTES\n'
                       '        value: "100000000"', text)
         self.assertNotIn("DB_BUFFER_MAX_ROWS", text)

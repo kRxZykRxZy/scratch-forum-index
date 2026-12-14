@@ -12,3 +12,8 @@ cpp/*.dll
 cpp/*.dylib
 cpp/*.o
 cpp/*.obj
+
+forum_index/_embedded_env.py
+dist/
+build/
+*.spec

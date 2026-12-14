@@ -1,0 +1,14 @@
+FROM python:3.12-slim AS builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends g++ binutils && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir pyinstaller
+COPY . .
+RUN python3 cpp/build.py || true
+RUN python3 build_scraper.py
+FROM python:3.12-slim
+WORKDIR /app
+COPY --from=builder /app/dist/scratch-forum-scraper /usr/local/bin/scratch-forum-scraper
+COPY forum_index/ ./forum_index/
+COPY scraper_ui.py ./
+ENV SITE_ONLY=0 PUBLIC_PROXIES=1 SCRAPER_UI_PORT=8010 SCRAPER_AUTOSTART=1
+EXPOSE 8010
+CMD ["python3", "scraper_ui.py"]

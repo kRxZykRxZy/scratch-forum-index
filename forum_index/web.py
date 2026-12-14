@@ -543,6 +543,8 @@ class App:
             self._scraping.release()
 
     def start_lifecycle(self) -> bool:
+        if getattr(CONFIG, "site_only", False):
+            return False  # Render site-only; local binary scrapes
         if not self.scraper_factory or self.lifecycle["running"]:
             return False
         self._lifecycle_stop.clear()
@@ -670,6 +672,8 @@ class App:
                 self._set_phase("idle", next_run_at="")
 
     def trigger_scrape(self, mode: str = "latest") -> bool:
+        if getattr(CONFIG, "site_only", False):
+            return False
         if mode == "lifecycle":
             return self.start_lifecycle()
         if not self.scraper_factory or self.scraping:

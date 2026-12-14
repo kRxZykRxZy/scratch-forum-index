@@ -55,6 +55,7 @@ class FakeScraper:
 
 class LifecyclePerfTest(unittest.TestCase):
     def setUp(self):
+        CONFIG.site_only = False
         FakeScraper.instances = []
         cfg = type("C", (), {
             "using_turso": False, "turso_url": "", "turso_token": "",

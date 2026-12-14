@@ -49,8 +49,8 @@ def main() -> None:
     # topics/posts, wait, loop forever. Non-blocking background thread;
     # the website serves cache/Turso only and never waits on the scraper.
     mode = getattr(CONFIG, "scrape_mode", "lifecycle")
-    if mode == "off":
-        print("SCRAPE_MODE=off: auto scrape disabled")
+    if getattr(CONFIG, "site_only", False) or mode == "off":
+        print("SITE-ONLY: scraper disabled, reading Turso/JSONPad, 100MB cache")
     elif mode == "latest" and not CONFIG.lifecycle_enabled:
         print("SCRAPE_MODE=latest: periodic latest scrape")
         app.trigger_scrape("latest")

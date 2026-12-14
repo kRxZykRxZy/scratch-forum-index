@@ -20,6 +20,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+# Local scraper (not Render): 100% CPU, lifecycle, writes Turso
+# secondaries + JSONPad. Env/.env/embedded defaults still supply
+# credentials; these switches override site-only .env values.
+os.environ.setdefault("SITE_ONLY", "0")
+os.environ["SITE_ONLY"] = "0"
+os.environ.setdefault("PUBLIC_PROXIES", "1")
+os.environ.setdefault("SCRAPE_CPU_FRACTION", "1.0")
+os.environ.setdefault("SCRAPE_CPU_FRACTION_AFTER_BACKFILL", "1.0")
 
 from forum_index.cache import LatestPostsCache
 from forum_index.config import CONFIG
@@ -29,7 +38,7 @@ from forum_index.scraper import Scraper, stats_json
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Scratch forum scraper")
-    ap.add_argument("mode", choices=["sample", "latest", "backfill", "reindex", "lifecycle",
+    ap.add_argument("mode", nargs="?", default="lifecycle", choices=["sample", "latest", "backfill", "reindex", "lifecycle",
                                      "reset-cursors", "stats"])
     ap.add_argument("--topics", type=int, default=10,
                     help="latest mode: topics refreshed per category")
