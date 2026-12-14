@@ -1545,10 +1545,10 @@ static void handle_client(int fd) {
     int status = 200;
     char num[64];
     if (path == "/api/posts-count" || path == "/api/posts") {
-        std::snprintf(num, sizeof num, "%lld\n", STATS.total.load());
+        std::snprintf(num, sizeof num, "%lld", STATS.total.load());
         body = num;
     } else if (path == "/api/posts-per-second") {
-        std::snprintf(num, sizeof num, "%.2f\n", STATS.rate(true));
+        std::snprintf(num, sizeof num, "%.2f", STATS.rate(true));
         body = num;
     } else if (path == "/health" || path == "/api/stats") {
         body = health_json();
