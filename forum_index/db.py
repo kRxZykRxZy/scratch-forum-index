@@ -937,6 +937,8 @@ class Database:
         A decreasing total (DB emptied, account switch) resets the
         history so the rate never goes negative or spikes."""
         samples = self._posts_count_samples
+        if samples and total - samples[-1][1] > 10000:
+            samples.clear()  # seed/switch jump, not a real rate
         if samples and total < samples[-1][1]:
             if samples[-1][1] - total > max(
                     1000, samples[-1][1] // 20):
