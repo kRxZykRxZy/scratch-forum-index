@@ -818,16 +818,21 @@ static bool geonix_refresh() {
     // when the pool is (near-)empty: health-checking takes ~1-2 min
     // and direct-only in that window is pps=0 (Render IP timed out
     // 745/769). Checked results replace this seed below.
-    if (!proven_seeded && PROXIES.size() < 20) {
-        std::vector<std::pair<double, std::string>> seed;
+    if (PROXIES.size() < 20) {
+        // Merge, never replace: B2 proven seed stays in rotation
+        // alongside unchecked candidates.
+        size_t added = 0;
         for (auto& c : cand) {
-            if ((long)seed.size() >= std::min<long>(CFG.geonix_limit, 200))
+            if ((long)PROXIES.size() >=
+                std::min<long>(CFG.geonix_limit, 200))
                 break;
-            seed.push_back({4.0, c});
+            size_t before = PROXIES.size();
+            PROXIES.add(c, "geonix", 4000);
+            if (PROXIES.size() > before) added++;
         }
-        PROXIES.replace_kind("geonix", seed);
-        LOG("free proxies: seeded %zu unchecked candidates, "
-            "health-checking %zu", seed.size(), cand.size());
+        LOG("free proxies: seeded %zu unchecked candidates "
+            "(proven_seeded=%d), health-checking %zu", added,
+            proven_seeded ? 1 : 0, cand.size());
     }
     // Health-check against Scratch: keep 200s, fastest first. 12s
     // timeout: the old 5s/2s-connect check passed 0/700 on Render
@@ -874,7 +879,7 @@ static bool geonix_refresh() {
             if (have.insert(c).second) good.push_back({4.0, c});
         }
     }
-    if (checked_ok > 0 && b2_ready()) {
+    if (checked_ok >= 5 && b2_ready()) {
         std::string saved;
         for (size_t i = 0; i < checked_ok; ++i) saved += good[i].second + "\n";
         b2_request("PUT", "proxies.txt", &saved);
@@ -2091,7 +2096,7 @@ int main() {
         // Give source fetch/seed first claim on the 0.1 CPU: with
         // workers direct-hammering, source threads starved and the
         // pool never seeded (proxies=1 for 3+ min, pps=0).
-        for (int i = 0; i < 90 && PROXIES.size() <= 1; ++i)
+        for (int i = 0; i < 90 && PROXIES.size() < 20; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         LOG("proxy pool size %zu before workers start", PROXIES.size());
     }
