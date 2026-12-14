@@ -468,8 +468,8 @@ class FlushResilienceTests(unittest.TestCase):
                 db.flush_buffer(reason="test")
                 self.assertEqual(sorted(fake.committed_post_ids()),
                                  list(range(201, 251)))
-                self.assertEqual(fake.committed_state_keys(),
-                                 ["topic_page:100"])
+                self.assertEqual(sorted(fake.committed_state_keys()),
+                                 ["posts_counter_v1", "topic_page:100"])
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)
                 self.assertEqual(db.buffer_stats()["last_flush_error"],
                                  "")

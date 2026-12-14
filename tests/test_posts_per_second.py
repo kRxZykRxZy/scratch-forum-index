@@ -22,6 +22,7 @@ def make_db(tmp):
     config.database_path = os.path.join(tmp, "test.db")
     config.db_flush_seconds = 3600  # manual flushes only
     config.posts_count_refresh_seconds = 0  # no background counts
+    config.posts_count_baseline = 0
     db = Database(config)
     db.init_schema()
     return db

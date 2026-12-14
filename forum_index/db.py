@@ -724,6 +724,39 @@ class Database:
             self._posts_count_updated_monotonic = time.monotonic()
         self._persist_posts_count_state()
 
+    _POSTS_COUNTER_KEY = "posts_counter_v1"
+
+    def _counter_state_json(self) -> str:
+        with self._posts_count_lock:
+            return json.dumps({
+                "total": self._posts_count_total,
+                "by_category": dict(self._posts_by_category),
+                "seeded": self._posts_count_seeded,
+                "updated_at": self._posts_count_updated_at})
+
+    def _restore_posts_counter_state(self) -> None:
+        try:
+            rows = self.query(
+                "SELECT value FROM scrape_state WHERE key=?",
+                [self._POSTS_COUNTER_KEY])
+            if not rows:
+                return
+            state = json.loads(rows[0].get("value") or "{}")
+            by_cat = {str(k): int(v) for k, v in
+                      (state.get("by_category") or {}).items()}
+            total = int(state.get("total") or sum(by_cat.values()))
+        except Exception:
+            return  # seed fallback (env/last known) stands
+        with self._posts_count_lock:
+            if total >= (self._posts_count_total or 0) and by_cat:
+                self._posts_by_category = by_cat
+                self._posts_count_total = sum(by_cat.values())
+                self._posts_count_seeded = bool(state.get("seeded"))
+                self._posts_count_updated_at = str(
+                    state.get("updated_at", ""))
+                self._live_posts_high_water = \
+                    self._posts_count_total
+
     def _sample_live_posts(self) -> None:
         """Record live total (last real COUNT + buffered new)
         for posts/sec. Pure in-memory: NO Turso reads. A real
@@ -1569,7 +1602,11 @@ class Database:
                     except BaseException as exc:
                         failures.append((table, snap, exc))
                         committed -= len(self._failed_keys(exc, snap))
-        if states and not failures:
+        if not failures:
+            # Persist counter in scrape_state on the active
+            # (rollover) account, write-only with this flush.
+            states[self._POSTS_COUNTER_KEY] = \
+                self._counter_state_json()
             try:
                 self._call_writer(self._write_states, states, progress)
             except BaseException as exc:
@@ -2077,13 +2114,11 @@ class Database:
         self.batch([(sql, []) for sql in SCHEMA])
         self._migrate()
         self._init_fts()
-        # Schema exists now: seed the all-accounts posts count so
-        # the first homepage/admin load is not a pre-schema 0 for
-        # up to 15s. Best-effort; background thread keeps retrying.
-        try:
-            self.refresh_posts_count()
-        except Exception:
-            pass
+        # Restore per-category counter with ONE small state-row
+        # read (never COUNT). Quota-blocked primary switches to
+        # the rollover account via pipeline layer; if state is
+        # unreadable/absent there, seeded baseline stands.
+        self._restore_posts_counter_state()
 
     def _init_fts(self) -> None:
         """Create the FTS5 index + triggers and backfill existing rows.
