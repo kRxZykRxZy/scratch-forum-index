@@ -10,14 +10,25 @@ Runs on Render (Docker), scrapes the Scratch forums at up to
 back on startup so a fresh Render instance resumes.
 
 Speed: `-O3 -march=x86-64-v3 -flto`, AVX2 substring scan in the parser,
-thread-local libcurl handles (keepalive, gzip, HTTP/2), 48 workers,
+thread-local libcurl handles (keepalive, gzip, HTTP/2), 96 workers,
+16 parallel category producers,
 token-bucket rate limiter, batched SQLite transactions (WAL).
 
-Proxies rotate per request with per-proxy cooldown and retry on a
-different route: Geonix free proxies (auto-fetched, `GEONIX_PROXIES=1`),
-cors.lol (`CORS_LOL_API_KEY`), manual `PROXY_URLS` (comma-separated,
-http/https/socks5). Direct is the fallback; a direct 401/403/429/521
-triggers a global backoff cooldown.
+Proxies are health-ranked by live latency (EWMA): candidates from
+ProxyScrape, Proxifly, Proxmint, maximilianfeix, Geonode, monosans and
+TheSpeedX lists are health-checked against Scratch (only 200s kept,
+fastest first, `GEONIX_PROXIES=1`, pool size `GEONIX_LIMIT`), then
+ranked continuously — slow (>5s average) and dead proxies are dropped,
+each worker sticks to its fastest proxy, and a fetch that has not
+answered within `HEDGE_MS` (default 1200) is hedged on a second route,
+first 200 wins. Short timeouts (2s connect / 6s total via proxy) keep
+dead routes from holding workers. cors.lol (`CORS_LOL_API_KEY`) and
+manual `PROXY_URLS` join the same pool; direct is sampled 1/20.
+
+B2 uploads are always direct (never via `https_proxy`), retry transient
+failures with re-signing, alternate path/virtual-hosted style after SSL
+timeouts, and log the real curl error; `/health` exposes
+`b2_last_ok_ago_s` / `b2_last_error` / `proxies_fast`.
 
 ## APIs
 
@@ -35,7 +46,7 @@ cache, admin, scrape lifecycle, etc.). Keep/set only:
 | Key | Value |
 |---|---|
 | `SCRAPE_RPS` | `100` |
-| `WORKERS` | `48` |
+| `WORKERS` | `96` |
 | `DB_DIR` | `/tmp/db` |
 | `B2_BUCKET` | `scratch-indexer` |
 | `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` (scheme optional — a bare host is normalized to `https://<host>`) |
@@ -43,7 +54,7 @@ cache, admin, scrape lifecycle, etc.). Keep/set only:
 | `B2_SYNC_SECONDS` | `60` |
 | `B2_RETRIES` | `4` (transient B2 failures: no response / 429 / 5xx, re-signed each attempt) |
 | `GEONIX_PROXIES` | `1` |
-| `GEONIX_LIMIT` | `100` |
+| `GEONIX_LIMIT` | `200` |
 | `B2_KEY_ID` | *(secret, dashboard only)* |
 | `B2_APPLICATION_KEY` | *(secret, dashboard only)* |
 | `CORS_LOL_API_KEY` | *(secret, optional)* |

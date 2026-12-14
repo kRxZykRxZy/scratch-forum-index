@@ -8,7 +8,7 @@ services:
       - key: SCRAPE_RPS
         value: "100"
       - key: WORKERS
-        value: "64"
+        value: "96"
       - key: DB_DIR
         value: /tmp/db
       - key: B2_BUCKET
@@ -20,9 +20,9 @@ services:
       - key: B2_SYNC_SECONDS
         value: "60"
       - key: GEONIX_PROXIES
-        value: "0"
+        value: "1"
       - key: GEONIX_LIMIT
-        value: "100"
+        value: "200"
       # Secrets: set in Render dashboard only, never in the repo.
       - key: B2_KEY_ID
         sync: false

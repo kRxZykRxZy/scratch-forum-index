@@ -18,6 +18,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -165,7 +166,7 @@ struct Config {
     int port = (int)envl("PORT", 10000);
     std::string db_dir = envs("DB_DIR", "/tmp/db");
     long rps = envl("SCRAPE_RPS", 100);
-    int workers = (int)envl("WORKERS", 48);
+    int workers = (int)envl("WORKERS", 96);
     long b2_sync_seconds = envl("B2_SYNC_SECONDS", 60);
     std::string b2_bucket =
         normalize_b2_bucket(envs("B2_BUCKET", "scratch-indexer"));
@@ -177,8 +178,9 @@ struct Config {
     std::string b2_secret =
         envs("B2_APPLICATION_KEY", envs("AWS_SECRET_ACCESS_KEY"));
     std::string cors_lol_key = envs("CORS_LOL_API_KEY");
-    bool geonix = envl("GEONIX_PROXIES", 0) != 0;
-    long geonix_limit = envl("GEONIX_LIMIT", 100);
+    bool geonix = envl("GEONIX_PROXIES", 1) != 0;  // free-proxy pool
+    long geonix_limit = envl("GEONIX_LIMIT", 200);
+    long hedge_ms = envl("HEDGE_MS", 1200);  // hedge slow fetches
     std::string proxy_urls = envs("PROXY_URLS");
     bool scrape = envl("SCRAPE", 1) != 0;
 } CFG;
@@ -254,46 +256,75 @@ struct Proxy {
     std::string kind;
     Clock::time_point cooldown_until{};
     long ok = 0, fail = 0;
+    double ewma_ms = 1500;  // latency EWMA; health-check seeds this
+    long samples = 0;
+    double score() const {  // lower = better
+        double fail_ratio = double(fail) / double(ok + fail + 1);
+        return ewma_ms * (1.0 + 2.0 * fail_ratio);
+    }
 };
 struct ProxyPool {
     std::mutex mu;
     std::vector<Proxy> pool{{"", "direct"}};
     std::atomic<size_t> rr{0};
-    void add(const std::string& url, const std::string& kind) {
+    void add(const std::string& url, const std::string& kind,
+             double ewma_ms = 1500) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto& p : pool) if (p.url == url) return;
-        pool.push_back({url, kind, {}, 0, 0});
+        Proxy np; np.url = url; np.kind = kind; np.ewma_ms = ewma_ms;
+        pool.push_back(np);
     }
-    void replace_kind(const std::string& kind,
-                      const std::vector<std::string>& urls) {
+    // Replace one source kind with health-checked (latency,url) pairs,
+    // fastest first. Proxies that were already earning their keep keep
+    // their stats; the rest start from their health-check latency.
+    void replace_kind(
+            const std::string& kind,
+            const std::vector<std::pair<double, std::string>>& ranked) {
         std::lock_guard<std::mutex> lk(mu);
+        std::unordered_map<std::string, Proxy> old;
+        for (auto& p : pool) if (p.kind == kind) old[p.url] = p;
         pool.erase(std::remove_if(pool.begin(), pool.end(),
                        [&](const Proxy& p) { return p.kind == kind; }),
                    pool.end());
-        for (auto& u : urls) pool.push_back({u, kind, {}, 0, 0});
+        for (auto& g : ranked) {
+            auto it = old.find(g.second);
+            if (it != old.end() && it->second.ok > 0) {
+                pool.push_back(it->second);
+            } else {
+                Proxy np; np.url = g.second; np.kind = kind;
+                np.ewma_ms = std::max(50.0, g.first * 1000.0);
+                np.samples = 1;
+                pool.push_back(np);
+            }
+        }
     }
-    // Prefer proxies 4/5 of picks (Render direct IP gets 401/521-blocked
-    // by Scratch); direct still sampled so it rejoins when unblocked.
-    // A blocked route cools down alone, never the whole pool.
+    // Health-ranked pick: rotate across the fastest available proxies
+    // (top 12) so load spreads instead of hammering one exit IP.
+    // Direct is sampled 1/20 (Render IP is Scratch-blocked/slow);
+    // a blocked route cools down alone, never the whole pool.
     Proxy pick(const std::unordered_set<std::string>& exclude) {
         std::lock_guard<std::mutex> lk(mu);
         auto now = Clock::now();
-        bool has_proxy = false;
-        for (auto& p : pool)
-            if (!p.url.empty() && now >= p.cooldown_until &&
-                !exclude.count(p.url))
-                has_proxy = true;
-        bool want_proxy = has_proxy && (rr.load() % 5 != 0);
-        for (size_t n = 0; n < pool.size(); ++n) {
-            Proxy& p = pool[rr.fetch_add(1) % pool.size()];
-            if (now < p.cooldown_until) continue;
-            if (exclude.count(p.url)) continue;
-            if (want_proxy && p.url.empty()) continue;
-            if (!want_proxy && has_proxy && !p.url.empty() &&
-                exclude.count("") == 0 && pool.size() > 1 && n + 1 < pool.size())
-                continue;  // this pick is direct's turn
-            return p;
+        std::vector<Proxy*> avail;
+        Proxy* direct = nullptr;
+        for (auto& p : pool) {
+            if (now < p.cooldown_until || exclude.count(p.url)) continue;
+            if (p.url.empty()) direct = &p;
+            else avail.push_back(&p);
         }
+        size_t turn = rr.fetch_add(1);
+        if (!avail.empty() && !(direct && turn % 20 == 0)) {
+            std::sort(avail.begin(), avail.end(),
+                      [](const Proxy* a, const Proxy* b) {
+                          return a->score() < b->score();
+                      });
+            size_t top = std::min<size_t>(avail.size(), 12);
+            // Triangular-ish spread: mostly the fastest few.
+            size_t idx = (turn % top + turn / top % top) / 2 % top;
+            return *avail[idx];
+        }
+        if (direct) return *direct;
+        if (!avail.empty()) return *avail[0];
         // Everything cooling/excluded: earliest-cooldown route.
         Proxy best = pool[0];
         for (auto& p : pool)
@@ -302,12 +333,28 @@ struct ProxyPool {
                 best = p;
         return best;
     }
-    void report(const std::string& url, bool good, long status = 0) {
+    void report(const std::string& url, bool good, long status = 0,
+                double elapsed_ms = 0) {
         std::lock_guard<std::mutex> lk(mu);
-        for (auto& p : pool) {
+        for (size_t i = 0; i < pool.size(); ++i) {
+            Proxy& p = pool[i];
             if (p.url != url) continue;
-            if (good) { p.ok++; p.cooldown_until = {}; }
-            else {
+            if (elapsed_ms > 0) {
+                p.ewma_ms = p.samples == 0
+                    ? elapsed_ms
+                    : 0.7 * p.ewma_ms + 0.3 * elapsed_ms;
+                p.samples++;
+            }
+            if (good) {
+                p.ok++;
+                p.cooldown_until = {};
+                // Drop slow: a proxy averaging >5s is a worker trap
+                // even when it eventually answers.
+                if (p.samples >= 4 && p.ewma_ms > 5000 &&
+                    p.kind != "direct" && p.kind != "manual")
+                    p.cooldown_until = Clock::now() +
+                                       std::chrono::minutes(10);
+            } else {
                 p.fail++;
                 bool blocked = status == 401 || status == 403 ||
                                status == 407 || status == 429 ||
@@ -319,6 +366,12 @@ struct ProxyPool {
                 if (p.kind == "direct")
                     LOG("direct route failed (%ld), cooling %ds, "
                         "proxies continue", status, secs);
+                // Drop dead free proxies outright; refresh re-adds
+                // anything that comes back to life.
+                if (p.kind != "direct" && p.kind != "manual" &&
+                    p.kind != "corslol" && p.ok == 0 && p.fail >= 3) {
+                    pool.erase(pool.begin() + long(i));
+                }
             }
             return;
         }
@@ -327,6 +380,16 @@ struct ProxyPool {
         std::lock_guard<std::mutex> lk(mu);
         long long n = 0;
         for (auto& p : pool) if (p.ok > 0) n++;
+        return n;
+    }
+    long long fast_count() {
+        std::lock_guard<std::mutex> lk(mu);
+        auto now = Clock::now();
+        long long n = 0;
+        for (auto& p : pool)
+            if (!p.url.empty() && p.ewma_ms < 2000 &&
+                now >= p.cooldown_until)
+                n++;
         return n;
     }
     size_t size() { std::lock_guard<std::mutex> lk(mu); return pool.size(); }
@@ -343,6 +406,8 @@ struct Response {
     std::string body;
     std::string error;        // curl error text when status == 0
     long curl_code = 0;       // CURLcode when status == 0
+    double elapsed_ms = 0;
+    std::string route;        // proxy url that produced this response
 };
 static thread_local CURL* tl_curl = nullptr;
 static CURL* get_curl() {
@@ -359,6 +424,7 @@ static CURL* get_curl() {
         curl_easy_setopt(tl_curl, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(tl_curl, CURLOPT_TIMEOUT, 25L);
         curl_easy_setopt(tl_curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(tl_curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 #if LIBCURL_VERSION_NUM >= 0x072100
         curl_easy_setopt(tl_curl, CURLOPT_HTTP_VERSION,
                          CURL_HTTP_VERSION_2TLS);
@@ -395,9 +461,12 @@ static Response fetch_route(const std::string& url,
     r.body.reserve(65536);  // arena: one alloc per response
     // Short timeouts: a dead proxy must not hold a worker for 25s.
     bool via_proxy = !proxy_url.empty() && proxy_url != "corslol";
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, via_proxy ? 4L : 5L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, via_proxy ? 2L : 3L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT,
-                     timeout_s ? timeout_s : (via_proxy ? 10L : 15L));
+                     timeout_s ? timeout_s : (via_proxy ? 6L : 8L));
+    // Abort transfers that crawl: <2KB/s for 4s is a dead route.
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 2048L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 4L);
     curl_easy_setopt(c, CURLOPT_URL, target.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
@@ -421,7 +490,11 @@ static Response fetch_route(const std::string& url,
     }
     char errbuf[CURL_ERROR_SIZE] = {};
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+    auto t0 = Clock::now();
     CURLcode rc = curl_easy_perform(c);
+    r.elapsed_ms = std::chrono::duration<double, std::milli>(
+                       Clock::now() - t0).count();
+    r.route = proxy_url;
     if (rc == CURLE_OK) {
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
     } else {
@@ -437,59 +510,139 @@ static bool blocked_status(long s) {
     return s == 401 || s == 403 || s == 407 || s == 429 ||
            (s >= 520 && s <= 524);
 }
-// Rate-limited fetch with proxy rotation + retry (never same route twice).
+// Rate-limited fetch: sticky fastest proxy first, hedged with a second
+// route if it has not answered within HEDGE_MS (default 1.2s). First 200
+// wins; the loser finishes detached and still reports its latency, so
+// slow proxies get dropped by the pool. Never the same route twice.
 static thread_local std::string tl_sticky;
 static thread_local int tl_sticky_left = 0;
-static Response fetch(const std::string& url, int retries = 5) {
+static Response fetch(const std::string& url, int retries = 3) {
+    struct Shared {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<Response> done;
+    };
     std::unordered_set<std::string> tried;
-    Response r;
+    Response last;
     for (int attempt = 0; attempt < retries; ++attempt) {
-        Proxy p;
-        if (attempt == 0 && tl_sticky_left > 0 && !tl_sticky.empty()) {
-            p = {tl_sticky, "sticky", {}, 0, 0};  // reuse TLS connection
+        auto shared = std::make_shared<Shared>();
+        int launched = 0;
+        auto launch = [&](const std::string& route) {
+            launched++;
+            tried.insert(route);
+            std::thread([shared, url, route] {
+                LIMITER.wait();
+                STATS.requests++; STATS.bump(false);
+                Response r = fetch_route(url, route);
+                bool good = r.status == 200;
+                PROXIES.report(route, good, r.status, r.elapsed_ms);
+                if (!good) {
+                    STATS.errors++;
+                    if (blocked_status(r.status)) STATS.err_blocked++;
+                    else if (r.status == 0) STATS.err_timeout++;
+                    else STATS.err_other++;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(shared->mu);
+                    shared->done.push_back(std::move(r));
+                }
+                shared->cv.notify_all();
+            }).detach();
+        };
+        // Primary: sticky (warm TLS connection to a proven-fast proxy).
+        if (attempt == 0 && tl_sticky_left > 0 && !tl_sticky.empty() &&
+            !tried.count(tl_sticky)) {
             tl_sticky_left--;
+            launch(tl_sticky);
         } else {
-            p = PROXIES.pick(tried);
+            launch(PROXIES.pick(tried).url);
         }
-        tried.insert(p.url);
-        LIMITER.wait();
-        STATS.requests++; STATS.bump(false);
-        r = fetch_route(url, p.url);
-        if (r.status == 200) {
-            PROXIES.report(p.url, true);
-            if (!p.url.empty() && p.url != "corslol" &&
-                tl_sticky != p.url) {
-                tl_sticky = p.url; tl_sticky_left = 24;
+        size_t seen = 0;
+        bool hedged = false;
+        for (;;) {
+            Response r;
+            bool have = false;
+            {
+                std::unique_lock<std::mutex> lk(shared->mu);
+                auto wait = hedged ? std::chrono::milliseconds(6000)
+                                   : std::chrono::milliseconds(
+                                         std::max(100L, CFG.hedge_ms));
+                shared->cv.wait_for(lk, wait, [&] {
+                    return shared->done.size() > seen;
+                });
+                if (shared->done.size() > seen) {
+                    r = shared->done[seen++];
+                    have = true;
+                }
             }
-            return r;
+            if (!have) {
+                if (!hedged && launched < 2 &&
+                    PROXIES.size() > tried.size()) {
+                    hedged = true;
+                    launch(PROXIES.pick(tried).url);  // hedge route
+                    continue;
+                }
+                break;  // both routes silent past timeouts: retry round
+            }
+            last = r;
+            if (r.status == 200) {
+                // Sticky fastest: keep this route while it stays fast.
+                if (!r.route.empty() && r.route != "corslol" &&
+                    r.elapsed_ms < 3000) {
+                    tl_sticky = r.route;
+                    tl_sticky_left = 24;
+                } else if (tl_sticky == r.route) {
+                    tl_sticky.clear(); tl_sticky_left = 0;  // went slow
+                }
+                return r;
+            }
+            if (tl_sticky == r.route) {
+                tl_sticky.clear(); tl_sticky_left = 0;
+            }
+            if (r.status == 404) return r;
+            if (!hedged && launched < 2 &&
+                PROXIES.size() > tried.size()) {
+                hedged = true;
+                launch(PROXIES.pick(tried).url);  // fail fast -> hedge now
+                continue;
+            }
+            if (seen >= size_t(launched)) break;  // both failed: next round
         }
-        if (tl_sticky == p.url) { tl_sticky.clear(); tl_sticky_left = 0; }
-        STATS.errors++;
-        if (blocked_status(r.status)) STATS.err_blocked++;
-        else if (r.status == 0) STATS.err_timeout++;
-        else STATS.err_other++;
-        PROXIES.report(p.url, false, r.status);
-        if (r.status == 404) return r;
-        // No sleep: switch route immediately (dead proxy != backoff).
     }
-    return r;
+    return last;
 }
 
 // ------------------------------------------------------------------ proxies
-// Geonix hides ports as images (portImageUrl), so its list cannot be
-// parsed to ip:port. Use plain-text free lists + Geonode JSON instead,
-// health-checked against Scratch itself before entering rotation:
-// only proxies that return 200 from scratch.mit.edu are kept, fastest
-// first. GEONIX_PROXIES=1 enables this pool (name kept for env compat).
+// Free-proxy sources (Geonix itself hides ports as images, so its list
+// cannot be parsed to ip:port): ProxyScrape, Proxifly, Proxmint and
+// maximilianfeix lists plus Geonode/monosans/TheSpeedX. Candidates are
+// health-checked against Scratch itself before entering rotation: only
+// proxies returning 200 from scratch.mit.edu are kept, fastest first,
+// and the pool keeps ranking/dropping them by live latency after that.
+// GEONIX_PROXIES=1 enables the pool (name kept for env compat).
+// Lines may be "ip:port" (scheme from the source) or "scheme://ip:port"
+// (scheme in the line wins; socks4 skipped, libcurl handles the rest).
 static void parse_ip_port_lines(const std::string& body,
                                 const std::string& scheme,
-                                std::vector<std::string>& out) {
-    size_t i = 0;
-    while (i < body.size()) {
+                                std::vector<std::string>& out,
+                                size_t cap = 400) {
+    size_t added = 0, i = 0;
+    while (i < body.size() && added < cap) {
         size_t eol = body.find('\n', i);
         std::string line = trim(body.substr(
             i, eol == std::string::npos ? eol : eol - i));
         i = eol == std::string::npos ? body.size() : eol + 1;
+        std::string sch = scheme;
+        size_t sp = line.find("://");
+        if (sp != std::string::npos) {
+            sch = line.substr(0, sp);
+            line = line.substr(sp + 3);
+        }
+        if (sch == "socks4") continue;
+        if (sch == "https") sch = "http";  // CONNECT-capable http proxy
+        if (sch != "http" && sch != "socks5" && sch != "socks5h") continue;
+        size_t at = line.rfind('@');
+        if (at != std::string::npos) line = line.substr(at + 1);
         size_t colon = line.rfind(':');
         if (colon == std::string::npos) continue;
         std::string ip = line.substr(0, colon);
@@ -499,8 +652,10 @@ static void parse_ip_port_lines(const std::string& body,
             if (ch == '.') dots++;
             else if (!std::isdigit((unsigned char)ch)) ok = false;
         }
-        if (ok && dots == 3)
-            out.push_back(scheme + "://" + ip + ":" + std::to_string(port));
+        if (ok && dots == 3) {
+            out.push_back(sch + "://" + ip + ":" + std::to_string(port));
+            added++;
+        }
     }
 }
 static void parse_geonode(const std::string& body,
@@ -525,51 +680,90 @@ static void parse_geonode(const std::string& body,
     }
 }
 static void geonix_refresh() {
-    std::vector<std::string> cand;
-    struct Src { const char* url; const char* scheme; bool geonode; };
+    struct Src { const char* name; const char* url; const char* scheme;
+                 bool geonode; };
     static const Src srcs[] = {
-        {"https://api.proxyscrape.com/v2/?request=displayproxies"
-         "&protocol=http&timeout=5000&country=all&ssl=yes&anonymity=all",
+        // maximilianfeix: hourly, every entry passed checks, best first.
+        {"maximilianfeix-https", "https://proxy-scraper.de/https.txt",
          "http", false},
-        {"https://proxylist.geonode.com/api/proxy-list?limit=500&page=1"
-         "&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps%2Csocks5",
-         "http", true},
-        {"https://raw.githubusercontent.com/monosans/proxy-list/main/"
-         "proxies/http.txt", "http", false},
-        {"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/"
-         "http.txt", "http", false},
-        {"https://api.proxyscrape.com/v2/?request=displayproxies"
-         "&protocol=socks5&timeout=5000&country=all", "socks5", false},
-        {"https://raw.githubusercontent.com/monosans/proxy-list/main/"
-         "proxies/socks5.txt", "socks5", false},
+        {"maximilianfeix-socks5", "https://proxy-scraper.de/socks5.txt",
+         "socks5", false},
+        {"maximilianfeix-http", "https://proxy-scraper.de/http.txt",
+         "http", false},
+        // Proxmint: re-tested every 30 min, protocol://ip:port lines.
+        {"proxmint", "https://raw.githubusercontent.com/proxmint/"
+         "free-proxy-list/main/proxies/all.txt", "http", false},
+        {"proxmint-api", "https://proxmint.com/api/free-proxies"
+         "?protocol=https&format=txt&sort=latency", "http", false},
+        // ProxyScrape v2 API, ssl=yes = CONNECT-capable.
+        {"proxyscrape-http", "https://api.proxyscrape.com/v2/"
+         "?request=displayproxies&protocol=http&timeout=5000"
+         "&country=all&ssl=yes&anonymity=all", "http", false},
+        {"proxyscrape-socks5", "https://api.proxyscrape.com/v2/"
+         "?request=displayproxies&protocol=socks5&timeout=5000"
+         "&country=all", "socks5", false},
+        // Proxifly: validated every 5 min, protocol://ip:port lines.
+        {"proxifly-https", "https://cdn.jsdelivr.net/gh/proxifly/"
+         "free-proxy-list@main/proxies/protocols/https/data.txt",
+         "http", false},
+        {"proxifly-socks5", "https://cdn.jsdelivr.net/gh/proxifly/"
+         "free-proxy-list@main/proxies/protocols/socks5/data.txt",
+         "socks5", false},
+        {"proxifly-http", "https://cdn.jsdelivr.net/gh/proxifly/"
+         "free-proxy-list@main/proxies/protocols/http/data.txt",
+         "http", false},
+        {"geonode", "https://proxylist.geonode.com/api/proxy-list"
+         "?limit=500&page=1&sort_by=lastChecked&sort_type=desc"
+         "&protocols=http%2Chttps%2Csocks5", "http", true},
+        {"monosans-http", "https://raw.githubusercontent.com/monosans/"
+         "proxy-list/main/proxies/http.txt", "http", false},
+        {"monosans-socks5", "https://raw.githubusercontent.com/monosans/"
+         "proxy-list/main/proxies/socks5.txt", "socks5", false},
+        {"thespeedx-http", "https://raw.githubusercontent.com/TheSpeedX/"
+         "PROXY-List/master/http.txt", "http", false},
     };
-    for (const Src& src : srcs) {
-        Response r = fetch_route(src.url, "", "", "", nullptr, 20);
-        if (r.status != 200) {
-            LOG("proxy source %s -> %ld", src.url, r.status);
-            continue;
+    // Fetch sources in parallel; keep per-source order (several lists
+    // are best-first) and round-robin interleave so no single source's
+    // dead block fills the health-check budget.
+    std::vector<std::vector<std::string>> per_src(
+        sizeof(srcs) / sizeof(srcs[0]));
+    {
+        std::vector<std::thread> th;
+        for (size_t i = 0; i < per_src.size(); ++i) {
+            th.emplace_back([&, i] {
+                const Src& src = srcs[i];
+                Response r = fetch_route(src.url, "", "", "", nullptr, 20);
+                if (r.status != 200) {
+                    LOG("proxy source %s -> %ld curl(%ld): %s", src.name,
+                        r.status, r.curl_code, r.error.c_str());
+                    return;
+                }
+                if (src.geonode) parse_geonode(r.body, per_src[i]);
+                else parse_ip_port_lines(r.body, src.scheme, per_src[i]);
+                LOG("proxy source %s: %zu candidates", src.name,
+                    per_src[i].size());
+            });
         }
-        size_t before = cand.size();
-        if (src.geonode) parse_geonode(r.body, cand);
-        else parse_ip_port_lines(r.body, src.scheme, cand);
-        LOG("proxy source ok: +%zu candidates", cand.size() - before);
-        if (cand.size() >= 900) break;
+        for (auto& t : th) t.join();
     }
-    std::sort(cand.begin(), cand.end());
-    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
-    // Interleave deterministically so one source's dead block does not
-    // fill the whole health-check budget.
-    std::vector<std::string> shuffled;
-    size_t stride = 37;
-    for (size_t k = 0; k < cand.size(); ++k)
-        shuffled.push_back(cand[(k * stride) % cand.size()]);
-    cand.swap(shuffled);
-    if (cand.size() > 350) cand.resize(350);
+    std::vector<std::string> cand;
+    std::unordered_set<std::string> seen;
+    for (size_t round = 0;; ++round) {
+        bool any = false;
+        for (auto& v : per_src) {
+            if (round >= v.size()) continue;
+            any = true;
+            if (seen.insert(v[round]).second) cand.push_back(v[round]);
+        }
+        if (!any || cand.size() >= 700) break;
+    }
+    if (cand.size() > 700) cand.resize(700);
     if (cand.empty()) {
         LOG("free proxies: no candidates, keeping previous rotation");
         return;
     }
     // Health-check against Scratch: keep only 200s, fastest first.
+    // Short 5s timeout: a proxy slower than that is not worth a worker.
     std::atomic<size_t> next{0};
     std::mutex good_mu;
     std::vector<std::pair<double, std::string>> good;
@@ -580,7 +774,7 @@ static void geonix_refresh() {
             auto t0 = Clock::now();
             Response r = fetch_route(
                 "https://scratch.mit.edu/discuss/1/?page=1", cand[i],
-                "", "", nullptr, 8);
+                "", "", nullptr, 5);
             double dt = std::chrono::duration<double>(Clock::now() - t0)
                             .count();
             if (r.status == 200 && r.body.size() > 5000) {
@@ -590,18 +784,16 @@ static void geonix_refresh() {
         }
     };
     std::vector<std::thread> th;
-    for (int i = 0; i < 40; ++i) th.emplace_back(check);
+    for (int i = 0; i < 60; ++i) th.emplace_back(check);
     for (auto& t : th) t.join();
     std::sort(good.begin(), good.end());
-    std::vector<std::string> urls;
-    for (auto& g : good) {
-        if ((long)urls.size() >= CFG.geonix_limit) break;
-        urls.push_back(g.second);
-    }
-    if (!urls.empty()) {
-        PROXIES.replace_kind("geonix", urls);
+    if ((long)good.size() > CFG.geonix_limit)
+        good.resize(size_t(CFG.geonix_limit));
+    if (!good.empty()) {
+        PROXIES.replace_kind("geonix", good);
         LOG("free proxies: %zu/%zu health-checked OK, in rotation "
-            "(fastest %.2fs)", urls.size(), cand.size(), good[0].first);
+            "(fastest %.2fs, slowest kept %.2fs)", good.size(),
+            cand.size(), good.front().first, good.back().first);
     } else {
         LOG("free proxies: 0/%zu passed Scratch health check, "
             "keeping previous rotation", cand.size());
@@ -808,13 +1000,21 @@ static void b2_note(bool ok, const std::string& what, const Response& r) {
 // proxy/timeout/Expect state that must not leak into B2 uploads.
 static Response b2_request_once(const std::string& method,
                                 const std::string& key,
-                                const std::string* payload) {
+                                const std::string* payload,
+                                bool virtual_host = false) {
     // CFG.b2_endpoint is normalized to https://<host> at startup.
     std::string host = CFG.b2_endpoint;
     size_t scheme = host.find("://");
     if (scheme != std::string::npos) host = host.substr(scheme + 3);
     while (!host.empty() && host.back() == '/') host.pop_back();
+    // Virtual-hosted style (<bucket>.<host>/<key>) as the retry route:
+    // different SNI/DNS name when path-style PUTs hit SSL timeouts
+    // (curl 28) while the startup manifest GET worked fine.
     std::string uri = "/" + CFG.b2_bucket + "/" + key;
+    if (virtual_host) {
+        host = CFG.b2_bucket + "." + host;
+        uri = "/" + key;
+    }
     std::time_t now = std::time(nullptr);
     char date[16], stamp[32];
     std::strftime(date, sizeof date, "%Y%m%d", std::gmtime(&now));
@@ -869,19 +1069,23 @@ static Response b2_request_once(const std::string& method,
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "identity");
     curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L);
     // Abort a stalled upload in ~60s instead of hanging the sync thread
     // for the full 600s timeout; the retry below then gets a fresh route.
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
-    { const char* ep = std::getenv("https_proxy");
-      if (!ep) ep = std::getenv("HTTPS_PROXY");
-      curl_easy_setopt(c, CURLOPT_PROXY, ep ? ep : ""); }
+    // B2 is always direct: never inherit https_proxy from the
+    // environment (a proxy in the path breaks SigV4/TLS to B2).
+    curl_easy_setopt(c, CURLOPT_PROXY, "");
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     if (method == "PUT") {
         curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "PUT");
         curl_easy_setopt(c, CURLOPT_POSTFIELDS,
@@ -914,7 +1118,8 @@ static Response b2_request(const std::string& method,
     long attempts = std::max(1L, std::min(8L, CFG.b2_retries));
     Response r;
     for (long attempt = 1; attempt <= attempts; ++attempt) {
-        r = b2_request_once(method, key, payload);
+        r = b2_request_once(method, key, payload,
+                            attempt % 2 == 0);  // alternate host style
         bool ok = r.status >= 200 && r.status < 300;
         bool transient = r.status == 0 || r.status == 429 || r.status >= 500;
         if (ok) {
@@ -1309,7 +1514,7 @@ static std::string health_json() {
         "\"b2_last_ok_ago_s\":%lld,\"b2_last_error\":\"%s\","
         "\"rps_cap\":%ld,\"uptime_s\":%lld,"
         "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
-        "\"proxies_good\":%lld}",
+        "\"proxies_good\":%lld,\"proxies_fast\":%lld}",
         STATS.total.load(), STATS.rate(true), STATS.rate(false),
         STATS.requests.load(), STATS.errors.load(),
         STATS.topics_done.load(), STATS.queue_depth.load(),
@@ -1320,7 +1525,8 @@ static std::string health_json() {
         CFG.b2_endpoint.c_str(), b2_ok_ago, b2_err.c_str(),
         CFG.rps, up,
         STATS.err_blocked.load(), STATS.err_timeout.load(),
-        STATS.err_other.load(), PROXIES.good_count());
+        STATS.err_other.load(), PROXIES.good_count(),
+        PROXIES.fast_count());
     return buf;
 }
 static void handle_client(int fd) {
@@ -1425,6 +1631,8 @@ static void producer_cat(int cat, bool first_cycle) {
     }
     int last_page = first_cycle ? INT_MAX : 5;
     for (int page = start_page; page <= last_page; ++page) {
+        while (QUEUE.size() > 12000)
+            std::this_thread::sleep_for(std::chrono::seconds(2));
         std::string url = std::string(BASE) + "/discuss/" +
                           std::to_string(cat) + "/?page=" +
                           std::to_string(page);
@@ -1475,9 +1683,10 @@ static void producer_loop() {
     STATS.total = total;
     LOG("resumed with %lld posts across %zu categories", total, cats.size());
     STATS.set_phase("backfilling");
-    // Parallel categories: 8 producer threads, cats striped across them,
-    // prefetching topic jobs into the lock-free queue ahead of workers.
-    const int P = 8;
+    // Parallel categories: 16 producer threads, cats striped across
+    // them, prefetching topic jobs into the lock-free queue ahead of
+    // workers (39 categories, so ~2-3 categories per thread).
+    const int P = 16;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
@@ -1528,7 +1737,7 @@ int main() {
         geonix_refresh();  // pool ready before workers start hammering
         std::thread([] {
             for (;;) {
-                std::this_thread::sleep_for(std::chrono::minutes(15));
+                std::this_thread::sleep_for(std::chrono::minutes(10));
                 geonix_refresh();
             }
         }).detach();
