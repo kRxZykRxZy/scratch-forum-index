@@ -17,6 +17,7 @@ from forum_index.web import App, serve
 
 def make_db(tmp):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -142,3 +143,65 @@ class LiveBufferedRateTests(unittest.TestCase):
         rate = self.db.posts_per_second(now=now)
         self.assertIsNotNone(rate)
         self.assertGreater(rate, 9.0)  # ~600 buffered / 60s
+
+
+class NeverZeroWhileScrapingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = make_db(self.tmp.name)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _post(self, pid):
+        return {"id": pid, "topic_id": 1, "category_id": 1,
+                "author": "a", "body_text": "x", "body_bbcode": "",
+                "created_at": "2026-01-01 00:00:00", "position": 1}
+
+    def test_flat_samples_but_recent_activity_nonzero(self):
+        now = time.monotonic()
+        self.db._posts_count_total = 929_269
+        # Flat live-total samples (flush cleared buffer / pinned
+        # high-water): delta rate is 0, activity must rescue it.
+        self.db._posts_count_samples = [(now - 60, 929_269),
+                                        (now - 5, 929_269)]
+        for i in range(10):
+            self.db._note_post_activity(20, 20, at=now - 10 + i)
+        rate = self.db.posts_per_second(now=now)
+        self.assertGreater(rate, 0)
+
+    def test_flush_clears_buffer_pps_stays_nonzero(self):
+        self.db._posts_count_total = 1000
+        self.db._posts_by_category = {"uncategorised": 1000}
+        self.db._buffer_add(
+            "posts", [self._post(20000 + i) for i in range(300)])
+        self.assertGreater(self.db.posts_per_second(), 0)
+        self.db.flush_buffer(reason="test")
+        self.assertEqual(self.db.buffer_stats()["buffered_posts"], 0)
+        # Count rose by the flushed slice; PPS must not drop to 0.
+        self.assertEqual(self.db._posts_count_total, 1300)
+        self.assertGreater(self.db.posts_per_second(), 0)
+        # More scraping after the flush keeps it non-zero.
+        self.db._buffer_add(
+            "posts", [self._post(21000 + i) for i in range(100)])
+        self.assertGreater(self.db.posts_per_second(), 0)
+
+    def test_web_fallback_measured_rps_times_posts_per_page(self):
+        app = App(self.db, LatestPostsCache(1_000_000))
+
+        class Limiter:
+            def measured_rps(self, window=10.0):
+                return 1.5
+
+        class Fetcher:
+            limiter = Limiter()
+
+        class Scraper:
+            fetcher = Fetcher()
+            posts_per_page = 20
+
+        app.current_scraper = Scraper()
+        self.db._posts_count_samples = []
+        self.db._posts_count_total = None
+        self.assertEqual(app.posts_per_second(), 30.0)

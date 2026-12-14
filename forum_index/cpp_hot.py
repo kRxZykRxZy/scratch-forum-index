@@ -102,6 +102,12 @@ def _bind(lib) -> None:
         fn = getattr(lib, name)
         fn.argtypes = args
         fn.restype = ctypes.c_void_p
+    # Optional newer export: skip BBCode conversion in C++ during
+    # backfill. Old .so without it still loads (Python strips).
+    v2 = getattr(lib, "fh_parse_posts_v2", None)
+    if v2 is not None:
+        v2.argtypes = [cstr, i64, i64, i64, i64, cstr, i64]
+        v2.restype = ctypes.c_void_p
     lib.fh_max_page.argtypes = [cstr]
     lib.fh_max_page.restype = i64
     bin_args = [ctypes.c_void_p, i64, ctypes.POINTER(i64), cstr,
@@ -218,9 +224,21 @@ def _today() -> str:
 
 
 def parse_posts(html: str, topic_id: int, category_id: int = 0,
-                page: int = 1, per_page: int = 20):
-    return _call_json("fh_parse_posts", html, int(topic_id),
-                      int(category_id), int(page), int(per_page), _today())
+                page: int = 1, per_page: int = 20,
+                include_bbcode: bool = True):
+    lib = _load()
+    if lib is not None and hasattr(lib, "fh_parse_posts_v2"):
+        return _call_json("fh_parse_posts_v2", html, int(topic_id),
+                          int(category_id), int(page), int(per_page),
+                          _today(), 1 if include_bbcode else 0)
+    result = _call_json("fh_parse_posts", html, int(topic_id),
+                        int(category_id), int(page), int(per_page),
+                        _today())
+    if result is not None and not include_bbcode:
+        # Old library converted anyway; still store text-only.
+        for post in result:
+            post["body_bbcode"] = ""
+    return result
 
 
 def parse_topic_list(html: str, category_id: int):

@@ -21,23 +21,32 @@ Speed design (Turso concurrent writes):
     cross-process RateLimiter still caps the TOTAL request rate.
     Single-process thread fallback on Render/small CPU
     (SCRAPE_CPU_FRACTION=0, SCRAPE_PROCESSES=1, or <2 effective cores).
-  * SCRAPE_WORKERS fetch threads overlap network latency,
-    HTML parsing and write latency. They share ONE RateLimiter, so the
-    total request rate to Scratch never exceeds SCRAPE_RPS (default 10,
-    admin max 50; default 10) no matter how many workers run. Retries also consume
-    rate slots, and a 429 pauses every worker for Retry-After.
+  * SCRAPE_WORKERS (default 32) fetch threads overlap network
+    latency, HTML parsing and write latency. They share ONE
+    RateLimiter, so the total request rate to Scratch never exceeds
+    SCRAPE_RPS (default 50, admin max 100) no matter how many
+    workers run. Retries also consume rate slots, and a 429 pauses
+    every worker for Retry-After.
   * Parsed pages go through a bounded write queue
-    (SCRAPE_QUEUE_SIZE, default 32) to WRITE_CONCURRENCY writer
-    threads (default 4). When the queue is full, fetch workers block
-    instead of piling parsed pages into RAM (backpressure), so memory
-    stays bounded on Render free (512 MB): at most ~2x workers pages
-    in flight + queue-size pages waiting to write.
+    (SCRAPE_QUEUE_SIZE, default 256) to WRITE_CONCURRENCY writer
+    threads, behind a 512-page prefetch window
+    (SCRAPE_PREFETCH_PAGES). Backpressure is BYTE-based only:
+    prefetch submission pauses near the 100MB DB buffer cap, never
+    merely because the write queue is full or a row count is hit,
+    so fetchers keep running while writers/flush catch up. The
+    queue/window bounds are RAM guards on Render free (512 MB).
+  * Backfill skips BBCode conversion (body_text only,
+    body_bbcode='') and skips latest-cache inserts entirely;
+    reindex/latest convert BBCode and cache recent posts only.
+    UI/search fall back to body_text where BBCode is absent.
   * Writers hand parsed pages to the Database write buffer, which
     dedupes by ID and flushes to Turso/SQLite in one batch every
-    DB_FLUSH_SECONDS (default 600 = 10 minutes; early only at the
-    100MB buffer cap, on pause/shutdown, admin Flush now, or run
-    end; no row cap). The latest-posts cache updates the
-    moment a page is scraped, so the UI never waits for a flush.
+    DB_FLUSH_SECONDS (default 60 seconds; early only at the
+    100MB buffer cap; pause/shutdown drain synchronously, admin
+    Flush now / phase end queue an async drain; no row cap).
+    Fetchers/writers never execute or wait on a flush. Latest/
+    reindex posts update the cache the moment a page is scraped,
+    so the UI never waits for a flush.
     Flushes issue multi-row upserts as concurrent libSQL pipelines;
     db.Database caps in-flight Turso pipelines at WRITE_CONCURRENCY
     globally. Local SQLite is single-writer, so writers collapse to
@@ -79,7 +88,7 @@ BASE = "https://scratch.mit.edu"
 
 
 def _clamp_rps(rps: float) -> float:
-    return max(0.2, min(float(rps), 50.0))
+    return max(0.2, min(float(rps), 100.0))
 
 
 class _Value:
@@ -592,10 +601,11 @@ class Fetcher:
 class WritePipeline:
     """Bounded queue + writer threads issuing concurrent DB writes.
 
-    submit() blocks when the queue is full: that is the backpressure
-    that keeps parsed pages from accumulating in RAM when Turso is
-    slower than the fetchers. Each job returns a Future so callers can
-    checkpoint only after the write succeeds.
+    submit() blocks only when the (256-page default) queue is full:
+    a RAM bound for the coordinator, not fetcher backpressure --
+    the prefetch producer/fetchers keep filling the 512-page window
+    meanwhile, and submission gating is byte-cap based. Each job
+    returns a Future so callers can checkpoint after the write.
     """
 
     _STOP = object()
@@ -683,7 +693,8 @@ def _run_job(fetcher: Fetcher, kind: str, payload: dict):
             pages = 1
             return parser.parse_posts(
                 html, payload["topic_id"], payload.get("category_id", 0),
-                page=payload["page"], per_page=per_page), pages
+                page=payload["page"], per_page=per_page,
+                include_bbcode=payload.get("include_bbcode", True)), pages
         if kind == "topics":
             html = fetcher.get(f"/discuss/{payload['category_id']}/")
             pages = 1
@@ -856,6 +867,9 @@ class Scraper:
         self.db = db
         self.cache = cache
         self.log = log
+        # Active scrape phase for BBCode/cache skipping; run_*
+        # methods set it, cpu_mode is the construction-time phase.
+        self._active_mode = cpu_mode or "backfill"
         # --- CPU budget: 100% of cores in backfill, 70% after -------
         self.cpu_cores = effective_cpu_cores()
         self.cpu_mode = cpu_mode or "backfill"
@@ -916,7 +930,7 @@ class Scraper:
             int(getattr(CONFIG, "scrape_http_connections", 64) or 64),
             512))
         self.prefetch_pages = max(0, int(
-            getattr(CONFIG, "scrape_prefetch_pages", 0) or 0))
+            getattr(CONFIG, "scrape_prefetch_pages", 512) or 0))
         self.fetcher = Fetcher(
             initial_rps, CONFIG.user_agent,
             limiter=RateLimiter(initial_rps, state=self._limiter_state),
@@ -940,10 +954,11 @@ class Scraper:
         self.write_concurrency = max(1, min(wanted_writers, db_cap))
         self.queue_size = max(1, min(
             queue_size if queue_size is not None
-            else getattr(CONFIG, "scrape_queue_size", 32), 512))
+            else getattr(CONFIG, "scrape_queue_size", 256), 1024))
         if self.multiprocess and queue_size is None:
-            # A 32-deep write queue backpressures the coordinator and
-            # stalls fetchers when flushes run; size it to the pool.
+            # Size the write queue to the pool so the coordinator
+            # rarely waits for writer room (fetchers never gate on
+            # queue depth; see _prefetch_gate_open).
             self.queue_size = max(self.queue_size, min(
                 1024, self.process_workers
                 * (self.threads_per_process + 2)))
@@ -993,6 +1008,8 @@ class Scraper:
             "posts_per_page": self.posts_per_page,
             "page_size_param": self.page_size_param,
             "prefetch_pages": self.prefetch_pages,
+            "active_mode": self._active_mode,
+            "include_bbcode": self._active_mode != "backfill",
             "http": self.fetcher.stats(),
         }
 
@@ -1027,7 +1044,9 @@ class Scraper:
 
     # -- bounded parallel fetch+parse + prefetch pipeline -------------
     def _effective_workers(self) -> int:
-        cap = 16 if self.cpu_cores < 2 else 128
+        # Mostly network-waiting threads: even on 0.1 CPU, 32-64
+        # threads are needed to feed 50 req/s at page latency.
+        cap = 64 if self.cpu_cores < 2 else 128
         return max(1, min(cap, max(
             self.workers, math.ceil(self.fetcher.limiter.rps * 1.2) + 2)))
 
@@ -1037,11 +1056,12 @@ class Scraper:
         return self._effective_workers() * 2
 
     def _prefetch_gate_open(self) -> bool:
-        """RAM/buffer backpressure for submitting new prefetch jobs.
+        """Byte-cap backpressure for submitting new prefetch jobs.
 
-        Pauses submission when the DB write buffer nears its 100MB
-        cap (flush worker drains it independently) or the write
-        queue is full. Inflight results are still collected.
+        Pauses submission ONLY when the DB write buffer nears its
+        100MB byte cap (90% threshold; flush worker drains it
+        independently). A full write queue or any row count never
+        gates fetchers. Inflight results are still collected.
         """
         try:
             approx = self.db.buffer_approx_bytes()
@@ -1060,9 +1080,6 @@ class Scraper:
                 return False
         except Exception:
             pass
-        if self._pipeline is not None \
-                and self.write_queue_depth >= self.queue_size:
-            return False
         return True
 
     def _parallel_jobs(self, items, kind: str, payload_fn):
@@ -1288,7 +1305,9 @@ class Scraper:
     def _posts_payload(self, topic_id, category_id, page: int) -> dict:
         return {"topic_id": topic_id, "category_id": category_id,
                 "page": page, "per_page": self.posts_per_page,
-                "page_size_param": self.page_size_param}
+                "page_size_param": self.page_size_param,
+                # Backfill: text only, no BBCode conversion.
+                "include_bbcode": self._active_mode != "backfill"}
 
     def _fetch_topic_page(self, topic: dict, page: int) -> list[dict]:
         html = self.fetcher.get(topic_page_path(
@@ -1297,7 +1316,8 @@ class Scraper:
         self.stats.inc(pages=1)
         return parser.parse_posts(
             html, topic["id"], topic.get("category_id", 0),
-            page=page, per_page=self.posts_per_page)
+            page=page, per_page=self.posts_per_page,
+            include_bbcode=self._active_mode != "backfill")
 
     def probe_posts_per_page(self, topic_id: int,
                              expected_posts: int,
@@ -1335,19 +1355,32 @@ class Scraper:
                 "note": f"no parameter beat {POSTS_PER_PAGE} posts/page"}
 
     def _store_posts(self, posts: list[dict], topic: dict) -> None:
-        """Buffer one page of posts for the next DB flush, and cache
-        them immediately so the UI shows them before the flush."""
+        """Buffer one page of posts for the next DB flush.
+
+        Backfill: body_text only (BBCode stripped defensively even
+        if a parser double produced it) and NO latest-cache insert
+        -- old posts would only churn/evict the newest window.
+        Latest/reindex: cache recent posts immediately so the UI
+        shows them before the flush (old posts outside the cache
+        window are skipped by the cache)."""
         if not posts:
             return
+        backfill = self._active_mode == "backfill"
+        if backfill:
+            for post in posts:
+                post["body_bbcode"] = ""
         self.db.upsert_posts(posts)
         self.stats.inc(posts=len(posts))
-        if self.cache is not None:
+        if self.cache is not None and not backfill:
             category_name = self._category_names.get(
                 topic.get("category_id", 0), "")
             for post in posts:
                 post.setdefault("topic_title", topic.get("title", ""))
                 post.setdefault("category_name", category_name)
-            self.cache.add(posts)
+            try:
+                self.cache.add(posts, recent_only=True)
+            except TypeError:
+                self.cache.add(posts)  # older cache doubles
 
     def scrape_topic_page(self, topic: dict, page: int) -> list[dict]:
         """Fetch one page of a topic's posts and store them (batch write)."""
@@ -1361,6 +1394,7 @@ class Scraper:
 
     def scrape_topic_latest(self, topic: dict) -> None:
         """Newest posts of a topic: last page (plus first page if new)."""
+        self._active_mode = "latest"
         last_page = self._topic_pages(topic)
         pages = [last_page]
         if last_page > 1 and topic["id"] not in \
@@ -1490,6 +1524,7 @@ class Scraper:
                 start = max(1, int(raw or 1))
             except ValueError:
                 start = 1
+        self._active_mode = "backfill"
         state = {"topic": topic, "pages": pages, "next_cursor": start,
                  "completed": set(), "failed": False,
                  "terminal_404": 0, "persisted": start, "done": False}
@@ -1501,6 +1536,7 @@ class Scraper:
                    category_ids: list[int] | None = None,
                    categories: list[dict] | None = None,
                    record_mode: str = "latest") -> ScrapeStats:
+        self._active_mode = record_mode or "latest"
         started = utcnow()
         self.stats = ScrapeStats()
         if categories is None:
@@ -1593,6 +1629,7 @@ class Scraper:
         write succeeded, so an interrupted/failed page is retried on
         the next run and per-topic cursors skip finished pages.
         """
+        self._active_mode = "backfill"
         started = utcnow()
         self.stats = ScrapeStats()
         categories = self.scrape_categories()
@@ -1675,12 +1712,23 @@ class Scraper:
                     # duplicates and the posts count stays frozen
                     # for the whole redo. New replies after this
                     # list fetch are caught by reindex/latest.
+                    # Only topics without a done cursor need the
+                    # DB post-state check. Querying counts/full
+                    # pages for every topic on every list page made
+                    # already-indexed regions enumerate at ~0.3
+                    # pages/s (Turso round-trips, not Scratch fetch,
+                    # were the bottleneck; posts count looked stuck).
+                    pending_topics = [
+                        t for t in topics
+                        if cursors.get(f"topic_page:{t['id']}") != "done"]
                     try:
-                        indexed = self.db.topic_post_counts(
-                            [t["id"] for t in topics])
-                        full_pages = self.db.topic_full_pages(
-                            [t["id"] for t in topics],
-                            per_page=self.posts_per_page)
+                        if pending_topics:
+                            indexed, full_pages = \
+                                self.db.topic_index_state(
+                                    [t["id"] for t in pending_topics],
+                                    per_page=self.posts_per_page)
+                        else:
+                            indexed, full_pages = {}, {}
                     except Exception:
                         indexed = {}
                         full_pages = {}

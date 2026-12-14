@@ -226,15 +226,45 @@ class LatestPostsCache:
             self.refreshed_at = refreshed_at
             return len(self._posts)
 
-    def add(self, posts: list[dict]) -> int:
+    def add(self, posts: list[dict],
+            recent_only: bool = False) -> int:
         """Merge freshly scraped posts; evict oldest over budget.
 
         Returns how many of the given posts are still cached after
         eviction (0 means everything offered was older than what fits).
+
+        recent_only=True (scraper latest/reindex): when the cache is
+        near its byte budget, posts older than the oldest cached
+        post (outside the newest window) are skipped entirely --
+        no insert/evict churn for old OPs/backfill-era posts.
+        Updates to already-cached posts still apply. Backfill does
+        not call add() at all (see scraper._store_posts).
         """
         if not posts:
             return 0
         with self._lock:
+            if recent_only and self._posts:
+                approx = self._bytes
+                if self._cpp is not None:
+                    stats = self._cpp_stats_locked()
+                    approx = int(stats["bytes"]) if stats else approx
+                if approx >= self.max_bytes * 0.9:
+                    oldest = None
+                    if self._cpp is not None:
+                        ids = self._cpp.latest_ids(
+                            1, max(0, len(self._posts) - 1))
+                        if ids and ids[0] in self._posts:
+                            oldest = self._key(self._posts[ids[0]])
+                    if oldest is None and self._keys:
+                        oldest = self._keys[0]
+                    if oldest is None:
+                        oldest = min(self._key(post)
+                                     for post in self._posts.values())
+                    posts = [post for post in posts
+                             if int(post["id"]) in self._posts
+                             or self._key(post) > oldest]
+                    if not posts:
+                        return 0
             self._maybe_upgrade_cpp_locked()
             if self._cpp is not None:
                 result = self._cpp.add(posts)
@@ -323,6 +353,11 @@ class LatestPostsCache:
             if len(out) >= limit:
                 break
         return out
+
+    def snapshot(self) -> list[dict]:
+        """All cached posts (references; treat as read-only)."""
+        with self._lock:
+            return list(self._posts.values())
 
     def get_post(self, post_id: int) -> dict | None:
         with self._lock:

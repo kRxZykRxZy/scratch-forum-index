@@ -16,6 +16,7 @@ from forum_index.web import App
 
 def sqlite_db(tmp):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")

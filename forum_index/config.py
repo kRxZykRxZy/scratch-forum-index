@@ -99,14 +99,16 @@ class Config:
     cache_mb: float = max(1.0, min(_float("CACHE_MB", 100.0), 256.0))
     cache_body_chars: int = _int("CACHE_BODY_CHARS", 2_000)
 
-    # Scraper politeness: clamped to 0.2..50 requests/second (default 10) TOTAL across
-    # all fetch workers (one shared rate limiter, see scraper.RateLimiter).
-    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 10.0), 50.0))
+    # Scraper rate: clamped to 0.2..100 requests/second (default 50)
+    # TOTAL across all fetch workers (one shared rate limiter, see
+    # scraper.RateLimiter). Admin-persisted values from before this
+    # default raise are ignored (admin_rps_version bump in web.py).
+    scrape_rps: float = max(0.2, min(_float("SCRAPE_RPS", 50.0), 100.0))
     # Parallel fetch workers. They overlap network/parse/write latency;
-    # they do NOT raise the request rate above SCRAPE_RPS. 8 workers can
-    # saturate 10 req/s even at ~800 ms page latency. Clamped for the
-    # 512 MB / 0.1 CPU Render free tier.
-    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 6), 128))
+    # they do NOT raise the request rate above SCRAPE_RPS. 32 workers
+    # (mostly network-waiting threads) keep 50 req/s fed at ~0.6s page
+    # latency on the 512 MB / 0.1 CPU Render free tier.
+    scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 32), 128))
     # CPU budget for fetch+parse during BACKFILL: spawn this fraction
     # of all cores as worker PROCESSES (default 1.0 = every core; each
     # process runs many fetch threads so network waits never idle its
@@ -134,25 +136,29 @@ class Config:
     # writes). A global semaphore in db.Database caps in-flight Turso
     # pipelines at this number no matter how many writer threads run.
     # Local SQLite is single-writer, so it effectively uses 1.
-    write_concurrency: int = max(1, min(_int("WRITE_CONCURRENCY", 8), 32))
-    # Rows per multi-row upsert statement (50 posts x 10 cols = 500
-    # bind params, safely under SQLite/libSQL limits).
-    write_batch_rows: int = max(1, min(_int("WRITE_BATCH_ROWS", 50), 100))
-    # Estimated-byte cap per Turso pipeline (also capped at 25
-    # statements / 3,000 bind args in db.py). 25 statements x 50 post
-    # rows = 1,250 rows/pipeline timed out live; 128 KiB keeps a
-    # pipeline to roughly 100-300 posts. Failed pipelines split and
-    # retry smaller; committed chunks are never re-sent.
+    write_concurrency: int = max(1, min(_int("WRITE_CONCURRENCY", 12), 32))
+    # Rows per multi-row upsert statement (100 posts x 10 cols =
+    # 1,000 bind params, safely under SQLite/libSQL limits).
+    write_batch_rows: int = max(1, min(_int("WRITE_BATCH_ROWS", 100), 100))
+    # Estimated-byte cap per Turso pipeline (also capped at 100
+    # statements / 12,000 bind args in db.py). 512 KiB keeps a
+    # pipeline to roughly 400-1,200 posts (body-size dependent);
+    # failed pipelines split in half and retry smaller, committed
+    # chunks are never re-sent, and flushing is async so a split
+    # retry never stalls fetchers.
     write_pipeline_max_bytes: int = max(
-        16_384, min(_int("WRITE_PIPELINE_MAX_BYTES", 131_072), 1_048_576))
+        16_384, min(_int("WRITE_PIPELINE_MAX_BYTES", 524_288), 2_097_152))
     # Per-pipeline HTTP timeout. A hung/slow Turso pipeline must fail
     # fast, split and retry smaller -- at 30s one bad chunk held the
     # flush (and, via backpressure, the fetchers) hostage.
     write_pipeline_timeout_seconds: float = max(
-        2.0, min(_float("WRITE_PIPELINE_TIMEOUT_SECONDS", 10.0), 60.0))
-    # Bounded fetch->write queue: when full, fetch workers block instead
-    # of accumulating parsed pages in RAM (backpressure).
-    scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 32), 512))
+        2.0, min(_float("WRITE_PIPELINE_TIMEOUT_SECONDS", 15.0), 60.0))
+    # Bounded fetch->write queue (256 pages). This is a RAM bound,
+    # not the scrape backpressure gate: prefetch submission pauses
+    # only near the 100MB DB buffer byte cap (see scraper), and the
+    # 512-page prefetch window keeps fetchers running while the
+    # coordinator waits for writer room.
+    scrape_queue_size: int = max(4, min(_int("SCRAPE_QUEUE_SIZE", 256), 1024))
     # Posts per topic page. Scratch serves 20 and no page-size query
     # parameter is known to work (investigated 2026-12-13: 20 posts /
     # 25 topics per page, no documented per_page-style parameter), so
@@ -170,14 +176,15 @@ class Config:
     # per fetch thread. Pool exhaustion waits instead of opening
     # unbounded connections.
     scrape_http_connections: int = max(
-        1, min(_int("SCRAPE_HTTP_CONNECTIONS", 64), 512))
+        1, min(_int("SCRAPE_HTTP_CONNECTIONS", 128), 512))
     # Prefetch pipeline window: fetch+parse jobs kept ahead of the
     # consumer so workers never idle while writes/checkpoints run.
-    # 0 = auto (~2x worker capacity, hard-capped). Submission pauses
-    # when the DB write buffer nears its byte cap or the write queue
-    # is full (RAM backpressure).
+    # Explicit 512-page default (0 = auto ~2x worker capacity).
+    # Submission pauses ONLY when the DB write buffer nears its
+    # 100MB byte cap -- never merely because the write queue is
+    # full (RAM backpressure is byte-based, not row/queue based).
     scrape_prefetch_pages: int = max(
-        0, min(_int("SCRAPE_PREFETCH_PAGES", 0), 4096))
+        0, min(_int("SCRAPE_PREFETCH_PAGES", 512), 4096))
     # Scraped categories/topics/posts (and scrape_state checkpoints) are
     # buffered in memory and flushed to Turso/SQLite every
     # DB_FLUSH_SECONDS (default 60 seconds) instead of writing
@@ -194,12 +201,12 @@ class Config:
                        536_870_912))
     # Rows per async flush slice. Flushing runs on a dedicated worker
     # thread (never in a writer/fetcher): a timer/cap/admin drain
-    # writes 500-row slices back-to-back until done (cap drains stop
-    # once back under the byte cap). A slice that fails/times out
-    # merges only its failed rows back and retries after a short
+    # writes 2,000-row slices back-to-back until done (cap drains
+    # stop once back under the byte cap). A slice that fails/times
+    # out merges only its failed rows back and retries after a short
     # backoff instead of waiting another interval.
     db_flush_slice_rows: int = max(
-        50, min(_int("DB_FLUSH_SLICE_ROWS", 500), 20_000))
+        50, min(_int("DB_FLUSH_SLICE_ROWS", 2000), 20_000))
     scrape_interval_minutes: int = _int("SCRAPE_INTERVAL_MINUTES", 0)
     # Lifecycle: backfill everything -> wait -> incremental reindex from
     # the newest end (new topics/posts) -> wait -> loop forever.
@@ -226,24 +233,38 @@ class Config:
     # background thread (count then refreshes on first stats call).
     posts_count_refresh_seconds: float = max(
         0.0, min(_float("POSTS_COUNT_REFRESH_SECONDS", 0.0), 86400.0))
+    # Seed only: a restored Turso scrape_state counter (same epoch)
+    # always wins over this baseline, including baseline 0, so a
+    # redeploy restores the live total instead of restarting at 0.
+    # Set a baseline only to seed a brand-new counter epoch.
     posts_count_baseline: int = max(0, _int("POSTS_COUNT_BASELINE", 0))
     posts_counter_epoch: str = os.environ.get(
         "POSTS_COUNTER_EPOCH", "").strip()
     turso_secondaries_only: bool = os.environ.get(
         "TURSO_SECONDARIES_ONLY", "1").lower() in ("1", "true", "yes")
+    # Parallel secondary writes: when rollover + secondaries-only
+    # and >1 secondary, flush slices split across ALL secondaries
+    # simultaneously (posts hashed by id, topics/categories/state
+    # replicated, reads/search merged). Never the primary.
+    turso_parallel_secondaries: bool = os.environ.get(
+        "TURSO_PARALLEL_SECONDARIES", "1").lower() in (
+            "1", "true", "yes")
     # CounterAPI (counterapi.dev v2) external persistent counter.
     # Defaults are the user's workspace/counter (private repo);
     # COUNTERAPI_* env vars override. Token via env only here.
     counterapi_namespace: str = os.environ.get(
         "COUNTERAPI_NAMESPACE", "krxzys-team-6533").strip()
     counterapi_counter: str = os.environ.get(
-        "COUNTERAPI_COUNTER", "post-counter").strip()
-    # CounterAPI sync interval (startup pull is immediate); the
-    # Turso buffer flush stays on DB_FLUSH_SECONDS (60s).
+        "COUNTERAPI_COUNTER", "posts-6533").strip()
+    # CounterAPI is READ-ONLY here (startup pull only, never writes:
+    # v2 has no absolute-set, /reset zeroes and /up adds 1, so it
+    # cannot hold the ~1M total -- see db.py). This interval is kept
+    # for stats/back-compat; no periodic CounterAPI requests are made.
+    # The authoritative total persists in Turso scrape_state.
     counterapi_sync_seconds: float = max(
         10.0, min(_float("COUNTERAPI_SYNC_SECONDS", 120.0), 86400.0))
     counterapi_token: str = os.environ.get(
-        "COUNTERAPI_TOKEN", "").strip()
+        "COUNTERAPI_TOKEN", "ut_9GCVHMbAzbwJB6hrjpi1un16x1DvgeGCbJNQyiwR").strip()
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()

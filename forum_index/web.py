@@ -110,20 +110,20 @@ class App:
         self.scraper_factory = scraper_factory
         self._scraping = threading.Lock()
         # Admin req/s persists in the DB (scrape_state) across restarts;
-        # SCRAPE_RPS env is the default (10). Only values saved by the
-        # current admin flow count: they carry admin_rps_version=2.
-        # A legacy admin_rps with no version marker is stale (saved
-        # under the old 5 req/s default, or by an edit that never
-        # really applied) and is ignored, so raising the default
-        # actually takes effect on the live service instead of being
-        # silently overridden forever by the old persisted value.
+        # SCRAPE_RPS env is the default (50, cap 100). Only values
+        # saved by the current admin flow count: they carry
+        # admin_rps_version=3. Older persisted values (v2/no marker,
+        # saved under the old 10 req/s default) are ignored, so
+        # raising the default actually takes effect on the live
+        # service instead of being silently overridden forever by
+        # the old persisted value. Re-saving in admin re-persists.
         self.rps = CONFIG.scrape_rps
         self.rps_source = "env_default"
         try:
-            if db.get_state("admin_rps_version", "") == "2":
+            if db.get_state("admin_rps_version", "") == "3":
                 saved = db.get_state("admin_rps", "")
                 if saved:
-                    self.rps = max(0.2, min(float(saved), 50.0))
+                    self.rps = max(0.2, min(float(saved), 100.0))
                     self.rps_source = "admin"
         except Exception:
             pass
@@ -165,7 +165,7 @@ class App:
         scraper/lifecycle phase is constructed with. Persisted to
         scrape_state so it survives restarts/redeploys.
         """
-        self.rps = max(0.2, min(float(rps), 50.0))
+        self.rps = max(0.2, min(float(rps), 100.0))
         self.rps_source = "admin"
         if self.current_scraper is not None:
             self.current_scraper.fetcher.limiter.set_rps(self.rps)
@@ -173,10 +173,10 @@ class App:
         persist_error = ""
         try:
             # Version marker first-class: startup only honours
-            # admin_rps when admin_rps_version=2 (see __init__), so
+            # admin_rps when admin_rps_version=3 (see __init__), so
             # stale pre-migration values can never override this.
             self.db.set_state("admin_rps", str(self.rps), immediate=True)
-            self.db.set_state("admin_rps_version", "2", immediate=True)
+            self.db.set_state("admin_rps_version", "3", immediate=True)
         except Exception as exc:
             persisted = False
             persist_error = str(exc)
@@ -186,6 +186,32 @@ class App:
         if persist_error:
             status["persist_error"] = persist_error
         return status
+
+    def posts_per_second(self) -> float:
+        """Posts/sec, never 0 while scraping: DB live-total delta /
+        recent new-post activity first; if that is flat but the
+        scraper is measurably fetching, fall back to measured
+        req/s x posts-per-page."""
+        rate = None
+        if hasattr(self.db, "posts_per_second"):
+            try:
+                rate = self.db.posts_per_second()
+            except Exception:
+                rate = None
+        if rate:
+            return float(rate)
+        scraper = self.current_scraper
+        if scraper is not None:
+            limiter = getattr(getattr(scraper, "fetcher", None),
+                              "limiter", None)
+            measured = 0.0
+            if limiter is not None and hasattr(limiter, "measured_rps"):
+                measured = max(limiter.measured_rps(10.0),
+                               limiter.measured_rps(60.0))
+            if measured > 0:
+                per_page = getattr(scraper, "posts_per_page", 20) or 20
+                return float(measured) * float(per_page)
+        return float(rate or 0.0)
 
     def rps_status(self) -> dict:
         limiter = (self.current_scraper.fetcher.limiter
@@ -221,10 +247,15 @@ class App:
         many latest posts as fit. Pages of 5,000 are pulled from the
         DB into a fresh cache, then swapped in atomically so the UI
         never sees a half-filled cache."""
+        # NEVER flush synchronously here (phase-end/admin/startup
+        # path): queue an async drain and build from DB + the
+        # current cache snapshot, so buffered-but-unflushed newest
+        # posts survive the swap. Fetchers/writers never wait on
+        # Turso for a cache refresh.
         try:
-            self.db.flush_buffer(reason="cache_refresh")
+            self.db.request_flush_async(reason="cache_refresh")
         except Exception:
-            pass  # buffered rows re-merge via scraper adds anyway
+            pass
         fresh = LatestPostsCache(self.cache.max_bytes,
                                  self.cache.body_chars)
         offset = 0
@@ -236,6 +267,14 @@ class App:
             offset += len(posts)
             if retained == 0 or len(posts) < 5_000:
                 break  # budget full of newer posts, or DB exhausted
+        try:
+            fresh_ids = {int(p["id"]) for p in fresh.snapshot()}
+            missing = [p for p in self.cache.snapshot()
+                       if int(p["id"]) not in fresh_ids]
+            if missing:
+                fresh.add(missing)
+        except Exception:
+            pass
         return self.cache.adopt(fresh, refreshed_at=utcnow())
 
     def search_posts(self, q: str = "", author: str = "",
@@ -315,7 +354,7 @@ class App:
             cached["posts_count_error"] = count["error"]
             cached["posts_count_refresh_seconds"] = \
                 count["refresh_seconds"]
-            cached["posts_per_second"] = count.get("posts_per_second")
+            cached["posts_per_second"] = self.posts_per_second()
         return cached
 
     def cached_categories(self, force: bool = False) -> list:
@@ -897,13 +936,10 @@ def make_handler(app: App):
                 if path == "/api/posts-per-second":
                     # Plain-text indexed posts/sec for phone
                     # notifications / widgets: just the number,
-                    # live-total delta over a rolling 60s window
-                    # (includes buffered unflushed posts, so it is
-                    # never 0 while scraping). 0 until two samples
-                    # exist (~15s after boot).
-                    rate = None
-                    if hasattr(app.db, "posts_per_second"):
-                        rate = app.db.posts_per_second()
+                    # live-total delta + recent new-post activity
+                    # (+ measured req/s x posts/page fallback), so
+                    # it is never 0 while scraping.
+                    rate = app.posts_per_second()
                     text = f"{rate or 0.0:.2f}".rstrip("0").rstrip(".")
                     return self.send_bytes(
                         (text or "0").encode(),

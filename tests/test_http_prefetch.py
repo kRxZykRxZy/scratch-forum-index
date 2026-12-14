@@ -160,6 +160,7 @@ class HttpPoolTests(unittest.TestCase):
 
 def sqlite_db(tmp):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -196,7 +197,7 @@ class PaginationTests(unittest.TestCase):
                 return path
 
             def parse_posts(html, topic_id, category_id, page=1,
-                            per_page=20):
+                            per_page=20, include_bbcode=True):
                 count = 100 if "posts_per_page=100" in html else 20
                 return [{"id": i} for i in range(count)]
 
@@ -240,7 +241,7 @@ class PrefetchTests(unittest.TestCase):
             scraper.prefetch_pages = 8
             with mock.patch.object(
                     scraper_module.parser, "parse_posts",
-                    lambda html, tid, cid, page=1, per_page=20:
+                    lambda html, tid, cid, page=1, per_page=20, include_bbcode=True:
                     [{"id": page}]):
                 jobs = scraper._parallel_jobs(
                     range(1, 21), "posts",
@@ -271,7 +272,7 @@ class PrefetchTests(unittest.TestCase):
             db.request_flush_async = flush_requests.append
             with mock.patch.object(
                     scraper_module.parser, "parse_posts",
-                    lambda html, tid, cid, page=1, per_page=20:
+                    lambda html, tid, cid, page=1, per_page=20, include_bbcode=True:
                     [{"id": page}]):
                 jobs = scraper._parallel_jobs(
                     range(1, 6), "posts",
@@ -326,7 +327,7 @@ class PrefetchTests(unittest.TestCase):
                     parse_topics),
                 mock.patch.object(
                     scraper_module.parser, "parse_posts",
-                    lambda html, tid, cid, page=1, per_page=20:
+                    lambda html, tid, cid, page=1, per_page=20, include_bbcode=True:
                     [{"id": 1, "topic_id": tid, "category_id": cid,
                       "author": "a", "body_text": "x",
                       "created_at": "2026-01-01", "position": 1}]),

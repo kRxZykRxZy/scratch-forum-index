@@ -24,6 +24,7 @@ from forum_index.web import App, serve
 
 def buffered_db(tmp, flush_seconds=60, max_bytes=100_000_000):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -120,7 +121,8 @@ class BufferTests(unittest.TestCase):
 
     def test_cache_updates_immediately_before_flush(self):
         cache = LatestPostsCache(100_000_000)
-        scraper = Scraper(self.db, cache, rps=5, processes=1)
+        scraper = Scraper(self.db, cache, rps=5, processes=1,
+                          cpu_mode="latest")
         topic = {"id": 100, "category_id": 7, "title": "cloud help"}
         scraper._store_posts([post(5)], topic)
         self.assertEqual([p["id"] for p in cache.latest(10)], [5])
@@ -185,6 +187,7 @@ class BufferTests(unittest.TestCase):
         self.db.close()
         # Reopen write-through to inspect what close() persisted.
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.turso_url = ""
         config.turso_token = ""
         config.database_path = os.path.join(self.tmp.name, "test.db")
@@ -410,11 +413,12 @@ class FlushResilienceTests(unittest.TestCase):
 
     def test_large_pipeline_timeout_splits_and_commits_all(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # Any pipeline over 600 bind args times out (one 50-post
-            # statement is 500 args, so only lone statements commit).
+            # Any pipeline over 1200 bind args times out (one
+            # 100-post statement is 1000 args, so only lone
+            # statements commit after splitting).
             db, fake = fake_turso_db(tmp, fail=lambda stmts: (
                 TimeoutError("The read operation timed out")
-                if sum(len(a) for _, a in stmts) > 600 else None))
+                if sum(len(a) for _, a in stmts) > 1200 else None))
             try:
                 base = db.buffer_stats()["flush_count"]
                 db.upsert_posts([post(i) for i in range(1, 601)])
@@ -426,7 +430,7 @@ class FlushResilienceTests(unittest.TestCase):
                 self.assertEqual(db.buffer_stats()["flush_count"],
                                  base + 1)
                 # It really did try big pipelines first, then split.
-                self.assertTrue(any(args > 600
+                self.assertTrue(any(args > 1200
                                     for _, args in fake.attempts))
             finally:
                 db.close()
@@ -434,7 +438,7 @@ class FlushResilienceTests(unittest.TestCase):
     def test_one_chunk_failure_keeps_progress_retry_only_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             # The statement containing post 250 always fails; its
-            # 50-row statement is ids 201..250.
+            # 100-row statement is ids 201..300.
             db, fake = fake_turso_db(tmp, fail=lambda stmts: (
                 RuntimeError("chunk boom")
                 if any(sql.startswith("INSERT INTO posts")
@@ -446,28 +450,28 @@ class FlushResilienceTests(unittest.TestCase):
                 db.set_state("topic_page:100", "done")
                 with self.assertRaises(RuntimeError):
                     db.flush_buffer(reason="test")
-                # 550 committed and counted; only the failed
-                # statement's 50 rows merged back.
+                # 500 committed and counted; only the failed
+                # statement's 100 rows merged back.
                 self.assertEqual(
                     sorted(fake.committed_post_ids()),
-                    [i for i in range(1, 601) if not 201 <= i <= 250])
+                    [i for i in range(1, 601) if not 201 <= i <= 300])
                 stats = db.buffer_stats()
-                self.assertEqual(stats["buffered_posts"], 50)
+                self.assertEqual(stats["buffered_posts"], 100)
                 self.assertEqual(
                     sorted(p["id"] for p in db.buffered_rows("posts")),
-                    list(range(201, 251)))
+                    list(range(201, 301)))
                 self.assertEqual(stats["flush_count"], base + 1)
-                self.assertEqual(stats["flushed_rows_total"], 550)
+                self.assertEqual(stats["flushed_rows_total"], 500)
                 self.assertIn("chunk boom", stats["last_flush_error"])
                 # Checkpoint held: never ahead of its failed rows.
                 self.assertEqual(fake.committed_state_keys(), [])
                 self.assertEqual(stats["buffered_states"], 1)
-                # Heal and retry: ONLY the failed 50 + state re-send.
+                # Heal and retry: ONLY the failed 100 + state re-send.
                 fake.fail = None
                 fake.clear()
                 db.flush_buffer(reason="test")
                 self.assertEqual(sorted(fake.committed_post_ids()),
-                                 list(range(201, 251)))
+                                 list(range(201, 301)))
                 self.assertEqual(sorted(fake.committed_state_keys()),
                                  ["posts_counter_v1", "topic_page:100"])
                 self.assertEqual(db.buffer_stats()["buffered_total"], 0)
@@ -596,6 +600,7 @@ class FlushResilienceTests(unittest.TestCase):
 
     def test_pipeline_bounds_by_args_and_bytes(self):
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.db_flush_seconds = 0
         config.turso_url = "turso://example.turso.io"
         config.turso_token = "test-token"
@@ -607,14 +612,16 @@ class FlushResilienceTests(unittest.TestCase):
         db.batch([(sql, ["x" * 100] * 500) for _ in range(20)])
         self.assertEqual(len(fake.committed), 20)
         for stmt_count, total_args in fake.attempts:
-            self.assertLessEqual(stmt_count, 25)
-            self.assertLessEqual(total_args, 3_000)
-        # ~59 KB/statement against a 128 KiB cap: at most 2/pipeline.
-        self.assertTrue(all(n <= 2 for n, _ in fake.attempts))
-        self.assertGreaterEqual(len(fake.attempts), 10)
+            self.assertLessEqual(stmt_count, 100)
+            self.assertLessEqual(total_args, 12_000)
+        # ~59 KB/statement against a 512 KiB cap: at most
+        # 8/pipeline (args cap 12,000 also binds at 24).
+        self.assertTrue(all(n <= 8 for n, _ in fake.attempts))
+        self.assertGreaterEqual(len(fake.attempts), 3)
 
     def test_lone_statement_retries_once_with_backoff(self):
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.db_flush_seconds = 0
         config.turso_url = "turso://example.turso.io"
         config.turso_token = "test-token"

@@ -118,6 +118,7 @@ class BbcodeStorageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.db_flush_seconds = 0  # immediate writes in these tests
         config.turso_url = ""
         config.turso_token = ""

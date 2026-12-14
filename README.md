@@ -42,7 +42,7 @@ python3 scraper.py stats
   saturated until backfill completes. Reindex/latest then drop to
   `SCRAPE_CPU_FRACTION_AFTER_BACKFILL` (default 0.7). All processes/threads share
   ONE cross-process rate limiter, so requests to Scratch never exceed
-  `SCRAPE_RPS` (default 10, admin max 50) in total. Single-process
+  `SCRAPE_RPS` (default 50, admin max 100) in total. Single-process
   thread fallback on Render/small CPU (`SCRAPE_CPU_FRACTION=0` in
   render.yaml, or <2 effective cores). Exponential backoff on 429/5xx
   honouring `Retry-After` (a 429 pauses every worker), identifying
@@ -50,19 +50,19 @@ python3 scraper.py stats
 - **Async batched Turso writes:** scraped posts/topics/categories (and
   scrape checkpoints) buffer in memory — deduped by ID — and a
   dedicated flush worker thread drains them every
-  `DB_FLUSH_SECONDS` (default **600s = 10 minutes**) in 500-row
+  `DB_FLUSH_SECONDS` (default **60s**) in 2,000-row
   slices (`DB_FLUSH_SLICE_ROWS`) back-to-back. There is no row cap:
   the only early trigger is the **100MB** buffer byte cap
   (`DB_BUFFER_MAX_BYTES`), which flushes early until back under the
   cap. Writers/fetchers never execute or wait on a
   flush, however slow Turso is; tables flush in parallel, pipelines
   have a per-chunk timeout (`WRITE_PIPELINE_TIMEOUT_SECONDS`, default
-  10s) with split/retry, and admin shows live flush progress
+  15s) with split/retry, and admin shows live flush progress
   (rows committed/attempted, %, elapsed) plus a progress bar. Pause,
-  shutdown and run end drain synchronously; admin **Flush now**
-  queues an async drain. Pipelines are bounded
+  shutdown/pause drain synchronously; admin **Flush now** and
+  phase end queue an async drain. Pipelines are bounded
   by statements/args/estimated bytes (`WRITE_PIPELINE_MAX_BYTES`,
-  default 128 KiB); a failed pipeline splits and retries smaller,
+  default 512 KiB, also 100 statements / 12,000 args); a failed pipeline splits and retries smaller,
   committed chunks stay committed, and only failed rows merge back
   for the next flush (checkpoints wait until their rows commit).
   Admin shows buffered counts, last/next flush. A Turso/VPN write
@@ -71,12 +71,14 @@ python3 scraper.py stats
   run recording is best-effort, and failed phases resume from
   checkpoints after a short backoff (admin shows retry count).
   The latest-posts cache and read APIs merge buffered rows, so the UI
-  sees new posts immediately — only durability lags up to 10 minutes,
+  sees new posts immediately — only durability lags up to a flush interval,
   and checkpoints never persist ahead of the rows they cover.
 - **Concurrent Turso writes:** parsed pages flow through a bounded queue
-  (`SCRAPE_QUEUE_SIZE`, auto-sized to the worker pool — full queue
-  blocks fetchers, so RAM stays bounded) to writer threads issuing
-  multi-row upserts (`WRITE_BATCH_ROWS`, default 50) as concurrent libSQL
+  (`SCRAPE_QUEUE_SIZE`, default 256 — a RAM bound; backpressure is
+  the 100MB buffer byte cap only, never queue-full/row-count) to
+  writer threads issuing multi-row upserts (`WRITE_BATCH_ROWS`,
+  default 100). Backfill skips BBCode conversion (text only) and
+  latest-cache inserts; reindex/latest fill BBCode + cache recent as concurrent libSQL
   pipelines. A global semaphore caps in-flight Turso pipelines at
   `WRITE_CONCURRENCY` across all threads. Local SQLite is single-writer
   and automatically collapses to one writer.
@@ -107,7 +109,7 @@ python3 scraper.py stats
   `SCRAPE_POSTS_PER_PAGE` + `SCRAPE_PAGE_SIZE_PARAM` afterwards also
   invalidates existing `topic_page` cursors (20-per-page units).
 - **HTTP:** bounded shared keepalive connection pool per process
-  (`SCRAPE_HTTP_CONNECTIONS`, default 64) — threads check connections
+  (`SCRAPE_HTTP_CONNECTIONS`, default 128) — threads check connections
   out/in, TLS handshakes are paid once per pooled connection, stale
   pooled connections retry transparently, redirects follow hop by hop
   through the rate limiter. `Accept-Encoding: gzip, deflate` always,
@@ -119,12 +121,12 @@ python3 scraper.py stats
   connections locally.
 - **Prefetch pipeline:** a producer thread keeps fetch+parse jobs
   ahead of the consumer in a bounded result queue
-  (`SCRAPE_PREFETCH_PAGES`, default ~2x worker capacity), so workers
-  never idle while writes/checkpoints run; backfill also prefetches
-  the next topic-list page while the current page's topics scrape.
-  Submission pauses when the DB write buffer nears its 100MB cap
-  (requesting an async drain) or the write queue is full — RAM stays
-  bounded on Render free.
+  (`SCRAPE_PREFETCH_PAGES`, default 512), so workers never idle
+  while writes/checkpoints run; backfill also prefetches the next
+  topic-list page while the current page's topics scrape.
+  Submission pauses ONLY when the DB write buffer nears its 100MB
+  byte cap (requesting an async drain) — never on write-queue-full
+  or row count; RAM stays bounded on Render free.
 - **Resumable:** backfill checkpoints category-page and topic-page cursors in
   the `scrape_state` table after every page. Kill it any time; re-running
   continues where it stopped.
@@ -328,7 +330,7 @@ marked stale instead of dropping.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (from above)
    - `SCRAPE_MODE=backfill` — first run: full backfill, keep running, resume after restart, then wait+reindex loop
    - `REINDEX_INTERVAL_MINUTES=30` — wait between incremental rechecks
-   - `SCRAPE_RPS=10`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=600`, `SCRAPE_CPU_FRACTION=0`, `SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0` (single-process on 0.1 CPU)
+   - `SCRAPE_RPS=50`, `SCRAPE_WORKERS=32` (fetch-latency bound), `WRITE_CONCURRENCY=4`, `DB_FLUSH_SECONDS=60`, `SCRAPE_CPU_FRACTION=0`, `SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0` (single-process on 0.1 CPU)
    - `SCRAPE_TOKEN=<random secret>` — only if you want `POST /admin/scrape`
    - `ADMIN_PASSWORD=<your admin password>` — for the `/admin` panel (env only)
 4. **UptimeRobot** (free): add an HTTP monitor for
@@ -346,17 +348,17 @@ See `.env.example`. Highlights: `PORT`, `HOST`, `DATABASE_PATH`,
 `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `TURSO_ROLLOVER`
 (default 0; 1 enables multi-account rollover), `SECONDARY_TURSO_ACCOUNTS`
 (semicolon URL/token pairs, only used when rollover is on), `CACHE_MB` (default 100, byte budget only — no post-count cap),
-`CACHE_BODY_CHARS`, `SCRAPE_RPS` (default 10, admin max 50, total across workers),
+`CACHE_BODY_CHARS`, `SCRAPE_RPS` (default 50, admin max 100, total across workers; old persisted admin values ignored via version bump),
 `SCRAPE_CPU_FRACTION` (default 1.0, backfill),
 `SCRAPE_CPU_FRACTION_AFTER_BACKFILL` (default 0.7), `SCRAPE_PROCESSES`,
 `SCRAPE_THREADS_PER_PROCESS`, `SCRAPE_WORKERS`, `WRITE_CONCURRENCY`
-(default 8), `WRITE_BATCH_ROWS`, `WRITE_PIPELINE_TIMEOUT_SECONDS`,
-`DB_FLUSH_SECONDS` (default 600), `DB_BUFFER_MAX_BYTES`
+(default 12), `WRITE_BATCH_ROWS`, `WRITE_PIPELINE_TIMEOUT_SECONDS`,
+`DB_FLUSH_SECONDS` (default 60), `DB_BUFFER_MAX_BYTES`
 (default 100000000, the only early-flush cap),
 `DB_FLUSH_SLICE_ROWS`, `WRITE_PIPELINE_MAX_BYTES`,
 `SCRAPE_QUEUE_SIZE`, `SCRAPE_POSTS_PER_PAGE` (default 20, see
 Pagination), `SCRAPE_PAGE_SIZE_PARAM`, `SCRAPE_HTTP_CONNECTIONS`
-(default 64), `SCRAPE_PREFETCH_PAGES` (default 0 = auto), `FORUM_HOT`
+(default 128), `SCRAPE_PREFETCH_PAGES` (default 512; 0 = auto), `FORUM_HOT`
 (0 disables the C++ components), `FORUM_HOT_LIB`, `SCRAPE_ON_START`,
 `SCRAPE_INTERVAL_MINUTES`, `SCRAPE_MODE`, `SCRAPE_LIFECYCLE`,
 `REINDEX_INTERVAL_MINUTES`, `REINDEX_TOPICS_PER_CATEGORY`,
@@ -391,17 +393,44 @@ python3 -m unittest discover -s tests -v
 Unofficial project. Only public forum pages are indexed, at a polite rate,
 with links back to the original posts.
 
-## CounterAPI persistent counter (optional)
-Create a workspace + counter at counterapi.dev, set
-`COUNTERAPI_NAMESPACE` (workspace), `COUNTERAPI_COUNTER`
-(default `post-counter`, namespace default `krxzys-team-6533`) and `COUNTERAPI_TOKEN` if your
-workspace requires auth. On startup the total is pulled from
-CounterAPI; every 60s the buffer flushes to Turso (secondaries
-only, `TURSO_SECONDARIES_ONLY=1`), and CounterAPI is updated
-every 2 minutes (`COUNTERAPI_SYNC_SECONDS=120`) by the
-new-posts delta in one batch call. If CounterAPI is down,
-scraping/flushing continue and the delta retries next sync.
-No periodic COUNT(*)/MAX(id) reads; per-category counter is
-persisted in `scrape_state` on flush and restored with one
-small state-row read. Admin manual recount: POST
-`/api/admin/recount`.
+## Parallel secondary Turso writes
+With `TURSO_ROLLOVER=1`, `TURSO_SECONDARIES_ONLY=1` and
+`TURSO_PARALLEL_SECONDARIES=1` (default) and more than one
+secondary configured, flush slices split across **all secondaries
+simultaneously** — the primary is never used. Posts hash by post
+id (`id % n_secondaries`, so the same post always lands on the
+same account and dedupe stays consistent); topics, categories,
+scrape checkpoints and the posts counter replicate to every
+secondary so joins/search/checkpoints work on each shard. Reads
+and search query every secondary in parallel and merge + dedupe
+by id, including pre-sharding data that lives on one account.
+A quota/limit error marks that secondary limited (skipped for
+1h), its post rows redistribute to the next available secondary,
+and nothing is lost; the per-category counter total is unchanged
+by splitting and restores as the max same-epoch copy across
+shards. Admin stats show `parallel_secondaries`,
+`available_accounts` and `limited_accounts`.
+
+## CounterAPI (read-only; total lives in Turso)
+CounterAPI v2 has no absolute-set endpoint: `/up` increments by
+exactly 1 and `/reset` ignores any value and resets to 0, so it
+cannot hold the posts total and is **never written** (the old
+reset-to-value sync destroyed the remote value and errored).
+With `COUNTERAPI_NAMESPACE`/`COUNTERAPI_COUNTER` set (counter
+default `posts`), one GET at
+startup pulls `up_count` and only raises the local total if the
+remote is somehow larger; stats report
+`counterapi.mode=read_only_startup_pull`, `writes_enabled=false`
+with the reason, `pending=0`, `error=""` in normal operation.
+If the `posts-6533` counter does not exist yet, GET returns 404:
+stats then report `counter_missing: true` with
+`action_required` and a clear (empty) error — **create the
+`posts-6533` counter in the CounterAPI dashboard**; the API cannot
+create counters or set an absolute value. The authoritative
+per-category total persists in Turso
+`scrape_state` (`posts_counter_v1`, same
+`POSTS_COUNTER_EPOCH`) on every flush — including the slice just
+committed — and is restored on startup over the
+`POSTS_COUNT_BASELINE` seed (baseline 0 included), so a redeploy
+keeps the live total. No periodic COUNT(*)/MAX(id) reads; admin
+manual recount: POST `/api/admin/recount`.

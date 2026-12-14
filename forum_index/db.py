@@ -15,26 +15,25 @@ statement in ONE pipeline instead of 20 statements. Local SQLite is
 single-writer and stays serialised behind a lock.
 
 Pipelines are bounded by statement count, total bind args AND
-estimated bytes (WRITE_PIPELINE_MAX_BYTES), not just statement count:
-25 statements x 50 post rows = 1,250 rows per pipeline timed out
-against Turso at ~88k posts (2026-12-13), and the old all-or-nothing
-flush then merged the whole 60s snapshot back and retried it as one
-giant batch, collapsing the scrape rate. Now a failed pipeline is
-split in half and retried (bounded depth, plus one backoff retry for
-a lone statement), chunks that commit stay committed, and only the
-rows in failed chunks merge back into the buffer for the next flush.
+estimated bytes (WRITE_PIPELINE_MAX_BYTES, default 512 KiB; also
+100 statements / 12,000 args). A failed pipeline is split in half
+and retried (bounded depth, plus backoff retries for a lone
+statement), chunks that commit stay committed, and only the rows
+in failed chunks merge back into the buffer for the next flush --
+so larger pipelines are safe: a size-related timeout drills down
+to pieces that commit, on the async flush thread only.
 
 Write buffering: scraped categories/topics/posts and scrape_state
 checkpoints are buffered in memory (deduped by ID, last scrape wins)
 and flushed by a DEDICATED async worker thread every
-DB_FLUSH_SECONDS (default 60 seconds), in 500-row slices
+DB_FLUSH_SECONDS (default 60 seconds), in 2,000-row slices
 (DB_FLUSH_SLICE_ROWS) drained back-to-back. There is no row cap:
 the only early trigger is the 100MB buffer byte cap
 (DB_BUFFER_MAX_BYTES), which flushes early until back under the
 cap. Writers/fetchers never execute or wait on a flush (cap hits
 just wake the worker); the admin Flush now button queues the same
 async drain. Tables flush in parallel, pipelines have a short
-per-chunk timeout (WRITE_PIPELINE_TIMEOUT_SECONDS, default 10) with
+per-chunk timeout (WRITE_PIPELINE_TIMEOUT_SECONDS, default 15) with
 split/retry, and live progress is in buffer_stats for admin.
 Pause/shutdown flushes still drain everything synchronously; the
 admin Flush button queues an async drain. Transient Turso timeouts
@@ -50,6 +49,12 @@ Set TURSO_DATABASE_URL (libsql://... or https://...) and
 TURSO_AUTH_TOKEN to use Turso. Leave them unset for a local SQLite
 file at DATABASE_PATH (default data/forum-index.db).
 
+Parallel secondaries (TURSO_ROLLOVER=1 +
+TURSO_SECONDARIES_ONLY=1 + TURSO_PARALLEL_SECONDARIES=1, >1
+secondary): flush slices split across all secondaries at once,
+posts hashed by id, topics/categories/state replicated, reads/
+search merged+deduped across shards, limit errors skip +
+redistribute that account's rows. Never the primary.
 Multi-account rollover (only when TURSO_ROLLOVER=1): the primary
 account is used first; SECONDARY_TURSO_ACCOUNTS holds semicolon-
 separated alternating URL/token pairs. A quota/limit error
@@ -67,6 +72,7 @@ it; checkpoints buffered at switch time carry over).
 from __future__ import annotations
 
 import atexit
+import collections
 import concurrent.futures
 import inspect
 import json
@@ -87,16 +93,17 @@ from .searching import (fts_match_expr, is_token_query, like_pattern,
 
 # One Turso pipeline is bounded by ALL of: statement count, total bind
 # args (a proxy for row work incl. FTS-trigger/index maintenance:
-# 3,000 args = six 50-row post upserts = 300 posts) and estimated
-# bytes (WRITE_PIPELINE_MAX_BYTES, default 128 KiB). Whichever hits
-# first ends the pipeline; a single oversized statement goes alone.
-_PIPELINE_MAX_STATEMENTS = 25
-_PIPELINE_MAX_ARGS = 3_000
+# 12,000 args = twelve 100-row post upserts = 1,200 posts) and
+# estimated bytes (WRITE_PIPELINE_MAX_BYTES, default 512 KiB).
+# Whichever hits first ends the pipeline; a single oversized
+# statement goes alone.
+_PIPELINE_MAX_STATEMENTS = 100
+_PIPELINE_MAX_ARGS = 12_000
 # A failed multi-statement pipeline splits in half, at most this deep
-# (a 300-post pipeline drills to ~19-post pieces); a lone statement
+# (a 1,200-post pipeline drills to ~19-post pieces); a lone statement
 # gets one retry after each delay here. Splitting is what rescues a
 # size-related timeout: the halves are small enough to commit.
-_PIPELINE_MAX_SPLIT_DEPTH = 4
+_PIPELINE_MAX_SPLIT_DEPTH = 6
 _PIPELINE_RETRY_DELAYS = (0.5, 1.5)
 # Circuit breaker: this many pipeline failures with zero successes in
 # one batch means Turso is down, not that chunks are too big -- stop
@@ -415,16 +422,16 @@ class Database:
         self.write_concurrency = max(
             1, min(int(getattr(config, "write_concurrency", 8) or 8), 32))
         self.pipeline_timeout = max(2.0, min(float(
-            getattr(config, "write_pipeline_timeout_seconds", 10.0)
-            or 10.0), 60.0))
+            getattr(config, "write_pipeline_timeout_seconds", 15.0)
+            or 15.0), 60.0))
         self.write_batch_rows = max(
-            1, min(int(getattr(config, "write_batch_rows", 50) or 50), 100))
+            1, min(int(getattr(config, "write_batch_rows", 100) or 100), 100))
         self.write_pipeline_max_bytes = max(
             16_384, min(int(getattr(config, "write_pipeline_max_bytes",
-                                    131_072) or 131_072), 1_048_576))
+                                    524_288) or 524_288), 2_097_152))
         # Rows per timer/cap flush slice (see flush_buffer).
         self.flush_slice_rows = max(
-            1, int(getattr(config, "db_flush_slice_rows", 500) or 500))
+            1, int(getattr(config, "db_flush_slice_rows", 2000) or 2000))
         self._retry_delays = _PIPELINE_RETRY_DELAYS
         # Caps simultaneous Turso pipelines across ALL caller threads
         # (scraper writers + batch chunking + web reads of writes).
@@ -441,6 +448,11 @@ class Database:
         self._posts_count_lock = threading.Lock()
         self._posts_count_refresh_lock = threading.Lock()
         baseline = int(getattr(config, "posts_count_baseline", 0) or 0)
+        self._posts_count_baseline = baseline
+        # True once Turso state restore / a real recount lands:
+        # seed sources (local file, CounterAPI pull) must not
+        # override an authoritative total afterwards.
+        self._posts_count_authoritative = False
         self._posts_count_total: int | None = baseline or None
         # Per-category incremental counter; total = sum. Seed
         # (last known total, distribution unknown) sits in
@@ -451,7 +463,11 @@ class Database:
         self._counted_post_ids: set = set()
         self._counterapi_pending = 0
         self._counterapi_synced_total: int | None = None
+        self._counterapi_remote_total: int | None = None
         self._counterapi_error = ""
+        self._counterapi_last_pull_at = ""
+        self._counterapi_counter_missing = False
+        self._counterapi_pull_started = False
         self._counterapi_thread: threading.Thread | None = None
         self._posts_count_per_account: list[dict] = []
         self._posts_count_updated_at = ""
@@ -463,6 +479,17 @@ class Database:
         # (monotonic, total) samples from successful count refreshes,
         # for the rolling posts/sec rate (/api/posts-per-second).
         self._posts_count_samples: list[tuple[float, int]] = []
+        # Scrape-activity fallback for posts/sec: timestamps of
+        # newly-seen / accepted posts (deque of (monotonic, count),
+        # pruned to ~2min). PPS must never read 0 while scraping,
+        # even if the live-total delta is pinned by a flush clearing
+        # the buffer or duplicate re-scrapes inflating high-water.
+        self._recent_new_post_events: collections.deque = \
+            collections.deque()
+        self._recent_accepted_post_events: collections.deque = \
+            collections.deque()
+        self._last_post_activity_at = 0.0
+        self._activity_lock = threading.Lock()
         # Live total = DB total + buffered posts not already in DB.
         # With a 10-minute flush the DB count alone sits frozen
         # (posts/sec = 0) while thousands of posts sit buffered.
@@ -549,6 +576,9 @@ class Database:
         self._turso_switch_lock = threading.RLock()
         self._turso_local = threading.local()
         self._turso_state_loaded = False
+        # Parallel secondaries: per-account limit cooldowns.
+        self._turso_limited_until: dict[int, float] = {}
+        self._turso_limited_reason: dict[int, str] = {}
         if config.using_turso:
             accounts = getattr(config, "turso_accounts", None)
             if not accounts:
@@ -621,8 +651,137 @@ class Database:
             "posts_count_stale": self.posts_count_status()["stale"],
             "posts_count_updated_at": self.posts_count_status(
                 )["updated_at"],
+            "parallel_secondaries": self._parallel_secondaries,
+            "limited_accounts": [
+                i + 1 for i, until in
+                self._turso_limited_until.items()
+                if until > time.monotonic()],
+            "available_accounts": (
+                [i + 1 for i in self._available_shard_indices()]
+                if total else []),
         }
 
+
+    # -- parallel secondary shards -------------------------------------
+    # When TURSO_ROLLOVER=1 + TURSO_SECONDARIES_ONLY=1 +
+    # TURSO_PARALLEL_SECONDARIES=1 and >1 secondary is configured,
+    # config.turso_accounts contains ONLY secondaries (never the
+    # primary) and flush slices split across all of them at once:
+    # posts hash by id (same post -> same account, dedupe-safe),
+    # topics/categories/scrape_state/counter replicate to every
+    # account (joins + checkpoints work on each shard), and reads/
+    # search merge + dedupe across shards -- including the account
+    # holding pre-sharding data. A limit error marks that account
+    # limited (skipped for writes/reads) and its post rows
+    # redistribute to the next available secondary.
+
+    @property
+    def _parallel_secondaries(self) -> bool:
+        return bool(
+            self.turso is not None
+            and self._turso_rollover
+            and getattr(self.config, "turso_secondaries_only", False)
+            and getattr(self.config, "turso_parallel_secondaries",
+                        True)
+            and len(self._turso_clients) > 1)
+
+    def _available_shard_indices(self, exclude=()) -> list[int]:
+        now = time.monotonic()
+        available = [
+            i for i in range(len(self._turso_clients))
+            if i not in exclude
+            and self._turso_limited_until.get(i, 0) <= now]
+        if available:
+            return available
+        # All limited/excluded: return the rest so the error
+        # surfaces (and rows stay buffered) instead of vanishing.
+        return [i for i in range(len(self._turso_clients))
+                if i not in exclude]
+
+    def _mark_shard_limited(self, index: int, exc) -> None:
+        self._turso_limited_until[index] = time.monotonic() + 3600
+        self._turso_limited_reason[index] = \
+            self._sanitise_rollover_reason(str(exc))
+        print(f"Turso secondary {index + 1}/"
+              f"{len(self._turso_clients)} limited, skipping + "
+              f"redistributing: {self._turso_limited_reason[index]}")
+
+    def _shard_index_for_post(self, post_id, available=None) -> int:
+        total = len(self._turso_clients)
+        home = int(post_id) % total
+        available = (self._available_shard_indices()
+                     if available is None else available)
+        if home in available:
+            return home
+        for offset in range(1, total + 1):
+            candidate = (home + offset) % total
+            if candidate in available:
+                return candidate
+        return home
+
+    def _query_shard(self, index: int, sql: str, args=()):
+        try:
+            return self._turso_clients[index].pipeline(
+                [(sql, list(args))])[0]
+        except Exception as exc:
+            if self._is_turso_limit_error(exc):
+                self._mark_shard_limited(index, exc)
+            raise
+
+    def _query_all_shards(self, sql: str, args=()):
+        """[(index, rows)] from every available secondary in
+        parallel. A failed/limited shard is skipped when at least
+        one succeeds (partial merge beats no results); all failing
+        raises the first error."""
+        indices = self._available_shard_indices()
+        results: dict[int, list] = {}
+        errors: dict[int, Exception] = {}
+
+        def run(index):
+            try:
+                results[index] = self._query_shard(index, sql, args)
+            except Exception as exc:  # noqa: BLE001 - merged below
+                errors[index] = exc
+
+        if len(indices) == 1:
+            run(indices[0])
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(indices),
+                    thread_name_prefix="turso-read") as pool:
+                list(pool.map(run, indices))
+        if not results and errors:
+            raise errors[indices[0]]
+        return [(i, results[i]) for i in indices if i in results]
+
+    @staticmethod
+    def _dedupe_rows(rows, key="id"):
+        """Dedupe merged shard rows by id, preferring the row with
+        BBCode / longer body (a redistributed duplicate may be the
+        text-only backfill copy)."""
+        by_key: dict = {}
+        order: list = []
+        for row in rows:
+            k = row.get(key)
+            if k not in by_key:
+                by_key[k] = row
+                order.append(k)
+                continue
+            old = by_key[k]
+            score = lambda r: (bool(r.get("body_bbcode")),
+                               len(r.get("body_text") or ""),
+                               len(r.get("title") or ""))
+            if score(row) > score(old):
+                by_key[k] = row
+        return [by_key[k] for k in order]
+
+    def _query_merged(self, sql: str, args=(), key="id"):
+        if not self._parallel_secondaries:
+            return self.query(sql, args)
+        rows = []
+        for _index, shard_rows in self._query_all_shards(sql, args):
+            rows.extend(shard_rows)
+        return self._dedupe_rows(rows, key=key)
 
     # -- posts indexed count across ALL accounts -----------------------
     # The active-account COUNT(*) in stats() stopped being the real
@@ -648,52 +807,103 @@ class Database:
             name="posts-count-refresher", daemon=True)
         self._posts_count_thread.start()
 
+
+    _COUNTERAPI_REASON = (
+        "read-only startup pull only: CounterAPI v2 has no "
+        "absolute-set endpoint (/reset zeroes the counter, /up "
+        "adds 1), so it cannot hold the posts total and is never "
+        "written; the authoritative total persists in Turso "
+        "scrape_state (posts_counter_v1). If the 'posts-6533' counter "
+        "does not exist yet (GET 404), create it in the "
+        "CounterAPI dashboard -- the API cannot create counters "
+        "or set an absolute value.")
+
+    def _counterapi_status(self) -> dict:
+        return {
+            "enabled": bool(getattr(
+                self.config, "counterapi_namespace", "")),
+            "mode": "read_only_startup_pull",
+            "writes_enabled": False,
+            "reason": self._COUNTERAPI_REASON,
+            "pending": 0,
+            "remote_total": self._counterapi_remote_total,
+            # Back-compat alias: last remote value pulled, NOT a
+            # total we synced to CounterAPI (writes are disabled).
+            "synced_total": self._counterapi_synced_total,
+            "sync_seconds": float(getattr(
+                self.config, "counterapi_sync_seconds", 120.0)
+                or 120.0),
+            "counter": str(getattr(
+                self.config, "counterapi_counter", "posts-6533")),
+            "counter_missing": self._counterapi_counter_missing,
+            "action_required": (
+                "create the 'posts-6533' counter in the CounterAPI "
+                "dashboard (API cannot create/set absolute); "
+                "total is safe in Turso scrape_state meanwhile"
+                if self._counterapi_counter_missing else ""),
+            "last_pull_at": self._counterapi_last_pull_at,
+            "error": self._counterapi_error}
+
+    def _normalize_by_category_locked(self, total: int) -> None:
+        """Keep by_category summing to total (caller holds lock).
+
+        A recount/restore total is authoritative; if the stored
+        distribution no longer sums to it (stale local file, seed),
+        collapse to uncategorised rather than letting the next
+        increment resurrect a wrong total from the distribution."""
+        if sum(self._posts_by_category.values()) != int(total):
+            self._posts_by_category = (
+                {"uncategorised": int(total)} if total else {})
+
     def _posts_count_state_file(self) -> str:
         base = str(getattr(self.config, "database_path", "")
                    or "data/forum-index.db")
         return base + ".posts-count.json"
 
     def _load_posts_count_state(self) -> None:
-        """Seed the incremental counter from the last real COUNT
-        (persisted), so a restart shows the last known total
-        instead of 0 while the primary is quota-blocked."""
+        """Seed the incremental counter from the persisted local
+        state file, so a restart shows the last known total
+        instead of 0/baseline while Turso state is restored.
+        A larger same-epoch file total wins over the
+        POSTS_COUNT_BASELINE seed; a different epoch is a counter
+        reset and the file is ignored."""
         try:
             with open(self._posts_count_state_file(),
                       encoding="utf-8") as handle:
                 state = json.load(handle)
             total = int(state["total"])
             per_account = state.get("per_account") or []
+            if state.get("epoch", "") != getattr(
+                    self.config, "posts_counter_epoch", ""):
+                return  # incl. pre-epoch files after a reset
         except Exception:
             return
         with self._posts_count_lock:
-            if self._posts_count_total is None:
+            seed_only = (self._posts_count_total is None or
+                         self._posts_count_total
+                         == self._posts_count_baseline)
+            if (not self._posts_count_authoritative and seed_only
+                    and total > (self._posts_count_total or 0)):
+                by_cat = {str(k): int(v) for k, v in
+                          (state.get("by_category") or {}).items()}
+                self._posts_by_category = by_cat
                 self._posts_count_total = total
+                self._normalize_by_category_locked(total)
                 self._posts_count_per_account = per_account
                 self._posts_count_updated_at = str(
                     state.get("updated_at", ""))
-                by_cat = state.get("by_category") or {}
-                if by_cat:
-                    self._posts_by_category = {
-                        str(k): int(v) for k, v in by_cat.items()}
-                    self._posts_count_seeded = bool(
-                        state.get("seeded"))
-                self._live_posts_high_water = total
+                self._posts_count_seeded = bool(state.get("seeded"))
+                self._live_posts_high_water = self._posts_count_total
 
     def _persist_posts_count_state(self) -> None:
         with self._posts_count_lock:
             state = {"total": self._posts_count_total,
                      "per_account": self._posts_count_per_account,
                      "by_category": dict(self._posts_by_category),
-            "counterapi": {
-                "enabled": bool(getattr(
-                    self.config, "counterapi_namespace", "")),
-                "pending": self._counterapi_pending,
-                "synced_total": self._counterapi_synced_total,
-                "sync_seconds": float(getattr(
-                    self.config, "counterapi_sync_seconds", 120.0)
-                    or 120.0),
-                "error": self._counterapi_error},
+                     "counterapi": self._counterapi_status(),
                      "seeded": self._posts_count_seeded,
+                     "epoch": getattr(
+                         self.config, "posts_counter_epoch", ""),
                      "updated_at": self._posts_count_updated_at}
         if state["total"] is None:
             return
@@ -707,7 +917,8 @@ class Database:
         except OSError:
             pass
 
-    def _increment_posts_counter(self, posts) -> None:
+    def _increment_posts_counter(self, posts,
+                                 note_activity: bool = False) -> None:
         """Count committed posts per category. Verified existing
         (re-scrapes) and already-counted IDs don't count."""
         rows = [(p["id"], p.get("category_id") or 0)
@@ -717,13 +928,23 @@ class Database:
             existing = set(self._buffered_existing_post_ids)
             self._buffered_existing_post_ids -= ids
             self._buffered_unverified_post_ids -= ids
-        new = [(pid, cat) for pid, cat in rows
-               if pid not in existing
-               and pid not in self._counted_post_ids]
+        seen_new: set = set()
+        new = []
+        for pid, cat in rows:
+            if pid in existing or pid in self._counted_post_ids \
+                    or pid in seen_new:
+                continue
+            seen_new.add(pid)
+            new.append((pid, cat))
         if not new:
             return
+        if note_activity:
+            self._note_post_activity(len(new), len(new))
         self._counted_post_ids |= {pid for pid, _c in new}
         with self._posts_count_lock:
+            if self._posts_count_total is not None:
+                self._normalize_by_category_locked(
+                    self._posts_count_total)
             for _pid, cat in new:
                 key = str(cat) if cat else "uncategorised"
                 self._posts_by_category[key] = \
@@ -737,7 +958,9 @@ class Database:
                     break
             self._posts_count_updated_at = utcnow()
             self._posts_count_updated_monotonic = time.monotonic()
-        self._counterapi_pending += len(new)
+        # CounterAPI writes are disabled (read-only pull); no
+        # pending delta accumulates. Total persists via Turso
+        # scrape_state on flush + the local state file here.
         self._persist_posts_count_state()
 
     _POSTS_COUNTER_KEY = "posts_counter_v1"
@@ -747,27 +970,42 @@ class Database:
             return json.dumps({
                 "total": self._posts_count_total,
                 "by_category": dict(self._posts_by_category),
-            "counterapi": {
-                "enabled": bool(getattr(
-                    self.config, "counterapi_namespace", "")),
-                "pending": self._counterapi_pending,
-                "synced_total": self._counterapi_synced_total,
-                "sync_seconds": float(getattr(
-                    self.config, "counterapi_sync_seconds", 120.0)
-                    or 120.0),
-                "error": self._counterapi_error},
+                "counterapi": self._counterapi_status(),
                 "seeded": self._posts_count_seeded,
                 "epoch": getattr(self.config, "posts_counter_epoch", ""),
                 "updated_at": self._posts_count_updated_at})
 
     def _restore_posts_counter_state(self) -> None:
         try:
-            rows = self.query(
-                "SELECT value FROM scrape_state WHERE key=?",
-                [self._POSTS_COUNTER_KEY])
-            if not rows:
-                return
-            state = json.loads(rows[0].get("value") or "{}")
+            if self._parallel_secondaries:
+                # Counter replicates to all secondaries; take the
+                # largest same-epoch total (a limited shard may
+                # hold an older copy).
+                candidates = []
+                for _i, rows in self._query_all_shards(
+                        "SELECT value FROM scrape_state WHERE key=?",
+                        [self._POSTS_COUNTER_KEY]):
+                    for row in rows:
+                        try:
+                            cand = json.loads(
+                                row.get("value") or "{}")
+                        except Exception:
+                            continue
+                        if cand.get("epoch", "") == getattr(
+                                self.config,
+                                "posts_counter_epoch", ""):
+                            candidates.append(cand)
+                if not candidates:
+                    return
+                state = max(candidates, key=lambda c: int(
+                    c.get("total") or 0))
+            else:
+                rows = self.query(
+                    "SELECT value FROM scrape_state WHERE key=?",
+                    [self._POSTS_COUNTER_KEY])
+                if not rows:
+                    return
+                state = json.loads(rows[0].get("value") or "{}")
             if state.get("epoch", "") != getattr(
                     self.config, "posts_counter_epoch", ""):
                 return  # counter reset epoch: start from zero
@@ -777,16 +1015,33 @@ class Database:
         except Exception:
             return  # seed fallback (env/last known) stands
         with self._posts_count_lock:
-            if total >= (self._posts_count_total or 0) and by_cat:
+            # Restored state wins over the baseline seed (incl.
+            # baseline 0 -> total None/0): a redeploy restores the
+            # live total. Only a larger baseline seed stands.
+            if total >= (self._posts_count_total or 0) and total > 0:
                 self._posts_by_category = by_cat
-                self._posts_count_total = sum(by_cat.values())
+                self._posts_count_total = total
+                self._normalize_by_category_locked(total)
                 self._posts_count_seeded = bool(state.get("seeded"))
                 self._posts_count_updated_at = str(
                     state.get("updated_at", ""))
                 self._live_posts_high_water = \
                     self._posts_count_total
+                self._posts_count_authoritative = True
 
-    # -- CounterAPI external persistent counter -------------------
+    # -- CounterAPI: READ-ONLY startup pull, never writes ----------
+    # Verified CounterAPI v2 behaviour: GET returns up_count; /up
+    # increments by exactly 1 (params ignored); /reset ignores any
+    # ?value= and resets to 0 (and returns no up_count, which the
+    # old sync surfaced as 'unexpected CounterAPI response' while
+    # destroying the remote value); there is no absolute-set
+    # endpoint. It therefore CANNOT hold the ~1M posts total, and
+    # writing to it is destructive/useless. The authoritative total
+    # is the per-category incremental counter persisted in Turso
+    # scrape_state (posts_counter_v1, same epoch) on every flush,
+    # restored on startup over the POSTS_COUNT_BASELINE seed.
+    # CounterAPI is only pulled once at startup and only ever
+    # RAISES the local total if the remote is somehow larger.
     def _counterapi_url(self, suffix: str = "") -> str:
         ns = urllib.parse.quote(
             str(getattr(self.config, "counterapi_namespace", "")),
@@ -796,71 +1051,146 @@ class Database:
                         "posts-indexed")), safe="")
         return f"https://api.counterapi.dev/v2/{ns}/{counter}{suffix}"
 
-    def _counterapi_request(self, suffix: str = "") -> int:
+    @staticmethod
+    def _counterapi_parse(data, sent_total=None):
+        """Parse a CounterAPI v2 response without ever erroring on
+        known shapes. GET returns data.up_count. The /reset
+        success shape ({code:200, data:{name:...}} with NO
+        up_count -- the old sync's 'unexpected CounterAPI
+        response' error) is accepted: with a sent_total it means
+        'synced to the total sent'; without one it yields None.
+        We never call /reset (it zeroes the counter); this only
+        makes parsing robust. 404/missing counter yields None."""
+        if not isinstance(data, dict):
+            return sent_total
+        node = data.get("data") or data
+        if isinstance(node, dict):
+            for key in ("up_count", "count", "value"):
+                if node.get(key) is not None:
+                    return int(node[key])
+            if node.get("name") or data.get("code") == 200:
+                return sent_total
+        return sent_total
+
+    def _counterapi_request(self, suffix: str = "",
+                            sent_total=None):
+        if suffix:
+            # Hard guard: /reset would zero the counter, /up would
+            # add 1 -- neither may ever be called from here.
+            raise ValueError(
+                f"CounterAPI writes are disabled (refused {suffix!r})")
         headers = {"Accept": "application/json"}
         token = str(getattr(self.config, "counterapi_token", ""))
         if token:
             headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(
             self._counterapi_url(suffix), headers=headers)
-        with urllib.request.urlopen(request, timeout=5) as resp:
-            data = json.loads(resp.read().decode() or "{}")
-        node = data.get("data") or data
-        for key in ("up_count", "count", "value"):
-            if isinstance(node, dict) and node.get(key) is not None:
-                return int(node[key])
-        raise RuntimeError(f"unexpected CounterAPI response: {data!r:.120}")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                data = json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                # 'posts-6533' counter not created yet: graceful,
+                # error stays clear, stats carry action_required.
+                self._counterapi_counter_missing = True
+                return None
+            raise
+        return self._counterapi_parse(data, sent_total=sent_total)
 
     def _start_counterapi_sync(self) -> None:
+        """Start the one-shot read-only startup pull (once per
+        Database; stats calls must not re-pull)."""
         if not getattr(self.config, "counterapi_namespace", ""):
             return
-        if self._counterapi_thread and \
-                self._counterapi_thread.is_alive():
+        if self._counterapi_pull_started:
             return
+        self._counterapi_pull_started = True
         self._counterapi_thread = threading.Thread(
             target=self._counterapi_worker,
-            name="counterapi-sync", daemon=True)
+            name="counterapi-pull", daemon=True)
         self._counterapi_thread.start()
 
     def _counterapi_worker(self) -> None:
-        """Restore total on startup, then sync absolute total in
-        batches (one reset-to-value call per flush batch, never
-        per post). Fire-and-forget: failures keep pending delta
-        and retry; scraper/flush never block on CounterAPI."""
+        """One GET at startup; raise local total only if remote is
+        larger. No periodic sync and no writes ever (see above):
+        stats report writes_enabled=False with the reason, pending
+        stays 0 and error stays empty in normal operation."""
         try:
             remote = self._counterapi_request()
+            if remote is None:
+                # Counter missing (404) or no up_count: total is
+                # preserved from Turso state/baseline; error clear.
+                self._counterapi_remote_total = None
+                self._counterapi_synced_total = None
+                self._counterapi_last_pull_at = utcnow()
+                self._counterapi_error = ""
+                return
+            self._counterapi_counter_missing = False
             with self._posts_count_lock:
-                if remote > (self._posts_count_total or 0):
+                if (not self._posts_count_authoritative
+                        and remote > (self._posts_count_total or 0)):
                     delta = remote - (self._posts_count_total or 0)
                     self._posts_by_category["uncategorised"] = \
                         self._posts_by_category.get(
                             "uncategorised", 0) + delta
                     self._posts_count_total = remote
                     self._live_posts_high_water = remote
+            self._counterapi_remote_total = remote
             self._counterapi_synced_total = remote
+            self._counterapi_last_pull_at = utcnow()
             self._counterapi_error = ""
         except Exception as exc:
             self._counterapi_error = str(exc)[:200]
-        interval = max(10.0, min(float(getattr(
-            self.config, "counterapi_sync_seconds", 120.0) or 120.0),
-            86400.0))
-        while not self._posts_count_stop.is_set():
-            if self._posts_count_stop.wait(interval):
-                break
-            with self._posts_count_lock:
-                total = self._posts_count_total or 0
-            if not self._counterapi_pending and \
-                    total == self._counterapi_synced_total:
-                continue
-            try:
-                # reset(name, value) sets absolute value in v2.
-                remote = self._counterapi_request(
-                    f"/reset?value={total}")
-                self._counterapi_synced_total = remote
-                self._counterapi_pending = 0
-                self._counterapi_error = ""
-            except Exception as exc:
-                self._counterapi_error = str(exc)[:200]
+
+    def _note_post_activity(self, new_count: int,
+                            accepted_count: int,
+                            at: float | None = None) -> None:
+        at = time.monotonic() if at is None else at
+        with self._activity_lock:
+            if new_count:
+                self._recent_new_post_events.append((at, int(new_count)))
+            if accepted_count:
+                self._recent_accepted_post_events.append(
+                    (at, int(accepted_count)))
+            if new_count or accepted_count:
+                self._last_post_activity_at = at
+            cutoff = at - 180.0
+            for events in (self._recent_new_post_events,
+                           self._recent_accepted_post_events):
+                while events and events[0][0] < cutoff:
+                    events.popleft()
+
+    def _activity_posts_per_second(
+            self, now: float) -> float:
+        """Recent new-post arrival rate (accepted-post rate as a
+        last resort). 0 only when no post activity in 30s."""
+        with self._activity_lock:
+            if not self._last_post_activity_at \
+                    or now - self._last_post_activity_at > 30.0:
+                return 0.0
+            for events in (self._recent_new_post_events,
+                           self._recent_accepted_post_events):
+                window = [(t, n) for t, n in events
+                          if t > now - 30.0]
+                if window:
+                    total = sum(n for _t, n in window)
+                    # Smooth bursts over at least 5s; a full 30s
+                    # of history divides by 30.
+                    span = min(30.0, max(
+                        5.0, now - window[0][0]))
+                    return total / span
+        return 0.0
+
+    def _maybe_sample_live_posts(self) -> None:
+        """Sample live total at most ~1/s on scrape/flush activity,
+        so the rate moves between worker samples and a flush
+        clearing the buffer never leaves a stale flat sample."""
+        now = time.monotonic()
+        with self._posts_count_lock:
+            last = (self._posts_count_samples[-1][0]
+                    if self._posts_count_samples else 0.0)
+        if now - last >= 1.0:
+            self._sample_live_posts()
 
     def _sample_live_posts(self) -> None:
         """Record live total (last real COUNT + buffered new)
@@ -881,14 +1211,15 @@ class Database:
         # NO periodic COUNT(*)/MAX(id) reads at all (Turso quota).
         # Per-category incremental counter only: seeded baseline +
         # new posts counted as they flush, sampled in-memory every
-        # 15s for posts/sec. Real COUNT only on admin recount.
+        # 2s for posts/sec (pure in-memory, no Turso reads). Real
+        # COUNT only on admin recount.
         self._load_posts_count_state()
         while not self._posts_count_stop.is_set():
             try:
                 self._sample_live_posts()
             except Exception:
                 pass
-            if self._posts_count_stop.wait(15.0):
+            if self._posts_count_stop.wait(2.0):
                 break
 
     @staticmethod
@@ -934,7 +1265,12 @@ class Database:
             placeholders = ",".join("?" * len(chunk))
             sql = f"SELECT id FROM posts WHERE id IN ({placeholders})"
             try:
-                if self.turso is not None:
+                if self._parallel_secondaries:
+                    found = set()
+                    for _i, rows in self._query_all_shards(
+                            sql, list(chunk)):
+                        found |= {row["id"] for row in rows or []}
+                elif self.turso is not None:
                     rows = self.turso.pipeline([(sql, list(chunk))])[0]
                     found = {row["id"] for row in rows or []}
                 elif self._sqlite is not None:
@@ -959,7 +1295,14 @@ class Database:
         buffered = self._buffered_post_ids()
         with self._buffer_lock:
             existing = self._buffered_existing_post_ids & buffered
-        buffered_new = len(buffered - existing)
+        try:
+            counted = set(self._counted_post_ids)
+        except RuntimeError:
+            counted = set()
+        # Already-counted duplicates buffered again must not
+        # inflate live total / pin the high-water mark (that made
+        # posts/sec read 0 after a flush cleared the buffer).
+        buffered_new = len(buffered - existing - counted)
         live = int(db_total) + buffered_new
         if self._live_posts_high_water is None or \
                 live > self._live_posts_high_water:
@@ -1041,6 +1384,9 @@ class Database:
                 self._posts_count_per_account = per_account
                 self._posts_count_total = sum(
                     entry["posts"] for entry in per_account)
+                if any_success and not errors:
+                    self._normalize_by_category_locked(
+                        self._posts_count_total)
                 self._posts_count_stale = bool(errors)
                 self._posts_count_error = "; ".join(errors)[:500]
                 if any_success:
@@ -1058,6 +1404,10 @@ class Database:
                         live_total, _new, _buf = \
                             self._live_posts_total(
                                 self._posts_count_total)
+                        # A clean recount is authoritative: follow
+                        # it even if a seed pinned the high-water.
+                        self._live_posts_high_water = live_total
+                        self._posts_count_authoritative = True
                         self._record_posts_count_sample(
                             self._posts_count_updated_monotonic,
                             live_total)
@@ -1097,46 +1447,74 @@ class Database:
     def posts_per_second(
             self, window: float = POSTS_PER_SECOND_WINDOW,
             now: float | None = None) -> float | None:
-        """Indexed posts/sec: count delta over a rolling window.
+        """Indexed posts/sec, never 0 while scraping.
 
-        Uses the cached all-accounts samples (refreshed every
-        POSTS_COUNT_REFRESH_SECONDS, default 15s), interpolating
-        the count at the window start. Returns None until two
-        samples span at least a second (e.g. just after boot);
-        callers fall back to 0 / measured scrape rate."""
+        Primary: live-total delta (DB counter + buffered new,
+        high-water held) over rolling 60s and recent 15s windows,
+        with a virtual current point sampled at call time.
+        Fallback: recent new-post arrival timestamps (then
+        accepted-post activity) when the delta is flat/stale --
+        e.g. a flush just cleared the buffer, duplicates pinned
+        the high-water mark, or samples are still sparse. Returns
+        None only before any sample/activity; 0 only when there
+        has been no post activity for 30s+ and samples are stale.
+        """
         now = time.monotonic() if now is None else now
         with self._posts_count_lock:
             samples = list(self._posts_count_samples)
             db_total = self._posts_count_total
-        # Virtual current point from the live total (DB + buffered
-        # new right now), so the rate moves between 15s refreshes
-        # and never reads 0 while posts are buffering.
-        if db_total is not None and samples:
+        if db_total is not None:
             live_total, _new, _buf = self._live_posts_total(db_total)
-            if live_total is not None and now > samples[-1][0] \
-                    and live_total > samples[-1][1]:
-                samples.append((now, live_total))
+            if live_total is not None:
+                if not samples:
+                    samples = [(now, live_total)]
+                    with self._posts_count_lock:
+                        if not self._posts_count_samples:
+                            self._record_posts_count_sample(
+                                now, live_total)
+                elif now > samples[-1][0]:
+                    # Always append the virtual point (even flat):
+                    # a rising live total must show immediately,
+                    # not wait for the next worker sample.
+                    samples.append(
+                        (now, max(live_total, samples[-1][1])
+                         if live_total >= samples[-1][1] - max(
+                             1000, samples[-1][1] // 20)
+                         else live_total))
+        activity = self._activity_posts_per_second(now)
         if len(samples) < 2:
-            return None
+            return activity if activity > 0 else None
         latest_at, latest_total = samples[-1]
-        # Latest sample too old: indexing/counting has stalled.
-        if now - latest_at > max(
-                30.0, 2 * self.posts_count_refresh_seconds):
-            return 0.0
-        start = latest_at - window
-        if samples[0][0] >= start:
-            base_at, base_total = samples[0]
-        else:
-            base_at, base_total = start, float(latest_total)
-            for (t0, c0), (t1, c1) in zip(samples, samples[1:]):
-                if t0 <= start <= t1:
-                    base_total = c0 if t1 == t0 else \
-                        c0 + (c1 - c0) * (start - t0) / (t1 - t0)
-                    break
-        span = latest_at - base_at
-        if span < 1.0:
-            return None
-        return max(0.0, (latest_total - base_total) / span)
+        stale = now - latest_at > max(
+            30.0, 2 * self.posts_count_refresh_seconds)
+        if stale:
+            return activity if activity > 0 else 0.0
+
+        def rate_over(win: float) -> float | None:
+            start = latest_at - win
+            if samples[0][0] >= start:
+                base_at, base_total = samples[0]
+            else:
+                base_at, base_total = start, float(latest_total)
+                for (t0, c0), (t1, c1) in zip(samples, samples[1:]):
+                    if t0 <= start <= t1:
+                        base_total = c0 if t1 == t0 else \
+                            c0 + (c1 - c0) * (start - t0) / (t1 - t0)
+                        break
+            span = latest_at - base_at
+            if span < 1.0:
+                return None
+            return max(0.0, (latest_total - base_total) / span)
+
+        rates = [r for r in (rate_over(window),
+                             rate_over(min(15.0, window)))
+                 if r is not None]
+        rate = max(rates) if rates else None
+        if rate is None:
+            return activity if activity > 0 else None
+        if rate <= 0 and activity > 0:
+            return activity
+        return rate
 
     def posts_count_status(
             self, refresh_if_missing: bool = False) -> dict:
@@ -1186,15 +1564,7 @@ class Database:
             "seeded": self._posts_count_seeded,
             "estimate_method": "per_category_incremental",
             "by_category": dict(self._posts_by_category),
-            "counterapi": {
-                "enabled": bool(getattr(
-                    self.config, "counterapi_namespace", "")),
-                "pending": self._counterapi_pending,
-                "synced_total": self._counterapi_synced_total,
-                "sync_seconds": float(getattr(
-                    self.config, "counterapi_sync_seconds", 120.0)
-                    or 120.0),
-                "error": self._counterapi_error},
+            "counterapi": self._counterapi_status(),
             "posts_per_second": self.posts_per_second(),
         }
 
@@ -1386,6 +1756,25 @@ class Database:
         error switch to the next account and retry the SAME
         statements there (reads and upsert/DDL writes are
         idempotent, as the existing split/retry already assumes)."""
+        if self._parallel_secondaries:
+            # Generic read/write on any available secondary; a
+            # limit marks it skipped and retries on the next.
+            order = self._available_shard_indices()
+            order.sort(key=lambda i: i != self._turso_active_index)
+            last_exc = None
+            for index in order:
+                try:
+                    result = self._turso_clients[index].pipeline(
+                        statements)
+                    self._turso_active_index = index
+                    self.turso = self._turso_clients[index]
+                    return result
+                except Exception as exc:
+                    last_exc = exc
+                    if not self._is_turso_limit_error(exc):
+                        raise
+                    self._mark_shard_limited(index, exc)
+            raise last_exc
         while True:
             client = self.turso
             index = self._turso_active_index
@@ -1480,9 +1869,11 @@ class Database:
                       "topics": self._write_topics,
                       "posts": self._write_posts}[table](rows)
             if table == "posts":
-                self._increment_posts_counter(rows)
+                self._increment_posts_counter(rows, note_activity=True)
+                self._maybe_sample_live_posts()
             return result
         accepted: set = set()
+        new_candidates: set = set()
         with self._buffer_lock:
             buffer = self._buffer_table(table)
             sizes = self._buf_sizes[table]
@@ -1504,6 +1895,8 @@ class Database:
                 if table == "posts" and old is None and key not in \
                         self._buffered_existing_post_ids:
                     self._buffered_unverified_post_ids.add(key)
+                    if key not in self._counted_post_ids:
+                        new_candidates.add(key)
                 buffer[key] = row
                 sizes[key] = self._row_bytes(row)
                 self._buffer_bytes += sizes[key]
@@ -1521,6 +1914,11 @@ class Database:
             self._flush_wake.set()
         if extreme:
             time.sleep(0.1)
+        if table == "posts":
+            # PPS activity + frequent live sampling (throttled).
+            self._note_post_activity(len(new_candidates),
+                                     len(accepted))
+            self._maybe_sample_live_posts()
         return len(accepted)
 
     def _buffer_add_states(self, states: dict[str, str]) -> None:
@@ -1726,6 +2124,21 @@ class Database:
                     except BaseException as exc:
                         failures.append((table, snap, exc))
                         committed -= len(self._failed_keys(exc, snap))
+        # Incremental counter FIRST: committed posts move from
+        # buffered into the total (failed keys stay buffered,
+        # uncounted), so the counter state persisted below already
+        # includes this slice -- previously it lagged one slice
+        # and a redeploy restored a stale (lower) total.
+        failed_post_keys = set()
+        for table, snap, exc in failures:
+            if table == "posts":
+                failed_post_keys |= set(self._failed_keys(exc, snap))
+        self._increment_posts_counter(
+            [row for key, row in snapshot["posts"].items()
+             if key not in failed_post_keys])
+        # Sample immediately after the flush slice commits so PPS
+        # never goes stale-zero when the buffer clears.
+        self._sample_live_posts()
         if not failures:
             # Persist counter in scrape_state on the active
             # (rollover) account, write-only with this flush.
@@ -1736,15 +2149,6 @@ class Database:
             except BaseException as exc:
                 failures.append(("states", states, exc))
                 committed -= len(self._failed_keys(exc, states))
-        # Incremental counter: committed posts move from buffered
-        # into the baseline (failed keys stay buffered, uncounted).
-        failed_post_keys = set()
-        for table, snap, exc in failures:
-            if table == "posts":
-                failed_post_keys |= set(self._failed_keys(exc, snap))
-        self._increment_posts_counter(
-            [row for key, row in snapshot["posts"].items()
-             if key not in failed_post_keys])
         held_states = states if failures else {}
         if held_states:
             # Held, not failed: checkpoints must not persist ahead
@@ -1950,7 +2354,10 @@ class Database:
             "buffer_approx_bytes": approx_bytes,
             "buffer_max_bytes": self.buffer_max_bytes,
             "flush_slice_rows": self.flush_slice_rows,
+            "write_batch_rows": self.write_batch_rows,
             "write_pipeline_max_bytes": self.write_pipeline_max_bytes,
+            "write_pipeline_max_statements": _PIPELINE_MAX_STATEMENTS,
+            "write_pipeline_max_args": _PIPELINE_MAX_ARGS,
             "flushing": flushing,
             "flush_progress": progress,
             "flush_queued_requests": queued,
@@ -1974,9 +2381,20 @@ class Database:
         with self._buffer_lock:
             return dict(self._buf_states)
 
-    def _pipeline(self, statements):
-        """One Turso pipeline, counted against the concurrency budget."""
+    def _pipeline(self, statements, client_index=None):
+        """One Turso pipeline, counted against the concurrency
+        budget. client_index targets a specific secondary shard
+        (limit errors mark it limited and raise for redistribution
+        upstream; never silently reroutes a hashed post batch)."""
         with self._pipeline_semaphore:
+            if client_index is not None:
+                try:
+                    return self._turso_clients[client_index].pipeline(
+                        statements)
+                except Exception as exc:
+                    if self._is_turso_limit_error(exc):
+                        self._mark_shard_limited(client_index, exc)
+                    raise
             return self._pipeline_with_rollover(statements)
 
     @staticmethod
@@ -2030,11 +2448,46 @@ class Database:
         # statements abort a finished scrape.
         if flush_first:
             self.flush_buffer(reason="direct-write")
+        if self._parallel_secondaries:
+            self._batch_replicated([(sql, list(args))], retry=retry)
+            return
         self._batch_direct([(sql, list(args))], retry=retry)
 
     def batch(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
         self.flush_buffer(reason="direct-write")
+        if self._parallel_secondaries:
+            self._batch_replicated(statements)
+            return
         self._batch_direct(statements)
+
+    def _batch_replicated(self, statements, retry=True,
+                          progress=None) -> None:
+        """Run statements on every available secondary in
+        parallel (schema/state/topics/categories). A limited or
+        failing shard is skipped when at least one succeeds; all
+        failing raises BatchWriteError. Progress counts once."""
+        indices = self._available_shard_indices()
+        errors: dict[int, Exception] = {}
+
+        def run(index):
+            try:
+                self._batch_direct(statements, retry=retry,
+                                   client_index=index)
+            except Exception as exc:  # noqa: BLE001
+                errors[index] = exc
+
+        if len(indices) == 1:
+            run(indices[0])
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(indices),
+                    thread_name_prefix="turso-replicate") as pool:
+                list(pool.map(run, indices))
+        if len(errors) >= len(indices):
+            raise BatchWriteError(
+                f"replicated write failed on all secondaries: "
+                f"{errors[indices[0]]}",
+                range(len(statements)))
 
     @staticmethod
     def _statement_bytes(sql: str, args: Sequence[Any]) -> int:
@@ -2074,7 +2527,8 @@ class Database:
     def _run_pipeline_chunk(
             self, chunk: list[tuple[int, tuple[str, list]]],
             state: dict, retry: bool = True,
-            depth: int = 0) -> list[tuple[int, Exception]]:
+            depth: int = 0,
+            client_index=None) -> list[tuple[int, Exception]]:
         """Run one pipeline; on failure split/retry, keep progress.
 
         Returns [(statement_index, error)] for statements that did
@@ -2098,9 +2552,15 @@ class Database:
         last_error: Exception | None = None
         for attempt in range(attempts):
             try:
-                self._pipeline([stmt for _, stmt in chunk])
+                self._pipeline([stmt for _, stmt in chunk],
+                               client_index=client_index)
             except Exception as exc:
                 last_error = exc
+                if client_index is not None and \
+                        self._is_turso_limit_error(exc):
+                    # Shard limited: don't split/retry against it;
+                    # caller redistributes to another secondary.
+                    return [(index, exc) for index, _ in chunk]
                 with state["lock"]:
                     state["failures"] += 1
                     state["last_error"] = exc
@@ -2113,9 +2573,11 @@ class Database:
                         and depth < _PIPELINE_MAX_SPLIT_DEPTH:
                     mid = len(chunk) // 2
                     return (self._run_pipeline_chunk(
-                                chunk[:mid], state, retry, depth + 1)
+                                chunk[:mid], state, retry, depth + 1,
+                                client_index)
                             + self._run_pipeline_chunk(
-                                chunk[mid:], state, retry, depth + 1))
+                                chunk[mid:], state, retry, depth + 1,
+                                client_index))
                 if attempt < attempts - 1:
                     time.sleep(self._retry_delays[attempt])
                 continue
@@ -2131,7 +2593,8 @@ class Database:
         return [(index, last_error) for index, _ in chunk]
 
     def _batch_direct(self, statements: Sequence[tuple[str, Sequence[Any]]],
-                      retry: bool = True, progress=None) -> None:
+                      retry: bool = True, progress=None,
+                      client_index=None) -> None:
         """Batch writes with concurrent, bounded Turso pipelines.
 
         Chunks (see _pipeline_chunks) run in parallel, bounded by
@@ -2151,15 +2614,16 @@ class Database:
             failures: list[tuple[int, Exception]] = []
             if len(chunks) == 1:
                 failures = self._run_pipeline_chunk(
-                    chunks[0], state, retry=retry)
+                    chunks[0], state, retry=retry,
+                    client_index=client_index)
             else:
                 workers = min(self.write_concurrency, len(chunks))
                 with concurrent.futures.ThreadPoolExecutor(
                         max_workers=workers,
                         thread_name_prefix="turso-write") as pool:
-                    futures = [pool.submit(self._run_pipeline_chunk,
-                                           chunk, state, retry)
-                               for chunk in chunks]
+                    futures = [pool.submit(
+                        self._run_pipeline_chunk, chunk, state, retry,
+                        0, client_index) for chunk in chunks]
                     for future in concurrent.futures.as_completed(
                             futures):
                         failures.extend(future.result())
@@ -2188,7 +2652,8 @@ class Database:
     # -- multi-row upserts ------------------------------------------------
     def _upsert_rows(self, table: str, columns: Sequence[str],
                      rows: Sequence[Sequence[Any]], conflict: str,
-                     progress=None, conflict_where: str = "") -> int:
+                     progress=None, conflict_where: str = "",
+                     client_index=None) -> int:
         """INSERT many rows per statement, deduped by primary key (id).
 
         Dedupe matters: SQLite/libSQL rejects a multi-row
@@ -2221,7 +2686,8 @@ class Database:
             if progress is not None:
                 progress(sum(len(statement_ids[i]) for i in indices))
         try:
-            self._batch_direct(statements, progress=stmt_progress)
+            self._batch_direct(statements, progress=stmt_progress,
+                               client_index=client_index)
         except BatchWriteError as exc:
             # Only the failed statements' rows merge back into the
             # buffer; committed chunks are never re-sent.
@@ -2231,6 +2697,23 @@ class Database:
         return len(unique)
 
     def init_schema(self) -> None:
+        if self._parallel_secondaries:
+            # Schema + FTS on EVERY secondary (existing data shard
+            # included); a limited shard is skipped, never primary.
+            errors = []
+            for index in self._available_shard_indices():
+                client = self._turso_clients[index]
+                try:
+                    self._initialise_turso_client(client)
+                    self._init_fts_shard(index)
+                except Exception as exc:
+                    errors.append(exc)
+                    if self._is_turso_limit_error(exc):
+                        self._mark_shard_limited(index, exc)
+            if len(errors) >= len(self._turso_clients):
+                raise errors[0]
+            self._restore_posts_counter_state()
+            return
         # Resume on a rolled-over account (DB marker) before touching
         # the primary; a limit error during schema creation itself
         # also switches + retries via the pipeline layer.
@@ -2243,6 +2726,45 @@ class Database:
         # the rollover account via pipeline layer; if state is
         # unreadable/absent there, seeded baseline stands.
         self._restore_posts_counter_state()
+
+    def _init_fts_shard(self, index: int) -> None:
+        """Best-effort FTS5 on one secondary shard."""
+        client = self._turso_clients[index]
+        try:
+            existing = {row.get("name") for row in client.pipeline(
+                [("SELECT name FROM sqlite_master WHERE name IN "
+                  "('posts_fts', 'topics_fts')", [])])[0]}
+            rows = client.pipeline([(
+                "SELECT value FROM scrape_state WHERE key=?",
+                [_FTS_MARKER_KEY])])[0]
+            marker = rows[0].get("value", "") if rows else ""
+            for detail_none in (True, False):
+                try:
+                    for sql in _fts_schema(detail_none):
+                        client.pipeline([(sql, [])])
+                    break
+                except Exception as exc:
+                    if "already exists" in str(exc).lower():
+                        break
+                    raise
+            if existing != set(_FTS_TABLES) \
+                    or marker != _FTS_MARKER_DONE:
+                client.pipeline([
+                    ("INSERT INTO posts_fts(posts_fts) "
+                     "VALUES('rebuild')", []),
+                    ("INSERT INTO topics_fts(topics_fts) "
+                     "VALUES('rebuild')", []),
+                    ("INSERT INTO scrape_state(key,value,updated_at) "
+                     "VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                     "value=excluded.value, "
+                     "updated_at=excluded.updated_at",
+                     [_FTS_MARKER_KEY, _FTS_MARKER_DONE, utcnow()]),
+                ])
+            self._fts_available = True
+        except Exception as exc:
+            # LIKE fallback per shard in search; never fatal.
+            print(f"FTS5 unavailable on secondary {index + 1}, "
+                  f"LIKE fallback there: {exc}")
 
     def _init_fts(self) -> None:
         """Create the FTS5 index + triggers and backfill existing rows.
@@ -2357,6 +2879,122 @@ class Database:
     def upsert_posts(self, posts: Iterable[dict]) -> int:
         return self._buffer_add("posts", posts)
 
+    def _upsert_replicated(self, table, columns, rows, conflict,
+                           progress=None, conflict_where="") -> int:
+        """Upsert rows to EVERY available secondary in parallel
+        (topics/categories: small, and every shard needs them for
+        joins/search). Limited/failing shard skipped if one
+        succeeds; progress counted once."""
+        if not self._parallel_secondaries:
+            return self._upsert_rows(
+                table, columns, rows, conflict, progress=progress,
+                conflict_where=conflict_where)
+        if not rows:
+            return 0
+        indices = self._available_shard_indices()
+        errors: dict[int, Exception] = {}
+        counts: dict[int, int] = {}
+
+        def run(index):
+            try:
+                counts[index] = self._upsert_rows(
+                    table, columns, rows, conflict,
+                    conflict_where=conflict_where,
+                    client_index=index)
+            except Exception as exc:  # noqa: BLE001
+                errors[index] = exc
+
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(indices),
+                thread_name_prefix="turso-replicate") as pool:
+            list(pool.map(run, indices))
+        if not counts:
+            exc = errors[indices[0]]
+            if isinstance(exc, PartialWriteError):
+                raise exc
+            raise PartialWriteError(
+                str(exc), [row[0] for row in rows]) from exc
+        count = max(counts.values())
+        if progress is not None:
+            progress(count)
+        return count
+
+    def _write_posts_sharded(self, rows, conflict, progress=None,
+                             conflict_where="") -> int:
+        """Split a flush slice across secondaries simultaneously,
+        hashed by post id. A limited shard's rows redistribute to
+        the next available secondary (loop, max one pass per
+        account); non-limit failures collect as failed keys."""
+        columns = ["id", "topic_id", "category_id", "author",
+                   "body_text", "body_bbcode", "created_at",
+                   "edited_at", "position", "scraped_at"]
+        pending = list(rows)
+        committed = 0
+        failed_keys: set = set()
+        last_error = None
+        for _pass in range(len(self._turso_clients) + 1):
+            if not pending:
+                break
+            available = self._available_shard_indices()
+            groups: dict[int, list] = {}
+            for row in pending:
+                index = self._shard_index_for_post(row[0], available)
+                groups.setdefault(index, []).append(row)
+            results: dict[int, int] = {}
+            errors: dict[int, Exception] = {}
+
+            def run(index, group):
+                try:
+                    results[index] = self._upsert_rows(
+                        "posts", columns, group, conflict,
+                        progress=progress,
+                        conflict_where=conflict_where,
+                        client_index=index)
+                except Exception as exc:  # noqa: BLE001
+                    errors[index] = exc
+
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(groups),
+                    thread_name_prefix="turso-shard-write") as pool:
+                futures = [pool.submit(run, index, group)
+                           for index, group in groups.items()]
+                for future in futures:
+                    future.result()
+            committed += sum(results.values())
+            pending = []
+            for index, exc in errors.items():
+                last_error = exc
+                group = groups[index]
+                if self._is_turso_limit_error(exc):
+                    # Redistribute this shard's uncommitted rows.
+                    if isinstance(exc, PartialWriteError):
+                        keys = set(exc.failed_keys)
+                        pending.extend(
+                            row for row in group if row[0] in keys)
+                        committed += len(group) - len(keys)
+                    else:
+                        pending.extend(group)
+                elif isinstance(exc, PartialWriteError):
+                    failed_keys |= set(exc.failed_keys)
+                    committed += len(group) - len(exc.failed_keys)
+                else:
+                    failed_keys |= {row[0] for row in group}
+            if pending and len(self._available_shard_indices(
+                    exclude=tuple(errors))) == 0:
+                break
+            if pending and all(
+                    self._turso_limited_until.get(i, 0)
+                    > time.monotonic()
+                    for i in range(len(self._turso_clients))):
+                break  # every secondary limited; rows stay buffered
+        if pending:
+            failed_keys |= {row[0] for row in pending}
+        if failed_keys:
+            raise PartialWriteError(
+                str(last_error or "sharded post write failed"),
+                failed_keys)
+        return committed
+
     def _write_categories(self, categories: Iterable[dict], progress=None) -> int:
         now = utcnow()
         rows = [
@@ -2366,7 +3004,7 @@ class Database:
              c.get("last_post_by", ""), now]
             for c in categories
         ]
-        return self._upsert_rows(
+        return self._upsert_replicated(
             "categories",
             ["id", "name", "description", "group_name", "topic_count",
              "post_count", "last_post_at", "last_post_by", "updated_at"],
@@ -2388,7 +3026,7 @@ class Database:
              t.get("last_post_at", ""), t.get("last_post_by", ""), now]
             for t in topics
         ]
-        return self._upsert_rows(
+        return self._upsert_replicated(
             "topics",
             ["id", "category_id", "title", "author", "replies", "views",
              "sticky", "closed", "last_post_at", "last_post_by",
@@ -2416,6 +3054,27 @@ class Database:
              p.get("position", 0), now]
             for p in posts
         ]
+        if self._parallel_secondaries:
+            return self._write_posts_sharded(
+                rows,
+                """topic_id=excluded.topic_id,
+               category_id=CASE WHEN excluded.category_id>0
+                 THEN excluded.category_id ELSE posts.category_id END,
+               author=CASE WHEN excluded.author<>''
+                 THEN excluded.author ELSE posts.author END,
+               body_text=CASE WHEN excluded.body_text<>''
+                 THEN excluded.body_text ELSE posts.body_text END,
+               body_bbcode=CASE WHEN excluded.body_bbcode<>''
+                 THEN excluded.body_bbcode ELSE posts.body_bbcode END,
+               created_at=CASE WHEN excluded.created_at<>''
+                 THEN excluded.created_at ELSE posts.created_at END,
+               edited_at=excluded.edited_at, position=excluded.position,
+               scraped_at=excluded.scraped_at""", progress=progress,
+                conflict_where="""posts.body_bbcode='' OR posts.body_text=''
+               OR posts.author='' OR posts.created_at=''
+               OR excluded.body_text<>posts.body_text
+               OR excluded.body_bbcode<>posts.body_bbcode
+               OR excluded.edited_at<>posts.edited_at""")
         return self._upsert_rows(
             "posts",
             ["id", "topic_id", "category_id", "author", "body_text",
@@ -2451,6 +3110,18 @@ class Database:
         with self._buffer_lock:
             if key in self._buf_states:
                 return self._buf_states[key]
+        if self._parallel_secondaries:
+            values = [row["value"] for _i, rows in
+                      self._query_all_shards(
+                          "SELECT value FROM scrape_state "
+                          "WHERE key=?", [key])
+                      for row in rows if row.get("value")]
+            if not values:
+                return default
+            if "done" in values:
+                return "done"
+            return max(values, key=lambda v: (
+                int(v) if str(v).isdigit() else -1, str(v)))
         rows = self.query("SELECT value FROM scrape_state WHERE key=?", [key])
         return rows[0]["value"] if rows else default
 
@@ -2475,10 +3146,22 @@ class Database:
         for i in range(0, len(keys), 200):
             chunk = keys[i:i + 200]
             marks = ",".join("?" * len(chunk))
-            for row in self.query(
-                    f"SELECT key, value FROM scrape_state WHERE key IN ({marks})",
-                    chunk):
-                out[row["key"]] = row["value"]
+            sql = (f"SELECT key, value FROM scrape_state "
+                   f"WHERE key IN ({marks})")
+            if self._parallel_secondaries:
+                shard_rows = [row for _idx, rows in
+                              self._query_all_shards(sql, chunk)
+                              for row in rows]
+            else:
+                shard_rows = self.query(sql, chunk)
+            for row in shard_rows:
+                old = out.get(row["key"])
+                value = row["value"]
+                if old is None or value == "done" or (
+                        str(value).isdigit()
+                        and (not str(old).isdigit()
+                             or int(value) > int(old))):
+                    out[row["key"]] = value
         with self._buffer_lock:
             for key in keys:
                 if key in self._buf_states:
@@ -2490,20 +3173,26 @@ class Database:
         self._buffer_add_states(states)
 
     def _write_states(self, states: dict[str, str], progress=None) -> None:
-        """Bulk cursor write in one batch (concurrent Turso pipelines)."""
+        """Bulk cursor write. In parallel-secondary mode state
+        (checkpoints + counter) replicates to every available
+        secondary; a limited shard is skipped if one succeeds."""
         if not states:
             return
         now = utcnow()
         keys = list(states)
-        try:
-            self._batch_direct([
+        statements = [
                 ("""INSERT INTO scrape_state(key,value,updated_at) VALUES(?,?,?)
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value,
                     updated_at=excluded.updated_at""",
                  [key, states[key], now])
-                for key in keys
-            ], progress=(lambda indices: progress(len(indices)))
-            if progress is not None else None)
+                for key in keys]
+        try:
+            if self._parallel_secondaries:
+                self._batch_replicated(statements)
+            else:
+                self._batch_direct(statements)
+            if progress is not None:
+                progress(len(keys))
         except BatchWriteError as exc:
             raise PartialWriteError(
                 str(exc),
@@ -2516,9 +3205,10 @@ class Database:
         for i in range(0, len(ids), 200):
             chunk = ids[i:i + 200]
             marks = ",".join("?" * len(chunk))
-            for row in self.query(
+            for row in self._query_merged(
                     f"SELECT DISTINCT topic_id FROM posts "
-                    f"WHERE topic_id IN ({marks})", chunk):
+                    f"WHERE topic_id IN ({marks})", chunk,
+                    key="topic_id"):
                 out.add(int(row["topic_id"]))
         # Buffered posts count too, or latest mode would re-fetch the
         # first page of every topic scraped in the last minute.
@@ -2539,14 +3229,30 @@ class Database:
         count looks frozen for as long as the redo takes."""
         out: dict[int, int] = {}
         ids = list(dict.fromkeys(int(t) for t in topic_ids))
-        for i in range(0, len(ids), 200):
-            chunk = ids[i:i + 200]
-            marks = ",".join("?" * len(chunk))
-            for row in self.query(
-                    f"SELECT topic_id, COUNT(*) AS n FROM posts "
-                    f"WHERE topic_id IN ({marks}) GROUP BY topic_id",
-                    chunk):
-                out[int(row["topic_id"])] = int(row["n"])
+        if self._parallel_secondaries:
+            # Distinct post ids merged across shards (a redistributed
+            # duplicate must not inflate the fully-indexed skip).
+            seen: dict[int, set] = {}
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                marks = ",".join("?" * len(chunk))
+                for _idx, rows in self._query_all_shards(
+                        f"SELECT topic_id, id FROM posts "
+                        f"WHERE topic_id IN ({marks})", chunk):
+                    for row in rows:
+                        seen.setdefault(
+                            int(row["topic_id"]), set()).add(
+                                int(row["id"]))
+            out = {tid: len(pids) for tid, pids in seen.items()}
+        else:
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                marks = ",".join("?" * len(chunk))
+                for row in self.query(
+                        f"SELECT topic_id, COUNT(*) AS n FROM posts "
+                        f"WHERE topic_id IN ({marks}) GROUP BY topic_id",
+                        chunk):
+                    out[int(row["topic_id"])] = int(row["n"])
         wanted = set(ids)
         with self._buffer_lock:
             # Buffered posts may duplicate DB rows; count distinct
@@ -2577,6 +3283,24 @@ class Database:
         out: dict[int, set[int]] = {}
         ids = list(dict.fromkeys(int(t) for t in topic_ids))
         per_page = max(1, int(per_page))
+        if self._parallel_secondaries:
+            seen: dict[tuple[int, int], set] = {}
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                marks = ",".join("?" * len(chunk))
+                for _idx, rows in self._query_all_shards(
+                        f"SELECT topic_id, id, position FROM posts "
+                        f"WHERE topic_id IN ({marks}) "
+                        f"AND position > 0", chunk):
+                    for row in rows:
+                        page = (int(row["position"]) - 1) // per_page
+                        seen.setdefault(
+                            (int(row["topic_id"]), page),
+                            set()).add(int(row["id"]))
+            for (tid, page), pids in seen.items():
+                if len(pids) >= per_page:
+                    out.setdefault(tid, set()).add(page + 1)
+            return out
         for i in range(0, len(ids), 200):
             chunk = ids[i:i + 200]
             marks = ",".join("?" * len(chunk))
@@ -2589,6 +3313,71 @@ class Database:
                     out.setdefault(int(row["topic_id"]), set()).add(
                         int(row["pg"]) + 1)
         return out
+
+    def topic_index_state(self, topic_ids: Sequence[int],
+                          per_page: int = 20):
+        """(post_counts, full_pages) in ONE query per shard.
+
+        Backfill enumeration used to run topic_post_counts() AND
+        topic_full_pages() per category list page -- two Turso
+        round-trips (parallel mode: both fetched every post id of
+        25 topics) on top of the cursor read, so already-indexed
+        regions enumerated at ~0.3 list pages/s and the posts
+        count looked stuck. One merged query halves that."""
+        ids = list(dict.fromkeys(int(t) for t in topic_ids))
+        per_page = max(1, int(per_page))
+        counts: dict[int, int] = {}
+        full: dict[int, set[int]] = {}
+        if not ids:
+            return counts, full
+        if self._parallel_secondaries:
+            seen: dict[int, set] = {}
+            page_seen: dict[tuple[int, int], set] = {}
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                marks = ",".join("?" * len(chunk))
+                for _idx, rows in self._query_all_shards(
+                        f"SELECT topic_id, id, position FROM posts "
+                        f"WHERE topic_id IN ({marks})", chunk):
+                    for row in rows:
+                        tid = int(row["topic_id"])
+                        pid = int(row["id"])
+                        seen.setdefault(tid, set()).add(pid)
+                        pos = int(row.get("position") or 0)
+                        if pos > 0:
+                            page_seen.setdefault(
+                                (tid, (pos - 1) // per_page),
+                                set()).add(pid)
+            counts = {tid: len(pids) for tid, pids in seen.items()}
+            for (tid, page), pids in page_seen.items():
+                if len(pids) >= per_page:
+                    full.setdefault(tid, set()).add(page + 1)
+        else:
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                marks = ",".join("?" * len(chunk))
+                for row in self.query(
+                        f"SELECT topic_id, CASE WHEN position > 0 "
+                        f"THEN (position - 1) / {per_page} ELSE -1 END "
+                        f"AS pg, COUNT(*) AS n FROM posts "
+                        f"WHERE topic_id IN ({marks}) "
+                        f"GROUP BY topic_id, pg", chunk):
+                    tid = int(row["topic_id"])
+                    counts[tid] = counts.get(tid, 0) + int(row["n"])
+                    if int(row["pg"]) >= 0 and \
+                            int(row["n"]) >= per_page:
+                        full.setdefault(tid, set()).add(
+                            int(row["pg"]) + 1)
+        wanted = set(ids)
+        with self._buffer_lock:
+            per_topic: dict[int, set] = {}
+            for post_id, post in self._buf_posts.items():
+                topic_id = int(post.get("topic_id") or 0)
+                if topic_id in wanted and topic_id not in counts:
+                    per_topic.setdefault(topic_id, set()).add(post_id)
+            for topic_id, post_ids in per_topic.items():
+                counts[topic_id] = len(post_ids)
+        return counts, full
 
     def record_run(self, mode: str, started: str, pages: int, topics: int,
                    posts: int, errors: int, note: str = "") -> None:
@@ -2670,7 +3459,7 @@ class Database:
     def latest_posts(self, limit: int = 50, offset: int = 0) -> list[dict]:
         buffered = self.buffered_rows("posts")
         fetch = limit + offset + len(buffered)
-        rows = self.query(
+        rows = self._query_merged(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
@@ -2690,6 +3479,16 @@ class Database:
         is no post-count cap. Caller flushes the write buffer first so
         buffered rows are included via the DB.
         """
+        if self._parallel_secondaries:
+            rows = self._query_merged(
+                f"""SELECT {self._POST_COLS} FROM posts p
+                    LEFT JOIN topics t ON t.id=p.topic_id
+                    LEFT JOIN categories c ON c.id=p.category_id
+                    ORDER BY p.created_at DESC, p.id DESC
+                    LIMIT ?""",
+                [int(limit) + int(offset)])
+            rows.sort(key=self._post_sort_key, reverse=True)
+            return rows[int(offset):int(offset) + int(limit)]
         return self.query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
@@ -2717,7 +3516,40 @@ class Database:
             "no such module", "fts5", "unable to use function match"))
 
     def _search_posts_db(self, q, author, category_id, fetch):
-        """Top `fetch` matching DB rows, newest first (no buffer)."""
+        """Top `fetch` matching DB rows, newest first (no buffer).
+        Parallel secondaries: search every shard (incl. the
+        pre-sharding data account), merge + dedupe by post id."""
+        if self._parallel_secondaries:
+            rows, errors = [], []
+            indices = self._available_shard_indices()
+
+            def run(index):
+                try:
+                    return self._search_posts_db_on(
+                        lambda sql, args=(): self._query_shard(
+                            index, sql, args),
+                        q, author, category_id, fetch,
+                        fts_ok=True)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+                    return []
+
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(indices),
+                    thread_name_prefix="turso-search") as pool:
+                for shard_rows in pool.map(run, indices):
+                    rows.extend(shard_rows)
+            if not rows and len(errors) >= len(indices) and errors:
+                raise errors[0]
+            merged = self._dedupe_rows(rows)
+            merged.sort(key=self._post_sort_key, reverse=True)
+            return merged[:fetch]
+        return self._search_posts_db_on(
+            self.query, q, author, category_id, fetch,
+            fts_ok=self._fts_available is not False)
+
+    def _search_posts_db_on(self, query, q, author, category_id,
+                            fetch, fts_ok=True):
         filters, filter_args = [], []
         if author:
             filters.append("p.author = ?")
@@ -2725,7 +3557,7 @@ class Database:
         if category_id:
             filters.append("p.category_id = ?")
             filter_args.append(category_id)
-        if q and is_token_query(q) and self._fts_available is not False:
+        if q and is_token_query(q) and fts_ok:
             # Per token: the token may match the post itself or its
             # topic title/author, so multi-token queries can span
             # fields ("platformer coyote": title + body).
@@ -2744,7 +3576,7 @@ class Database:
                 # not materialise body_text/body_bbcode for every
                 # match before LIMIT; wide columns join only for the
                 # page. ~2x faster on common terms in local bench.
-                return self.query(
+                return query(
                     f"""SELECT {self._POST_COLS} FROM (
                             SELECT p.id AS pid FROM posts p
                             WHERE {' AND '.join(where + filters)}
@@ -2756,9 +3588,12 @@ class Database:
                         ORDER BY p.created_at DESC, p.id DESC""",
                     args + filter_args + [fetch])
             except Exception as exc:
-                if self._fts_missing(exc):
+                if self._fts_missing(exc) \
+                        and not self._parallel_secondaries:
                     self._fts_available = False
                     self._fts_error = str(exc)
+                if self._is_turso_limit_error(exc):
+                    raise
                 print(f"FTS search failed, LIKE fallback: {exc}")
                 # fall through to LIKE below
         where, args = [], []
@@ -2782,7 +3617,7 @@ class Database:
                 args += [like, like, like, like]
         clause = ("WHERE " + " AND ".join(where + filters)) \
             if (where or filters) else ""
-        return self.query(
+        return query(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
@@ -2837,7 +3672,7 @@ class Database:
         rows = None
         if q and is_token_query(q) and self._fts_available is not False:
             try:
-                rows = self.query(
+                rows = self._query_merged(
                     """SELECT t.*, c.name AS category_name FROM (
                            SELECT t.id AS tid FROM topics t
                            WHERE t.id IN (SELECT rowid FROM topics_fts
@@ -2856,7 +3691,7 @@ class Database:
                 rows = None
         if rows is None:
             if not q:
-                rows = self.query(
+                rows = self._query_merged(
                     """SELECT t.*, c.name AS category_name FROM topics t
                        LEFT JOIN categories c ON c.id=t.category_id
                        ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?""",
@@ -2870,7 +3705,7 @@ class Database:
                         "(t.title LIKE ? ESCAPE '\\' "
                         "OR t.author LIKE ? ESCAPE '\\')")
                     args += [like, like]
-                rows = self.query(
+                rows = self._query_merged(
                     f"""SELECT t.*, c.name AS category_name FROM topics t
                         LEFT JOIN categories c ON c.id=t.category_id
                         WHERE {' AND '.join(where)}
@@ -2902,7 +3737,7 @@ class Database:
     def trending_topics(self, limit: int = 15) -> list[dict]:
         """Most replied-to / viewed indexed topics (cache/DB only)."""
         buffered = self.buffered_rows("topics")
-        rows = self.query(
+        rows = self._query_merged(
             """SELECT t.*, c.name AS category_name FROM topics t
                LEFT JOIN categories c ON c.id=t.category_id
                ORDER BY (t.replies * 10 + t.views) DESC,
@@ -2915,7 +3750,7 @@ class Database:
         return merged[:limit]
 
     def categories(self) -> list[dict]:
-        rows = self.query("SELECT * FROM categories")
+        rows = self._query_merged("SELECT * FROM categories")
         by_id = {int(c["id"]): c for c in rows}
         for category in self.buffered_rows("categories"):
             by_id[int(category["id"])] = self._overlay(
@@ -2925,7 +3760,8 @@ class Database:
                                      c.get("name") or ""))
 
     def category(self, category_id: int) -> dict | None:
-        rows = self.query("SELECT * FROM categories WHERE id=?", [category_id])
+        rows = self._query_merged(
+            "SELECT * FROM categories WHERE id=?", [category_id])
         with self._buffer_lock:
             buffered = self._buf_categories.get(category_id)
         if buffered:
@@ -2935,7 +3771,7 @@ class Database:
     def topics_in_category(self, category_id: int, limit: int = 50, offset: int = 0) -> list[dict]:
         buffered = [t for t in self.buffered_rows("topics")
                     if int(t.get("category_id") or 0) == category_id]
-        rows = self.query(
+        rows = self._query_merged(
             """SELECT * FROM topics WHERE category_id=?
                ORDER BY sticky DESC, last_post_at DESC, id DESC LIMIT ?""",
             [category_id, limit + offset + len(buffered)],
@@ -2947,7 +3783,7 @@ class Database:
         return merged[offset:offset + limit]
 
     def topic(self, topic_id: int) -> dict | None:
-        rows = self.query(
+        rows = self._query_merged(
             """SELECT t.*, c.name AS category_name FROM topics t
                LEFT JOIN categories c ON c.id=t.category_id WHERE t.id=?""",
             [topic_id])
@@ -2960,7 +3796,7 @@ class Database:
     def posts_in_topic(self, topic_id: int, limit: int = 200, offset: int = 0) -> list[dict]:
         buffered = [p for p in self.buffered_rows("posts")
                     if int(p.get("topic_id") or 0) == topic_id]
-        rows = self.query(
+        rows = self._query_merged(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
@@ -2974,7 +3810,7 @@ class Database:
         return merged[offset:offset + limit]
 
     def post(self, post_id: int) -> dict | None:
-        rows = self.query(
+        rows = self._query_merged(
             f"""SELECT {self._POST_COLS} FROM posts p
                 LEFT JOIN topics t ON t.id=p.topic_id
                 LEFT JOIN categories c ON c.id=p.category_id
@@ -2989,24 +3825,24 @@ class Database:
     def count_posts_in_topic(self, topic_id: int) -> int:
         buffered_ids = {int(p["id"]) for p in self.buffered_rows("posts")
                         if int(p.get("topic_id") or 0) == topic_id}
-        if not buffered_ids:
+        if not buffered_ids and not self._parallel_secondaries:
             rows = self.query(
                 "SELECT COUNT(*) AS n FROM posts WHERE topic_id=?",
                 [topic_id])
             return int(rows[0]["n"]) if rows else 0
-        rows = self.query(
+        rows = self._query_merged(
             "SELECT id FROM posts WHERE topic_id=?", [topic_id])
         return len({int(r["id"]) for r in rows} | buffered_ids)
 
     def count_topics_in_category(self, category_id: int) -> int:
         buffered_ids = {int(t["id"]) for t in self.buffered_rows("topics")
                         if int(t.get("category_id") or 0) == category_id}
-        if not buffered_ids:
+        if not buffered_ids and not self._parallel_secondaries:
             rows = self.query(
                 "SELECT COUNT(*) AS n FROM topics WHERE category_id=?",
                 [category_id])
             return int(rows[0]["n"]) if rows else 0
-        rows = self.query(
+        rows = self._query_merged(
             "SELECT id FROM topics WHERE category_id=?", [category_id])
         return len({int(r["id"]) for r in rows} | buffered_ids)
 
@@ -3015,7 +3851,35 @@ class Database:
         # queries and took ~4s live; admin stats polled it every 5s.
         degraded_error = ""
         try:
-            rows, last_run = self.query_many([
+            if self._parallel_secondaries:
+                # Categories/topics replicate to every shard: take
+                # MAX counts (not sum), first last_run found.
+                agg_sql = """SELECT
+                    (SELECT COUNT(*) FROM categories) AS categories,
+                    (SELECT COUNT(*) FROM topics) AS topics,
+                    0 AS posts, 0 AS posts_with_bbcode,
+                    0 AS authors, '' AS newest_post_at,
+                    '' AS oldest_post_at"""
+                agg_rows, run_rows = [], []
+                for _i, rows_ in self._query_all_shards(agg_sql):
+                    agg_rows.extend(rows_)
+                for _i, rows_ in self._query_all_shards(
+                        "SELECT * FROM scrape_runs "
+                        "ORDER BY id DESC LIMIT 1"):
+                    run_rows.extend(rows_)
+                rows = [{
+                    "categories": max(
+                        (int(r.get("categories") or 0)
+                         for r in agg_rows), default=0),
+                    "topics": max(
+                        (int(r.get("topics") or 0)
+                         for r in agg_rows), default=0),
+                    "posts": 0, "posts_with_bbcode": 0,
+                    "authors": 0, "newest_post_at": "",
+                    "oldest_post_at": ""}] if agg_rows else []
+                last_run = run_rows[:1]
+            else:
+                rows, last_run = self.query_many([
                 ("""SELECT
                     (SELECT COUNT(*) FROM categories) AS categories,
                     (SELECT COUNT(*) FROM topics) AS topics,

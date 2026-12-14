@@ -25,6 +25,7 @@ def _limiter_worker(state, queue, waits):
 
 def sqlite_db(tmp, flush_seconds=0):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -100,7 +101,7 @@ class PoolTests(unittest.TestCase):
         import forum_index.scraper as scraper_module
         original = scraper_module.parser.parse_posts
         scraper_module.parser.parse_posts = (
-            lambda html, tid, cid, page=1, per_page=20:
+            lambda html, tid, cid, page=1, per_page=20, include_bbcode=True:
             [{"id": 1, "topic_id": tid}])
         try:
             result, pages = _run_job(
@@ -196,6 +197,7 @@ class AsyncFlushTests(unittest.TestCase):
 
     def test_pipeline_timeout_from_config(self):
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.turso_url = "turso://example.turso.io"
         config.turso_token = "test-token"
         config.write_pipeline_timeout_seconds = 7

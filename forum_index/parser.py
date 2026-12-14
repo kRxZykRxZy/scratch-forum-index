@@ -495,7 +495,11 @@ def _ancestors(node: Node):
 
 
 def parse_posts_py(html: str, topic_id: int, category_id: int = 0,
-                page: int = 1, per_page: int = 20) -> list[dict]:
+                page: int = 1, per_page: int = 20,
+                include_bbcode: bool = True) -> list[dict]:
+    # include_bbcode=False (backfill): skip HTML->BBCode entirely;
+    # body_text only, body_bbcode='' (UI/search fall back to text,
+    # reindex/latest re-scrape fills BBCode in).
     root = parse_dom(html)
     posts: dict[int, dict] = {}
     for container in _post_containers(root):
@@ -538,7 +542,7 @@ def parse_posts_py(html: str, topic_id: int, category_id: int = 0,
             found = container.find_all(cls="postright")
             body_node = found[0] if found else container
         body = body_node.text()
-        body_bbcode = html_to_bbcode(body_node)
+        body_bbcode = html_to_bbcode(body_node) if include_bbcode else ""
         # Strip a leading repeated topic title / "#1" position marker,
         # and the trailing "Last edited by ..." line (kept in edited_at).
         body = re.sub(r"^#\d+\s*", "", body).strip()
@@ -610,12 +614,15 @@ def parse_topic_title(html: str) -> str:
 
 
 def parse_posts(html: str, topic_id: int, category_id: int = 0,
-                page: int = 1, per_page: int = 20) -> list[dict]:
+                page: int = 1, per_page: int = 20,
+                include_bbcode: bool = True) -> list[dict]:
     result = cpp_hot.parse_posts(html, topic_id, category_id, page,
-                                 per_page)
+                                 per_page,
+                                 include_bbcode=include_bbcode)
     return (result if result is not None
             else parse_posts_py(html, topic_id, category_id, page,
-                                per_page))
+                                per_page,
+                                include_bbcode=include_bbcode))
 
 
 def dedupe_rows(rows: list[dict], key: str = "id") -> list[dict]:

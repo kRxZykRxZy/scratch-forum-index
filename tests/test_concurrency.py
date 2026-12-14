@@ -16,6 +16,7 @@ from forum_index.scraper import RateLimiter, Scraper, WritePipeline
 
 def sqlite_db(tmp):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.db_flush_seconds = 0  # immediate writes in these tests
     config.turso_url = ""
     config.turso_token = ""
@@ -68,8 +69,8 @@ class RateLimiterTests(unittest.TestCase):
 
     def test_set_rps_and_pause(self):
         limiter = RateLimiter(5)
-        limiter.set_rps(100)  # clamped to hard max 10
-        self.assertEqual(limiter.rps, 50)
+        limiter.set_rps(1000)  # clamped to hard max 100
+        self.assertEqual(limiter.rps, 100)
         limiter.pause(0.3)
         started = time.monotonic()
         limiter.wait()
@@ -79,6 +80,7 @@ class RateLimiterTests(unittest.TestCase):
 class TursoWriteTests(unittest.TestCase):
     def turso_db(self, write_concurrency=4):
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.db_flush_seconds = 0  # immediate writes in these tests
         config.turso_url = "turso://example.aws-eu-central-1.turso.io"
         config.turso_token = "test-token"
@@ -100,9 +102,9 @@ class TursoWriteTests(unittest.TestCase):
     def test_batch_pipelines_run_concurrently(self):
         db = self.turso_db(write_concurrency=4)
         started = time.monotonic()
-        db.batch([("INSERT INTO t VALUES (?)", [i]) for i in range(100)])
+        db.batch([("INSERT INTO t VALUES (?)", [i]) for i in range(400)])
         elapsed = time.monotonic() - started
-        self.assertEqual(db.turso.pipelines, 4)  # 100 stmts / 25 per pipeline
+        self.assertEqual(db.turso.pipelines, 4)  # 400 stmts / 100 per pipeline
         self.assertGreater(db.turso.max_concurrent, 1)
         self.assertLessEqual(db.turso.max_concurrent, 4)
         self.assertLess(elapsed, 0.18)  # serial would be ~0.20s+
@@ -110,7 +112,7 @@ class TursoWriteTests(unittest.TestCase):
     def test_global_pipeline_cap_across_callers(self):
         db = self.turso_db(write_concurrency=2)
         threads = [threading.Thread(target=db.batch, args=(
-            [("INSERT INTO t VALUES (?)", [i]) for i in range(100)],))
+            [("INSERT INTO t VALUES (?)", [i]) for i in range(400)],))
             for _ in range(3)]
         for t in threads:
             t.start()
@@ -206,7 +208,7 @@ class ParallelScrapeTests(unittest.TestCase):
                         for i in range(5)]
 
             def parse_posts(html, topic_id, category_id, page=1,
-                            per_page=20):
+                            per_page=20, include_bbcode=True):
                 return [{"id": topic_id * 10, "topic_id": topic_id,
                          "category_id": category_id, "author": "a",
                          "body_text": "hello", "created_at": "2026-01-01",
@@ -241,7 +243,7 @@ class ParallelScrapeTests(unittest.TestCase):
                 return path
 
             def parse_posts(html, topic_id, category_id, page=1,
-                            per_page=20):
+                            per_page=20, include_bbcode=True):
                 return [{"id": 4200 + page, "topic_id": topic_id,
                          "category_id": category_id, "author": "a",
                          "body_text": f"page {page}",

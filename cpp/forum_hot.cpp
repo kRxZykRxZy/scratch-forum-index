@@ -1453,7 +1453,8 @@ struct PostRow {
 std::string parse_posts_json(const std::string& html, int64_t topic_id,
                              int64_t category_id, int64_t page,
                              int64_t per_page,
-                             const std::string& now_date) {
+                             const std::string& now_date,
+                             bool include_bbcode = true) {
     Dom dom = parse_dom(html);
     std::vector<int64_t> order;
     std::unordered_map<int64_t, PostRow> by_id;
@@ -1506,7 +1507,9 @@ std::string parse_posts_json(const std::string& html, int64_t topic_id,
             body_node = found.empty() ? container : found[0];
         }
         std::string body = clean_body(node_text(body_node));
-        std::string body_bbcode = clean_body(html_to_bbcode(body_node));
+        // Backfill skips BBCode conversion entirely (text only).
+        std::string body_bbcode = include_bbcode
+            ? clean_body(html_to_bbcode(body_node)) : std::string();
 
         std::string container_text = node_text(container);
         int64_t position = 0;
@@ -2046,6 +2049,16 @@ FH_EXPORT char* fh_parse_posts(const char* html, int64_t topic_id,
     if (!html || !now_date) return nullptr;
     return dup_cstr(parse_posts_json(html, topic_id, category_id, page,
                                      per_page, now_date));
+}
+
+FH_EXPORT char* fh_parse_posts_v2(const char* html, int64_t topic_id,
+                                  int64_t category_id, int64_t page,
+                                  int64_t per_page, const char* now_date,
+                                  int64_t include_bbcode) {
+    if (!html || !now_date) return nullptr;
+    return dup_cstr(parse_posts_json(html, topic_id, category_id, page,
+                                     per_page, now_date,
+                                     include_bbcode != 0));
 }
 
 FH_EXPORT char* fh_parse_topic_list(const char* html, int64_t category_id,

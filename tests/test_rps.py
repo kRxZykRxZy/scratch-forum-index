@@ -61,6 +61,7 @@ class AdminRpsPersistenceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.db_flush_seconds = 0  # immediate writes in these tests
         config.turso_url = ""
         config.turso_token = ""
@@ -91,7 +92,7 @@ class AdminRpsPersistenceTests(unittest.TestCase):
         self.assertIn("rps_measured", status)
         # Persisted in DB (with version marker).
         self.assertEqual(self.db.get_state("admin_rps"), "2.5")
-        self.assertEqual(self.db.get_state("admin_rps_version"), "2")
+        self.assertEqual(self.db.get_state("admin_rps_version"), "3")
         self.assertTrue(status["persisted"])
         self.assertEqual(status["rps_source"], "admin")
         # Future scrapers/lifecycle phases are built with the new rate.
@@ -118,7 +119,7 @@ class AdminRpsPersistenceTests(unittest.TestCase):
 
     def test_set_rps_clamps_to_polite_cap(self):
         app = App(self.db, self.cache)
-        self.assertEqual(app.set_rps(100)["rps"], 50.0)
+        self.assertEqual(app.set_rps(1000)["rps"], 100.0)
         self.assertEqual(app.set_rps(0)["rps"], 0.2)
         self.assertEqual(self.db.get_state("admin_rps"), "0.2")
 
@@ -129,6 +130,7 @@ class AdminHttpFlowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = Config()
+        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
         config.db_flush_seconds = 0
         config.turso_url = ""
         config.turso_token = ""

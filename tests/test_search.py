@@ -26,6 +26,7 @@ from forum_index.web import App, serve
 
 def make_db(tmp, flush_seconds=0):
     config = Config()
+    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
