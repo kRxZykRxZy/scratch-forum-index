@@ -180,7 +180,7 @@ struct Config {
     std::string cors_lol_key = envs("CORS_LOL_API_KEY");
     bool geonix = envl("GEONIX_PROXIES", 1) != 0;  // free-proxy pool
     long geonix_limit = envl("GEONIX_LIMIT", 200);
-    long hedge_ms = envl("HEDGE_MS", 2500);  // hedge slow fetches
+    long hedge_ms = envl("HEDGE_MS", 4000);  // hedge slow fetches
     std::string proxy_urls = envs("PROXY_URLS");
     bool scrape = envl("SCRAPE", 1) != 0;
 } CFG;
@@ -261,7 +261,12 @@ struct Proxy {
     long samples = 0;
     double score() const {  // lower = better
         double fail_ratio = double(fail) / double(ok + fail + 1);
-        return ewma_ms * (1.0 + 2.0 * fail_ratio);
+        double sc = ewma_ms * (1.0 + 2.0 * fail_ratio);
+        // Proven proxies must outrank untested seeded ones: a good
+        // proxy answering in 6s beats 150 dead ones seeded at 4s.
+        if (ok == 0) sc *= 3.0;
+        else sc /= 1.0 + std::min<long>(ok, 10) * 0.5;
+        return sc;
     }
 };
 struct ProxyPool {
@@ -370,7 +375,7 @@ struct ProxyPool {
                 // Drop dead free proxies outright; refresh re-adds
                 // anything that comes back to life.
                 if (p.kind != "direct" && p.kind != "manual" &&
-                    p.kind != "corslol" && p.ok == 0 && p.fail >= 3) {
+                    p.kind != "corslol" && p.ok == 0 && p.fail >= 2) {
                     pool.erase(pool.begin() + long(i));
                 }
             }
@@ -467,9 +472,9 @@ static Response fetch_route(const std::string& url,
     // a real connect window and no low-speed abort, or 0/700 pass.
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT,
                      timeout_s ? (via_proxy ? 5L : 3L)
-                               : (via_proxy ? 3L : 3L));
+                               : (via_proxy ? 2L : 3L));
     curl_easy_setopt(c, CURLOPT_TIMEOUT,
-                     timeout_s ? timeout_s : (via_proxy ? 10L : 8L));
+                     timeout_s ? timeout_s : (via_proxy ? 7L : 8L));
     // Abort transfers that crawl: <2KB/s for 4s is a dead route.
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 2048L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 4L);
@@ -600,7 +605,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             if (r.status == 200) {
                 // Sticky fastest: keep this route while it stays fast.
                 if (!r.route.empty() && r.route != "corslol" &&
-                    r.elapsed_ms < 3000) {
+                    r.elapsed_ms < 6000) {
                     tl_sticky = r.route;
                     tl_sticky_left = 24;
                 } else if (tl_sticky == r.route) {
@@ -1330,8 +1335,9 @@ static bool b2_get_file(const std::string& key, const std::string& path) {
 // plus counter.txt + manifest.json. Called periodically + on shutdown.
 static void b2_sync_all(const std::vector<int>& cats) {
     if (!b2_ready()) return;
-    std::string prev_phase = STATS.get_phase();
-    STATS.set_phase("b2-sync");
+    // No phase change: sync runs every 60s and took most of the
+    // minute, masking "backfilling" in /health. b2_last_ok_ago_s
+    // already shows sync state.
     std::string manifest = "{\"total\":" +
                            std::to_string(STATS.total.load()) +
                            ",\"categories\":[";
@@ -1383,9 +1389,7 @@ static void b2_sync_all(const std::vector<int>& cats) {
     else
         LOG("b2: sync incomplete, manifest -> %ld (%s), counter -> %ld (%s)",
             rm.status, rm.error.c_str(), rc.status, rc.error.c_str());
-    // Restore the real phase; forcing "backfilling" here hid the
-    // stuck-reindex state (phase flipped every sync).
-    STATS.set_phase(prev_phase == "b2-sync" ? "backfilling" : prev_phase);
+    (void)0;
 }
 
 // ------------------------------------------------------------------ parser
