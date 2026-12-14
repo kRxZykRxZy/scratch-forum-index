@@ -365,6 +365,123 @@ class ProxyTests(unittest.TestCase):
                                 for x in stats))
         finally:
             server.shutdown()
+    def test_geonix_parse_fetch_health_and_toggle(self):
+        import os
+        from unittest import mock
+        from scraper import (fetch_geonix_proxies, health_check_proxies,
+                             parse_geonix_proxies)
+        html = """<table>
+        <tr><th>IPs</th><th>Port</th><th>Country</th><th>Type</th></tr>
+        <tr><td>157.20.144.195</td><td>8089</td><td>Indonesia</td>
+        <td>HTTPS</td><td>Anonymous</td></tr>
+        <tr><td>46.218.29.15</td><td>80</td><td>France</td>
+        <td>SOCKS5</td><td>Anonymous</td></tr>
+        <tr><td>1.2.3.4</td><td>1080</td><td>Nowhere</td>
+        <td>SOCKS4</td><td>Elite</td></tr></table>"""
+        entries = parse_geonix_proxies(html)
+        self.assertEqual([e["proxy"] for e in entries],
+                         ["http://157.20.144.195:8089",
+                          "socks5://46.218.29.15:80"])  # SOCKS4 skipped
+        self.assertEqual(entries[1]["country"], "France")
+        self.assertEqual(entries[0]["kind"], "geonix-https")
+        # Auto-fetch walks type pages, dedupes, stops on repeats.
+        pages = {
+            "http": "<table><tr><td>10.0.0.1</td><td>8080</td>"
+                    "<td>A</td><td>HTTP</td></tr></table>",
+            "https": "<table><tr><td>10.0.0.2</td><td>8443</td>"
+                     "<td>B</td><td>HTTPS</td></tr></table>",
+            "socks5": "<table><tr><td>10.0.0.3</td><td>1080</td>"
+                      "<td>C</td><td>SOCKS5</td></tr></table>",
+        }
+        class Resp:
+            headers = {}
+            def __init__(self, body): self.body = body.encode()
+            def read(self): return self.body
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        class Opener:
+            def open(self, req, timeout=None):
+                for kind, body in pages.items():
+                    if f"/{kind}/" in req.full_url:
+                        return Resp(body)
+                raise AssertionError(req.full_url)
+        fetched = fetch_geonix_proxies(limit=100, opener=Opener())
+        self.assertEqual(len(fetched), 3)
+        # Health gate keeps reachable only.
+        with mock.patch("scraper.check_proxy_tcp",
+                        side_effect=lambda proxy, timeout=3.0:
+                        "10.0.0.2" not in proxy):
+            healthy, count = health_check_proxies(fetched)
+        self.assertEqual((len(healthy), count), (2, 2))
+        # Env + live toggle: on fetches into rotation, off removes
+        # only the Geonix group, manual proxies survive both ways.
+        with mock.patch.dict(os.environ, {"GEONIX_PROXIES": "1",
+                                          "GEONIX_LIMIT": "50"}):
+            cfg = Config.from_env()
+        self.assertTrue(cfg.geonix_proxies)
+        self.assertEqual(cfg.geonix_limit, 50)
+        cfg = Config(db_root="db", proxies=["http://9.9.9.9:3128"])
+        s = Scraper(cfg)
+        with mock.patch("scraper.fetch_geonix_proxies",
+                        return_value=fetched), \
+                mock.patch("scraper.health_check_proxies",
+                           return_value=(healthy, 2)):
+            s.update_config({"geonix_proxies": True})
+            s._geonix_thread.join(timeout=5)
+        snap = s.snapshot()
+        self.assertEqual(snap["geonix"]["count"], 2)
+        self.assertEqual(snap["proxy_count"], 3)
+        self.assertTrue(any(x["source"] == "geonix"
+                            for x in snap["proxies"]))
+        s.update_config({"geonix_proxies": False})
+        self.assertEqual(s.snapshot()["proxy_count"], 1)
+        self.assertEqual(s.snapshot()["geonix"]["count"], 0)
+    def test_socks5_fetch_end_to_end(self):
+        # Fake SOCKS5 server forwarding to a local HTTP server.
+        import socket
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                body = b"<html>socks ok</html>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+        http_server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=http_server.serve_forever,
+                         daemon=True).start()
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0)); listener.listen(1)
+        socks_port = listener.getsockname()[1]
+        def serve_socks():
+            conn, _ = listener.accept()
+            greeting = conn.recv(3)
+            assert greeting[:2] == b"\x05\x01"
+            conn.sendall(b"\x05\x00")
+            head = conn.recv(4)
+            assert head[:4] == b"\x05\x01\x00\x03"
+            host = conn.recv(conn.recv(1)[0]).decode()
+            port = int.from_bytes(conn.recv(2), "big")
+            upstream = socket.create_connection((host, port))
+            conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            request = conn.recv(65536)
+            upstream.sendall(request)
+            while True:
+                data = upstream.recv(65536)
+                if not data:
+                    break
+                conn.sendall(data)
+            conn.close(); upstream.close(); listener.close()
+        threading.Thread(target=serve_socks, daemon=True).start()
+        try:
+            s = Scraper(Config(db_root="db", timeout=5))
+            url = (f"http://127.0.0.1:"
+                   f"{http_server.server_address[1]}/discuss/")
+            html = s._fetch_via_proxy(
+                url, f"socks5://127.0.0.1:{socks_port}")
+            self.assertIn("socks ok", html)
+        finally:
+            http_server.shutdown()
     def test_ui_flush_button_and_cache_stats(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = Config(db_root=d, rps=1000, workers=1,

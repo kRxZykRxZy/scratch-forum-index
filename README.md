@@ -49,6 +49,18 @@ is never echoed in the UI/logs/stats — only "key set" is shown. Never
 commit it. Free tier is ~30 req/min / 1,000 req/day, so it is a
 fallback in the rotation, not a primary route at high req/s.
 
+**Geonix free proxies (auto-fetch):** tick **Geonix free proxies** in
+the UI, set `GEONIX_PROXIES=1`, or pass `--geonix-proxies`. It parses
+the free.geonix.com HTTP / HTTPS / SOCKS5 listing pages, TCP-health-
+checks candidates, puts up to `GEONIX_LIMIT` (default 100) reachable
+ones into the same health/cooldown rotation (SOCKS5 is native stdlib,
+no pip installs), and refreshes every `GEONIX_REFRESH_SECONDS`
+(default 900). Manual/public/cors.lol proxies stay in rotation
+alongside; unticking removes only the Geonix group. Free proxies are
+run by strangers, die fast, and can see unencrypted traffic — the
+scraper only sends public forum GETs, but never route logged-in or
+private traffic through them.
+
 ## Run (Windows)
 
 ```powershell

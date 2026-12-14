@@ -21,8 +21,10 @@ Proxies rotate with per-proxy health/backoff; direct is fallback.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
 import http.client
+import io
 import socket
 import sqlite3
 import ssl
@@ -1112,6 +1114,162 @@ PUBLIC_PROXY_TEMPLATES = [
     "https://proxy.cors.dev/{url}",
 ]
 
+# free.geonix.com publishes HTTP / HTTPS / SOCKS4 / SOCKS5 tables
+# (10 rows/page, refreshed in real time). No documented export API, so
+# the listing pages are parsed directly. HTTPS there means "supports
+# HTTPS sites" (HTTP CONNECT), not TLS to the proxy itself.
+GEONIX_BASE = "https://free.geonix.com/en"
+GEONIX_TYPES = ("http", "https", "socks5")
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_PROXY_TYPE_RE = re.compile(r"\b(HTTP|HTTPS|SOCKS4|SOCKS5)\b", re.I)
+
+
+def _geonix_entry(ip, port, ptype, country=""):
+    ptype = str(ptype or "").upper()
+    if ptype not in ("HTTP", "HTTPS", "SOCKS5"):
+        return None
+    try:
+        port = int(port)
+        octets = [int(x) for x in str(ip).split(".")]
+    except (TypeError, ValueError):
+        return None
+    if len(octets) != 4 or any(not 0 <= x <= 255 for x in octets) \
+            or not 1 <= port <= 65535:
+        return None
+    scheme = "socks5" if ptype == "SOCKS5" else "http"
+    return {"proxy": f"{scheme}://{ip}:{port}", "source": "geonix",
+            "kind": f"geonix-{ptype.lower()}",
+            "country": str(country or "").strip()[:60]}
+
+
+def parse_geonix_proxies(html, default_type=""):
+    """Parse a free.geonix.com listing page into proxy entries.
+
+    Handles the table layout (IP | Port | Country | Type | ...) and
+    falls back to ip:port / ip port ... TYPE patterns in page text or
+    embedded JSON, so minor markup changes don't break the source.
+    SOCKS4 rows are skipped (only HTTP/HTTPS/SOCKS5 are connected).
+    """
+    found, seen = [], set()
+
+    def add(ip, port, ptype, country=""):
+        entry = _geonix_entry(ip, port, ptype, country)
+        if entry and entry["proxy"] not in seen:
+            seen.add(entry["proxy"])
+            found.append(entry)
+
+    try:
+        root = parse_dom(html or "")
+    except Exception:
+        root = None
+    if root is not None:
+        for row in root.find_all("tr"):
+            cells = [c.text() for c in row.children
+                     if isinstance(c, Node) and c.tag in ("td", "th")]
+            if len(cells) < 2:
+                continue
+            ip_match = _IP_RE.search(cells[0])
+            if not ip_match:
+                continue
+            port = next((c for c in cells[1:3]
+                         if re.fullmatch(r"\d{1,5}", c.strip())), "")
+            if not port:
+                continue
+            type_match = _PROXY_TYPE_RE.search(" ".join(cells))
+            country = cells[2] if len(cells) > 2 else ""
+            if _PROXY_TYPE_RE.fullmatch(country.strip()):
+                country = ""
+            add(ip_match.group(0), port,
+                type_match.group(1) if type_match else default_type,
+                country)
+    if found:
+        return found
+    # Fallback: flattened text / embedded data.
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = html_lib.unescape(re.sub(r"\s+", " ", text))
+    for m in re.finditer(
+            r"(\d{1,3}(?:\.\d{1,3}){3})[:\s]+(\d{1,5})\b"
+            r"(.{0,80}?)\b(HTTP|HTTPS|SOCKS4|SOCKS5)\b", text, re.I):
+        add(m.group(1), m.group(2), m.group(4))
+    if not found and default_type:
+        for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\b", text):
+            add(m.group(1), m.group(2), default_type)
+    return found
+
+
+def fetch_geonix_proxies(limit=100, timeout=10.0, opener=None):
+    """Auto-fetch fresh Geonix proxies across HTTP/HTTPS/SOCKS5 pages.
+
+    Pages are walked per type until `limit` unique proxies are found,
+    a page repeats/adds nothing, or a sane page cap is hit. Raises
+    only if every page fails; partial results are returned.
+    """
+    limit = max(1, min(1000, int(limit or 100)))
+    opener = opener or urllib.request.build_opener()
+    headers = {"User-Agent": USER_AGENT,
+               "Accept": "text/html,application/xhtml+xml",
+               "Accept-Encoding": "gzip"}
+    found, seen, errors = [], set(), []
+    max_pages = max(2, (limit // max(1, len(GEONIX_TYPES) * 10)) + 2)
+    for ptype in GEONIX_TYPES:
+        for page in range(1, max_pages + 1):
+            if len(found) >= limit:
+                return found[:limit]
+            url = f"{GEONIX_BASE}/{ptype}/" + \
+                (f"?page={page}" if page > 1 else "")
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with opener.open(req, timeout=timeout) as r:
+                    raw = r.read()
+                    if (r.headers.get("Content-Encoding") or "").lower() \
+                            == "gzip":
+                        raw = gzip.decompress(raw)
+                entries = parse_geonix_proxies(
+                    raw.decode("utf-8", "replace"), default_type=ptype)
+            except Exception as e:
+                errors.append(f"{ptype} p{page}: {type(e).__name__}")
+                break
+            new = [e for e in entries if e["proxy"] not in seen]
+            if not new:
+                break          # pagination repeated / exhausted
+            for entry in new:
+                seen.add(entry["proxy"])
+                found.append(entry)
+    if not found and errors:
+        raise RuntimeError("geonix fetch failed: " + "; ".join(errors[:4]))
+    return found[:limit]
+
+
+def _proxy_host_port(proxy):
+    from urllib.parse import unquote, urlsplit
+    parts = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    return (parts.scheme.lower(), parts.hostname or "", parts.port or 0,
+            unquote(parts.username or ""), unquote(parts.password or ""))
+
+
+def check_proxy_tcp(proxy, timeout=3.0):
+    """Cheap health gate: proxy host accepts a TCP connection."""
+    _scheme, host, port, _user, _password = _proxy_host_port(proxy)
+    if not host or not port:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def health_check_proxies(entries, timeout=3.0, workers=32):
+    """Keep only TCP-reachable entries (order preserved)."""
+    entries = list(entries or [])
+    if not entries:
+        return [], 0
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, min(workers, len(entries)))) as pool:
+        ok = list(pool.map(
+            lambda e: check_proxy_tcp(e["proxy"], timeout), entries))
+    return [e for e, good in zip(entries, ok) if good], sum(ok)
+
 
 def mask_proxy(proxy):
     """scheme://host:port with credentials stripped, safe for UI/logs."""
@@ -1123,40 +1281,100 @@ def mask_proxy(proxy):
         (f":{parts.port}" if parts.port else "")
 
 
+def _normalise_proxy_entry(item, source="manual"):
+    if isinstance(item, dict):
+        proxy = str(item.get("proxy") or "").strip()
+        if not proxy:
+            return None
+        return {"proxy": proxy,
+                "source": str(item.get("source") or source),
+                "kind": str(item.get("kind") or ""),
+                "country": str(item.get("country") or "")}
+    proxy = str(item or "").strip()
+    if not proxy:
+        return None
+    kind = "public-prefix" if "{url}" in proxy or \
+        proxy in PUBLIC_PROXY_TEMPLATES else \
+        (proxy.split("://", 1)[0].lower() if "://" in proxy else "http")
+    return {"proxy": proxy, "source": source, "kind": kind, "country": ""}
+
+
 class ProxyPool:
     """Round-robin proxy rotation with per-proxy health/backoff.
 
-    Entries are either http(s) proxies (CONNECT, auth in the URL ok)
-    or URL-prefix templates containing {url} (public proxies).
+    Entries are http(s) proxies (CONNECT, auth in the URL ok),
+    socks5:// proxies, or URL-prefix templates containing {url}
+    (public proxies). Manual/public/cors.lol entries and auto-fetched
+    Geonix entries are kept as separate groups so either can refresh
+    or toggle without wiping the other; health survives refreshes.
     A failing proxy cools down 60s, doubling per consecutive failure
     to 30min; success resets it. When every proxy is cooling down the
     caller falls back to a direct request.
     """
 
-    def __init__(self, proxies=(), public=False, cors_lol_api_key=""):
+    def __init__(self, proxies=(), public=False, cors_lol_api_key="",
+                 geonix=()):
         self._lock = threading.Lock()
         self._i = 0
-        self.set(proxies, public, cors_lol_api_key)
+        self._entries = []
+        self._base = []
+        self._geonix = []
+        self.set(proxies, public, cors_lol_api_key, geonix=geonix)
 
-    def set(self, proxies=(), public=False, cors_lol_api_key=""):
-        entries = [str(p).strip() for p in (proxies or []) if str(p).strip()]
+    def _rebuild_locked(self):
+        old = {e["proxy"]: e for e in self._entries}
+        entries, seen = [], set()
+        for item in self._base + self._geonix:
+            if item["proxy"] in seen:
+                continue
+            seen.add(item["proxy"])
+            entry = old.get(item["proxy"]) or {
+                "ok": 0, "fail": 0, "streak": 0,
+                "bad_until": 0.0, "last_error": ""}
+            entry.update(item)   # refresh source/kind/country metadata
+            entries.append(entry)
+        self._entries = entries
+        if self._i >= len(entries):
+            self._i = 0
+
+    def set(self, proxies=(), public=False, cors_lol_api_key="",
+            geonix=None):
+        base = [e for e in (_normalise_proxy_entry(p) for p in (proxies or []))
+                if e]
+        have = {e["proxy"] for e in base}
         if public:
-            entries += [t for t in PUBLIC_PROXY_TEMPLATES
-                        if t not in entries]
-        elif cors_lol_api_key and CORS_LOL_TEMPLATE not in entries:
+            base += [e for e in (_normalise_proxy_entry(t, "public")
+                                 for t in PUBLIC_PROXY_TEMPLATES)
+                     if e["proxy"] not in have]
+        elif cors_lol_api_key and CORS_LOL_TEMPLATE not in have:
             # A configured key opts cors.lol in on its own, without
             # enabling the other (keyless, unreliable) public proxies.
-            entries.append(CORS_LOL_TEMPLATE)
+            base.append(_normalise_proxy_entry(CORS_LOL_TEMPLATE, "public"))
         with self._lock:
-            old = {e["proxy"]: e for e in getattr(self, "_entries", [])}
-            self._entries = [old.get(p) or {
-                "proxy": p, "ok": 0, "fail": 0, "streak": 0,
-                "bad_until": 0.0, "last_error": ""} for p in entries]
-            self._i = 0
+            self._base = base
+            if geonix is not None:
+                self._geonix = [e for e in
+                                (_normalise_proxy_entry(g, "geonix")
+                                 for g in geonix) if e]
+            self._rebuild_locked()
+
+    def set_geonix(self, geonix=()):
+        with self._lock:
+            self._geonix = [e for e in
+                            (_normalise_proxy_entry(g, "geonix")
+                             for g in (geonix or [])) if e]
+            self._rebuild_locked()
 
     def __len__(self):
         with self._lock:
             return len(self._entries)
+
+    def count(self, source=None):
+        with self._lock:
+            if source is None:
+                return len(self._entries)
+            return sum(1 for e in self._entries
+                       if e.get("source") == source)
 
     def next(self, exclude=()):
         """Next healthy proxy in rotation, or None (use direct)."""
@@ -1203,8 +1421,9 @@ class ProxyPool:
         with self._lock:
             return [{
                 "proxy": mask_proxy(e["proxy"]),
-                "kind": "public-prefix" if "{url}" in e["proxy"]
-                        or e["proxy"] in PUBLIC_PROXY_TEMPLATES else "proxy",
+                "source": e.get("source", "manual"),
+                "kind": e.get("kind") or "proxy",
+                "country": e.get("country", ""),
                 "ok": e["ok"], "fail": e["fail"],
                 "cooling_down_seconds": round(
                     max(0.0, e["bad_until"] - now), 1),
@@ -1230,6 +1449,9 @@ class Config:
     proxies: list = field(default_factory=list)
     public_proxies: bool = False    # keyless public proxies, opt-in
     cors_lol_api_key: str = ""      # CORS_LOL_API_KEY env / UI, never echoed
+    geonix_proxies: bool = False    # auto-fetch free.geonix.com, opt-in
+    geonix_limit: int = 100         # max Geonix proxies in rotation
+    geonix_refresh_seconds: float = 900.0
     cache_mb: float = 5120.0        # RAM cache total: 5GB
     cache_flush_mb: float = 5120.0  # flush ONLY at 5GB / manual button
     fts: bool = True
@@ -1252,6 +1474,12 @@ class Config:
         c.public_proxies = os.environ.get(
             "PUBLIC_PROXIES", "").lower() in ("1", "true", "yes", "on")
         c.cors_lol_api_key = os.environ.get("CORS_LOL_API_KEY", "").strip()
+        c.geonix_proxies = os.environ.get(
+            "GEONIX_PROXIES", "").lower() in ("1", "true", "yes", "on")
+        c.geonix_limit = max(1, min(1000, int(os.environ.get(
+            "GEONIX_LIMIT", c.geonix_limit))))
+        c.geonix_refresh_seconds = max(60.0, float(os.environ.get(
+            "GEONIX_REFRESH_SECONDS", c.geonix_refresh_seconds)))
         c.cache_mb = float(os.environ.get(
             "CACHE_MB", os.environ.get("RAM_CACHE_MB", c.cache_mb)))
         c.cache_flush_mb = float(os.environ.get(
@@ -1295,6 +1523,9 @@ class Config:
                 "fsync": self.fsync, "proxy_count": len(self.proxies),
                 "public_proxies": self.public_proxies,
                 "cors_lol_api_key_set": bool(self.cors_lol_api_key),
+                "geonix_proxies": self.geonix_proxies,
+                "geonix_limit": self.geonix_limit,
+                "geonix_refresh_seconds": self.geonix_refresh_seconds,
                 "cache_mb": self.cache_mb,
                 "cache_flush_mb": self.cache_flush_mb, "fts": self.fts, "colab": self.colab, "auto_flush_seconds": self.auto_flush_seconds}
 
@@ -1423,6 +1654,13 @@ class Scraper:
                                  self.config.public_proxies,
                                  self.config.cors_lol_api_key)
         self._fetch_local = threading.local()
+        self._geonix_stop = threading.Event()
+        self._geonix_thread = None
+        self._geonix_generation = 0
+        self._geonix_state = {
+            "enabled": self.config.geonix_proxies, "count": 0,
+            "fetched": 0, "healthy": 0, "last_fetch_at": "",
+            "last_error": "", "refreshing": False}
         self.logs = deque(maxlen=200)
         self.errors = deque(maxlen=50)
         self.cache = RamCache(self.store, self.config.cache_cap_bytes,
@@ -1434,6 +1672,8 @@ class Scraper:
         self._jobs = None
         self.disk_count = None
         self.store.load_counter()   # show resumed total in UI pre-start
+        if self.config.geonix_proxies:
+            self._start_geonix_refresh()
 
     def _reset_stats(self):
         self.stats = {
@@ -1494,11 +1734,175 @@ class Scraper:
             "http": self._http.stats(),
             "proxies": self.proxies.stats(),
             "proxy_count": len(self.proxies),
+            "geonix": dict(self._geonix_state,
+                           enabled=self.config.geonix_proxies,
+                           count=self.proxies.count("geonix"),
+                           limit=self.config.geonix_limit,
+                           refresh_seconds=
+                           self.config.geonix_refresh_seconds),
         })
         s.update(self.cache.stats())
         return s
 
+    # -- Geonix auto-fetch -------------------------------------------------
+    def _start_geonix_refresh(self):
+        if self._geonix_thread and self._geonix_thread.is_alive():
+            return
+        self._geonix_generation += 1
+        generation = self._geonix_generation
+        stop = threading.Event()
+        self._geonix_stop = stop
+        self._geonix_thread = threading.Thread(
+            target=self._geonix_loop, args=(generation, stop), daemon=True,
+            name="geonix-refresh")
+        self._geonix_thread.start()
+
+    def _stop_geonix_refresh(self):
+        self._geonix_generation += 1
+        self._geonix_stop.set()
+        self.proxies.set_geonix(())
+        self._geonix_state.update(count=0, refreshing=False)
+
+    def _geonix_loop(self, generation, stop):
+        while not stop.is_set() and self.config.geonix_proxies \
+                and generation == self._geonix_generation:
+            self.refresh_geonix_now(generation)
+            if stop.wait(max(60.0, self.config.geonix_refresh_seconds)):
+                break
+
+    def refresh_geonix_now(self, generation=None):
+        """Fetch + TCP-health-check Geonix proxies into the rotation."""
+        if generation is None:
+            generation = self._geonix_generation
+        self._geonix_state["refreshing"] = True
+        try:
+            entries = fetch_geonix_proxies(
+                limit=self.config.geonix_limit,
+                timeout=min(15.0, max(3.0, self.config.timeout)))
+            healthy, healthy_count = health_check_proxies(entries)
+            if generation != self._geonix_generation \
+                    or not self.config.geonix_proxies:
+                return False
+            if entries and not healthy:
+                raise RuntimeError(
+                    f"geonix: {len(entries)} fetched, none TCP-reachable; "
+                    "keeping previous rotation")
+            self.proxies.set_geonix(healthy)
+            self._geonix_state.update(
+                count=len(healthy), fetched=len(entries),
+                healthy=healthy_count,
+                last_fetch_at=datetime.now().isoformat(timespec="seconds"),
+                last_error="")
+            self.log(f"geonix proxies refreshed: {healthy_count}/"
+                     f"{len(entries)} TCP-reachable in rotation "
+                     f"(HTTP/HTTPS/SOCKS5, refresh every "
+                     f"{self.config.geonix_refresh_seconds:.0f}s)")
+            return True
+        except Exception as e:
+            self._geonix_state["last_error"] = \
+                f"{type(e).__name__}: {e}"[:200]
+            self.log(f"geonix proxy refresh failed: {e}")
+            return False
+        finally:
+            self._geonix_state["refreshing"] = False
+
     # -- fetching ---------------------------------------------------------
+    def _fetch_via_socks5(self, url, proxy, headers):
+        """Stdlib SOCKS5 (no-auth or user/pass) + TLS + HTTP GET."""
+        from urllib.parse import urlsplit
+        _scheme, phost, pport, user, password = _proxy_host_port(proxy)
+        target = urlsplit(url)
+        thost = target.hostname or ""
+        tport = target.port or (443 if target.scheme == "https" else 80)
+        if not phost or not pport or not thost:
+            raise ValueError(f"bad socks5 proxy/target: {proxy} {url}")
+        timeout = self.config.timeout
+        sock = socket.create_connection((phost, pport), timeout=timeout)
+        try:
+            sock.settimeout(timeout)
+            methods = b"\x00\x02" if user else b"\x00"
+            sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+            reply = sock.recv(2)
+            if len(reply) != 2 or reply[0] != 5 or reply[1] == 0xFF:
+                raise OSError("socks5: no acceptable auth method")
+            if reply[1] == 2:
+                u, p = user.encode(), password.encode()
+                sock.sendall(b"\x01" + bytes([len(u)]) + u
+                             + bytes([len(p)]) + p)
+                auth = sock.recv(2)
+                if len(auth) != 2 or auth[1] != 0:
+                    raise OSError("socks5: authentication failed")
+            host_bytes = thost.encode("idna")
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host_bytes)])
+                         + host_bytes + tport.to_bytes(2, "big"))
+            head = sock.recv(4)
+            if len(head) != 4 or head[0] != 5 or head[1] != 0:
+                raise OSError(f"socks5: connect failed "
+                              f"(code {head[1] if len(head) > 1 else '?'})")
+            atyp = head[3]
+            if atyp == 1:
+                sock.recv(4)
+            elif atyp == 3:
+                sock.recv(sock.recv(1)[0])
+            elif atyp == 4:
+                sock.recv(16)
+            sock.recv(2)                    # bound port
+            if target.scheme == "https":
+                sock = ssl.create_default_context().wrap_socket(
+                    sock, server_hostname=thost)
+                sock.settimeout(timeout)
+            path = target.path or "/"
+            if target.query:
+                path += "?" + target.query
+            lines = [f"GET {path} HTTP/1.1", f"Host: {thost}",
+                     "Connection: close"] + \
+                [f"{k}: {v}" for k, v in headers.items()]
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        raw = b"".join(chunks)
+        header_blob, _, body = raw.partition(b"\r\n\r\n")
+        status_line = header_blob.split(b"\r\n", 1)[0].decode(
+            "iso-8859-1", "replace")
+        m = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", status_line)
+        code = int(m.group(1)) if m else 0
+        resp_headers = {}
+        for line in header_blob.split(b"\r\n")[1:]:
+            if b":" in line:
+                k, v = line.split(b":", 1)
+                resp_headers[k.decode("iso-8859-1").strip().lower()] = \
+                    v.decode("iso-8859-1").strip()
+        if resp_headers.get("transfer-encoding", "").lower() == "chunked":
+            decoded, rest = b"", body
+            while rest:
+                size_line, _, rest = rest.partition(b"\r\n")
+                try:
+                    size = int(size_line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    break
+                decoded += rest[:size]
+                rest = rest[size + 2:]
+            body = decoded
+        if resp_headers.get("content-encoding", "").lower() == "gzip" \
+                and body:
+            body = gzip.decompress(body)
+        if code >= 400 or not code:
+            raise urllib.error.HTTPError(
+                url, code or 502, status_line, resp_headers,
+                io.BytesIO(body))
+        return body.decode("utf-8", "replace")
+
     def _fetch_via_proxy(self, url, proxy):
         from urllib.parse import quote
         headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip",
@@ -1507,6 +1911,8 @@ class Scraper:
             # cors.lol docs: X-API-Key header (recommended over ?key=,
             # which would leak the key into URLs/logs).
             headers["X-API-Key"] = self.config.cors_lol_api_key
+        if proxy.lower().startswith(("socks5://", "socks5h://")):
+            return self._fetch_via_socks5(url, proxy, headers)
         if "{url}" in proxy:            # public URL-prefix proxy
             target = proxy.replace("{url}", quote(url, safe=""))
             opener = urllib.request.build_opener()
@@ -1577,8 +1983,11 @@ class Scraper:
         delay = 1.0
         attempt = blocks = 0
         tried_proxies = set()
-        # Each configured proxy gets a turn before giving up.
-        max_attempts = max(1, self.config.retries) + len(self.proxies)
+        # Rotate past bad proxies, but cap turns per request: a
+        # 100-entry Geonix pool must not stall one page for minutes.
+        # Cooldowns carry health to the next request either way.
+        max_attempts = max(1, self.config.retries) + \
+            min(len(self.proxies), 24)
         while attempt < max_attempts and blocks <= 20:
             cooldown = self._blocked_until - time.monotonic()
             if cooldown > 0 and self._stop.wait(min(cooldown, 5)):
@@ -1736,7 +2145,9 @@ class Scraper:
                      + (" (incl. public)" if cfg.public_proxies else "")
                      + (" (incl. cors.lol, key set)"
                         if cfg.cors_lol_api_key and not cfg.public_proxies
-                        else ""))
+                        else "")
+                     + (f" (incl. {self.proxies.count('geonix')} geonix)"
+                        if cfg.geonix_proxies else ""))
             html = self.fetch(f"{BASE}/discuss/")
             cats = parse_categories(html) if html else []
             if cfg.categories:
@@ -1930,7 +2341,24 @@ class Scraper:
         if any(k in data for k in
                ("proxies", "public_proxies", "cors_lol_api_key")):
             self.proxies.set(cfg.proxies, cfg.public_proxies,
-                             cfg.cors_lol_api_key)   # live
+                             cfg.cors_lol_api_key)   # live, keeps geonix
+        if "geonix_limit" in data:
+            cfg.geonix_limit = max(1, min(1000, int(data["geonix_limit"])))
+        if "geonix_refresh_seconds" in data:
+            cfg.geonix_refresh_seconds = max(
+                60.0, float(data["geonix_refresh_seconds"]))
+        if "geonix_proxies" in data:
+            enabled = bool(data["geonix_proxies"])
+            if enabled and not cfg.geonix_proxies:
+                cfg.geonix_proxies = True
+                self._geonix_state["enabled"] = True
+                self._start_geonix_refresh()       # fetch now, async
+            elif not enabled and cfg.geonix_proxies:
+                cfg.geonix_proxies = False
+                self._geonix_state["enabled"] = False
+                self._stop_geonix_refresh()
+            elif enabled:
+                self._start_geonix_refresh()
         if "cache_mb" in data:
             cfg.cache_mb = max(0.001, min(65536.0, float(data["cache_mb"])))
         if "cache_flush_mb" in data:
@@ -1985,6 +2413,11 @@ def main(argv=None):
                    help="comma/semicolon separated http://host:port list")
     p.add_argument("--public-proxies", action="store_true",
                    help="also rotate keyless public proxies (unreliable)")
+    p.add_argument("--geonix-proxies", action="store_true",
+                   help="auto-fetch free.geonix.com HTTP/HTTPS/SOCKS5 "
+                        "proxies into the rotation (health-checked)")
+    p.add_argument("--geonix-limit", type=int, default=None,
+                   help="max Geonix proxies in rotation (default 100)")
     p.add_argument("--ui", action="store_true", help="serve the UI instead")
     p.add_argument("--port", type=int, default=8010)
     p.add_argument("--count", action="store_true",
@@ -2011,6 +2444,10 @@ def main(argv=None):
                        if x.strip()]
     if a.public_proxies:
         cfg.public_proxies = True
+    if a.geonix_proxies:
+        cfg.geonix_proxies = True
+    if a.geonix_limit:
+        cfg.geonix_limit = max(1, min(1000, a.geonix_limit))
     if a.colab:
         cfg.colab = True
         cfg.db_root = COLAB_DRIVE_ROOT

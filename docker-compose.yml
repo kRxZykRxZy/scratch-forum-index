@@ -13,6 +13,8 @@ services:
       # PROXY_URLS: "http://host1:port;http://host2:port"
       # PUBLIC_PROXIES: "1"   # keyless public proxies (unreliable)
       # CORS_LOL_API_KEY: "clol_live_..."  # adds cors.lol to rotation
+      # GEONIX_PROXIES: "1"  # auto-fetch free.geonix.com HTTP/HTTPS/SOCKS5
+      # GEONIX_LIMIT: "100"
     volumes:
       # Windows: C:/db on the host. Change the left side if needed.
       - C:/db:/db

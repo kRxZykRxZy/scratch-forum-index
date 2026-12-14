@@ -76,6 +76,8 @@ Legacy JSONL folders auto-migrate into SQLite on start.</div>
 <label>Proxies (one per line, rotation)<textarea id="proxies" rows="3"
 placeholder="http://host:port"></textarea></label>
 <label>Public proxies<input id="public_proxies" type="checkbox"></label>
+<label>Geonix free proxies (auto-fetch)<input id="geonix_proxies" type="checkbox"></label>
+<label>Geonix limit<input id="geonix_limit" type="number" min="1" max="1000"></label>
 <label>cors.lol API key<input id="cors_lol_api_key" type="password"
 autocomplete="off" placeholder="clol_live_… (blank = keep)"></label>
 <button id="apply">Apply</button>
@@ -84,13 +86,18 @@ autocomplete="off" placeholder="clol_live_… (blank = keep)"></label>
 instantly (rotation with per-proxy cooldown; direct is fallback when all
 proxies cool down). Workers / DB root / mode / categories apply on next
 Start. Proxy credentials are never shown back. Public proxies are keyless
-and unreliable — off unless ticked. Setting a cors.lol API key (or CORS_LOL_API_KEY env) adds cors.lol to the rotation on its own, sent as the X-API-Key header; the key is never shown back.</div>
+and unreliable — off unless ticked. Setting a cors.lol API key (or CORS_LOL_API_KEY env) adds cors.lol to the rotation on its own, sent as the X-API-Key header; the key is never shown back.
+Geonix auto-fetches free.geonix.com HTTP/HTTPS/SOCKS5 proxies, TCP-health-checks
+them into the rotation and refreshes every 15 min (GEONIX_PROXIES=1 env also
+works). Free proxies are run by strangers and die fast — health/cooldown
+rotation + direct fallback handle that; never send logged-in traffic via them.</div>
 </section>
 <section class="card"><h2>RAM cache</h2>
 <div class="bar"><i id="cachebar"></i></div><div class="sub" id="cachetext"></div>
 </section>
 <section class="card"><h2>Proxies (rotation)</h2>
-<table><thead><tr><th>Proxy</th><th>Kind</th><th>OK</th><th>Failed</th>
+<div class="sub" id="geonix_status"></div>
+<table><thead><tr><th>Proxy</th><th>Source</th><th>Kind</th><th>Country</th><th>OK</th><th>Failed</th>
 <th>Cooldown</th><th>Last error</th></tr></thead><tbody id="proxies_t"></tbody>
 </table><div class="sub" id="proxies_none"></div></section>
 <section class="card"><h2>Progress</h2>
@@ -115,6 +122,8 @@ queue_size:+$('queue').value,mode:$('mode').value,
 categories:$('categories').value,max_topics:+$('max_topics').value,
 db_root:$('db_root').value,proxies:$('proxies').value,
 public_proxies:$('public_proxies').checked,
+geonix_proxies:$('geonix_proxies').checked,
+geonix_limit:+$('geonix_limit').value,
 cors_lol_api_key:$('cors_lol_api_key').value,
 cache_mb:+$('cache_mb').value,cache_flush_mb:+$('cache_flush_mb').value});
 let filled=false;
@@ -139,6 +148,8 @@ $('categories').value=(s.config.categories||[]).join(',');
 $('max_topics').value=s.config.max_topics;$('db_root').value=s.config.db_root;
 $('cache_mb').value=s.config.cache_mb;$('cache_flush_mb').value=s.config.cache_flush_mb;
 $('public_proxies').checked=!!s.config.public_proxies;
+$('geonix_proxies').checked=!!s.config.geonix_proxies;
+$('geonix_limit').value=s.config.geonix_limit;
 $('cors_lol_api_key').placeholder=s.config.cors_lol_api_key_set?'key set (hidden) — blank = keep':'clol_live_…'}
 hist.push([s.posts_per_second,s.measured_rps]);if(hist.length>120)hist.shift();
 draw();
@@ -167,8 +178,12 @@ $('cachebar').style.width=Math.min(100,s.cache_percent)+'%';
 $('cachetext').textContent=s.cache_mb+' MB cached + '+s.cache_flushing_mb+
 ' MB flushing of '+s.cache_cap_mb+' MB total · flushes at '+
 s.cache_flush_at_mb+' MB or Flush button · '+fmt(s.cache_posts)+' posts in RAM';
+const gx=s.geonix||{};
+$('geonix_status').textContent=gx.enabled?
+`Geonix: ${fmt(gx.count)} in rotation (${fmt(gx.healthy)}/${fmt(gx.fetched)} TCP-reachable last fetch${gx.last_fetch_at?', '+gx.last_fetch_at:''}, refresh ${Math.round((gx.refresh_seconds||900)/60)} min${gx.refreshing?', refreshing…':''})${gx.last_error?' · '+gx.last_error:''}`:
+'Geonix: off — tick "Geonix free proxies" + Apply to auto-fetch HTTP/HTTPS/SOCKS5.';
 $('proxies_t').innerHTML=(s.proxies||[]).map(x=>`<tr><td>${x.proxy}</td>
-<td>${x.kind}</td><td>${fmt(x.ok)}</td><td>${fmt(x.fail)}</td>
+<td>${x.source||''}</td><td>${x.kind}</td><td>${x.country||''}</td><td>${fmt(x.ok)}</td><td>${fmt(x.fail)}</td>
 <td>${x.cooling_down_seconds?x.cooling_down_seconds+'s':'—'}</td>
 <td>${x.last_error||''}</td></tr>`).join('');
 $('proxies_none').textContent=(s.proxies&&s.proxies.length)?'':
@@ -219,7 +234,8 @@ def make_handler(scraper):
                             "cache_cap_mb": s["cache_cap_mb"],
                             "cache_flushing": s["cache_flushing"],
                             "posts_flushed": s["posts_flushed"],
-                            "proxy_count": s["proxy_count"]})
+                            "proxy_count": s["proxy_count"],
+                            "geonix": s["geonix"]})
             else:
                 self._send({"error": "not found"}, status=404)
 
