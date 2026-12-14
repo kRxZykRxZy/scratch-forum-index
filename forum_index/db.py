@@ -583,6 +583,9 @@ class Database:
         self._turso_limited_until: dict[int, float] = {}
         self._turso_limited_reason: dict[int, str] = {}
         if config.using_turso:
+            for warning in getattr(
+                    config, "turso_env_warnings", lambda: [])():
+                print(f"Turso config warning: {warning}")
             accounts = getattr(config, "turso_accounts", None)
             if not accounts:
                 accounts = [(config.turso_url, config.turso_token)]
@@ -662,6 +665,17 @@ class Database:
             "available_accounts": (
                 [i + 1 for i in self._available_shard_indices()]
                 if total else []),
+            # Bad (auth/mismatched pair) or limited accounts,
+            # skipped for an hour; reasons are token-redacted.
+            "unusable_accounts": [
+                i + 1 for i, until in
+                self._turso_limited_until.items()
+                if until > time.monotonic()],
+            "account_errors": {
+                str(i + 1): reason for i, reason in
+                self._turso_limited_reason.items()
+                if self._turso_limited_until.get(i, 0)
+                > time.monotonic()},
         }
 
 
@@ -705,9 +719,10 @@ class Database:
         self._turso_limited_until[index] = time.monotonic() + 3600
         self._turso_limited_reason[index] = \
             self._sanitise_rollover_reason(str(exc))
-        print(f"Turso secondary {index + 1}/"
-              f"{len(self._turso_clients)} limited, skipping + "
-              f"redistributing: {self._turso_limited_reason[index]}")
+        print(f"Turso account {index + 1}/"
+              f"{len(self._turso_clients)} unusable (limited or "
+              f"bad auth pair), skipping + redistributing for "
+              f"1h: {self._turso_limited_reason[index]}")
 
     def _shard_index_for_post(self, post_id, available=None) -> int:
         total = len(self._turso_clients)
@@ -733,7 +748,7 @@ class Database:
                 return self._turso_clients[index].pipeline(
                     [(sql, list(args))])[0]
         except Exception as exc:
-            if self._is_turso_limit_error(exc):
+            if self._is_turso_account_error(exc):
                 self._mark_shard_limited(index, exc)
             raise
 
@@ -1698,6 +1713,33 @@ class Database:
             return True
         return False
 
+    @staticmethod
+    def _is_turso_auth_error(exc: BaseException) -> bool:
+        """Bad/mismatched URL+token pair for THIS account: the
+        token belongs to another database/org, was rotated, or
+        the database is gone. Live 2026-12-14: HTTP 404
+        {"error":"auth role not found: <uuid>"} crash-looped
+        scraper_ui init_schema. Such an account will never work
+        as configured, so mark it bad and try the next one
+        instead of dying / retrying it forever."""
+        text = str(exc).lower()
+        if "auth role not found" in text or "role not found" in text:
+            return True
+        if "turso http 401" in text or "turso http 404" in text:
+            return True
+        return any(fragment in text for fragment in (
+            "unauthorized", "invalid token", "invalid auth",
+            "authentication failed", "auth failed",
+            "database not found", "no such database",
+            "token is expired", "expired token"))
+
+    @classmethod
+    def _is_turso_account_error(cls, exc: BaseException) -> bool:
+        """Account unusable as configured (quota/limit OR bad
+        auth pair): mark it, skip it, try the next account."""
+        return cls._is_turso_limit_error(exc) \
+            or cls._is_turso_auth_error(exc)
+
     def _turso_rollover_state_file(self) -> str:
         configured = str(getattr(
             self.config, "turso_rollover_state_path", "") or "").strip()
@@ -1779,8 +1821,11 @@ class Database:
         with self._turso_switch_lock:
             if self._turso_active_index != failed_index:
                 return True  # another thread already switched
+            kind = ("limit" if self._is_turso_limit_error(exc)
+                    else "bad auth pair")
             reason = self._sanitise_rollover_reason(
-                f"account {failed_index + 1} limit: {exc}")
+                f"account {failed_index + 1} {kind}: {exc}")
+            self._mark_shard_limited(failed_index, exc)
             last_error: Exception | None = None
             self._turso_failed_at = getattr(
                 self, "_turso_failed_at", {})
@@ -1792,7 +1837,10 @@ class Database:
             for index in order:
                 if time.monotonic() - self._turso_failed_at.get(
                         index, -1e18) < 3600:
-                    continue  # recently quota-blocked; cycle later
+                    continue  # recently failed; cycle later
+                if self._turso_limited_until.get(index, 0) \
+                        > time.monotonic():
+                    continue  # marked limited/bad; skip
                 client = self._turso_clients[index]
                 switched_at = utcnow()
                 try:
@@ -1808,6 +1856,9 @@ class Database:
                          _ROLLOVER_AT_KEY, switched_at, switched_at])])
                 except Exception as candidate_exc:
                     last_error = candidate_exc
+                    if self._is_turso_account_error(candidate_exc):
+                        self._mark_shard_limited(
+                            index, candidate_exc)
                     continue
                 self._turso_active_index = index
                 self.turso = client
@@ -1864,7 +1915,7 @@ class Database:
                     return result
                 except Exception as exc:
                     last_exc = exc
-                    if not self._is_turso_limit_error(exc):
+                    if not self._is_turso_account_error(exc):
                         raise
                     self._mark_shard_limited(index, exc)
             raise last_exc
@@ -1878,7 +1929,7 @@ class Database:
                            "suppress_rollover", False) \
                         or not self._turso_rollover \
                         or len(self._turso_clients) <= 1 \
-                        or not self._is_turso_limit_error(exc):
+                        or not self._is_turso_account_error(exc):
                     raise
                 if not self._switch_turso_account(index, exc):
                     raise
@@ -2487,7 +2538,7 @@ class Database:
                     return self._turso_clients[client_index].pipeline(
                         statements)
                 except Exception as exc:
-                    if self._is_turso_limit_error(exc):
+                    if self._is_turso_account_error(exc):
                         self._mark_shard_limited(client_index, exc)
                     raise
             return self._pipeline_with_rollover(statements)
@@ -2651,10 +2702,10 @@ class Database:
                                client_index=client_index)
             except Exception as exc:
                 last_error = exc
-                if client_index is not None and \
-                        self._is_turso_limit_error(exc):
-                    # Shard limited: don't split/retry against it;
-                    # caller redistributes to another secondary.
+                if self._is_turso_account_error(exc):
+                    # Account limited / bad auth pair: splitting
+                    # or retrying cannot fix it. Caller marks it
+                    # and redistributes / switches account.
                     return [(index, exc) for index, _ in chunk]
                 with state["lock"]:
                     state["failures"] += 1
@@ -2794,27 +2845,80 @@ class Database:
     def init_schema(self) -> None:
         if self._parallel_secondaries:
             # Schema + FTS on EVERY secondary (existing data shard
-            # included); a limited shard is skipped, never primary.
+            # included); a limited/bad-auth shard is marked and
+            # skipped, never primary. One good shard is enough to
+            # start: writes redistribute away from the bad one.
             errors = []
+            successes = []
             for index in self._available_shard_indices():
                 client = self._turso_clients[index]
                 try:
                     self._initialise_turso_client(client)
-                    self._init_fts_shard(index)
                 except Exception as exc:
                     errors.append(exc)
-                    if self._is_turso_limit_error(exc):
+                    if self._is_turso_account_error(exc):
                         self._mark_shard_limited(index, exc)
-            if len(errors) >= len(self._turso_clients):
-                raise errors[0]
+                    continue
+                successes.append(index)
+                self._init_fts_shard(index)
+            if not successes:
+                raise RuntimeError(
+                    "Turso init_schema failed on every secondary "
+                    f"({len(errors)} tried); check the URL/token "
+                    "pairs in SECONDARY_TURSO_ACCOUNTS -- a 404 "
+                    "'auth role not found' means a token belongs "
+                    f"to a different database: {errors[0]}"
+                ) from errors[0]
+            if self._turso_active_index not in successes:
+                self._turso_active_index = successes[0]
+                self.turso = self._turso_clients[successes[0]]
             self._restore_posts_counter_state()
             return
-        # Resume on a rolled-over account (DB marker) before touching
-        # the primary; a limit error during schema creation itself
-        # also switches + retries via the pipeline layer.
+        # Resume on a rolled-over account (DB marker) before
+        # touching the primary. A limit/bad-auth error during
+        # schema creation marks that account and tries the next
+        # one (pipeline layer switches too); only when every
+        # account is unusable does this raise, with a clear
+        # env-pair message instead of a raw crash loop.
         self._restore_turso_rollover_marker()
-        self.batch([(sql, []) for sql in SCHEMA])
-        self._migrate()
+        tried: set[int] = set()
+        while True:
+            index = self._turso_active_index
+            tried.add(index)
+            try:
+                self.batch([(sql, []) for sql in SCHEMA])
+                self._migrate()
+                break
+            except Exception as exc:
+                # BatchWriteError wraps the account error text.
+                if not self.turso \
+                        or not self._is_turso_account_error(exc):
+                    raise
+                self._mark_shard_limited(index, exc)
+                nxt = [i for i in range(len(self._turso_clients))
+                       if i not in tried
+                       and self._turso_limited_until.get(i, 0)
+                       <= time.monotonic()]
+                if not nxt or not self._turso_rollover:
+                    raise RuntimeError(
+                        "Turso init_schema failed: account "
+                        f"{index + 1}/{len(self._turso_clients)} "
+                        "unusable and no usable account remains; "
+                        "check TURSO_DATABASE_URL/TURSO_AUTH_TOKEN "
+                        "and SECONDARY_TURSO_ACCOUNTS pairs -- a "
+                        "404 'auth role not found' means a token "
+                        f"belongs to a different database: {exc}"
+                    ) from exc
+                self._turso_active_index = nxt[0]
+                self.turso = self._turso_clients[nxt[0]]
+                self._turso_switch_reason = \
+                    self._sanitise_rollover_reason(
+                        f"account {index + 1} unusable at "
+                        f"init_schema: {exc}")
+                self._turso_switched_at = utcnow()
+                self._persist_turso_rollover_state()
+                print(f"Turso init_schema: account {index + 1} "
+                      f"unusable, trying account {nxt[0] + 1}")
         self._init_fts()
         # Restore per-category counter with ONE small state-row
         # read (never COUNT). Quota-blocked primary switches to
@@ -3060,7 +3164,7 @@ class Database:
             for index, exc in errors.items():
                 last_error = exc
                 group = groups[index]
-                if self._is_turso_limit_error(exc):
+                if self._is_turso_account_error(exc):
                     # Redistribute this shard's uncommitted rows.
                     if isinstance(exc, PartialWriteError):
                         keys = set(exc.failed_keys)
@@ -3700,7 +3804,7 @@ class Database:
                         and not self._parallel_secondaries:
                     self._fts_available = False
                     self._fts_error = str(exc)
-                if self._is_turso_limit_error(exc):
+                if self._is_turso_account_error(exc):
                     raise
                 print(f"FTS search failed, LIKE fallback: {exc}")
                 # fall through to LIKE below

@@ -344,6 +344,16 @@ TURSO_ROLLOVER=1
 SECONDARY_TURSO_ACCOUNTS="turso://second-<org>.turso.io;<token>;turso://third-<org>.turso.io;<token>"
 ```
 
+A bad/mismatched pair (e.g. Turso HTTP 404 `auth role not found` =
+token issued for a different database) is marked unusable for 1h,
+skipped, and the next account is tried -- at startup, on reads and
+on writes; malformed/duplicate/swapped pairs in
+`SECONDARY_TURSO_ACCOUNTS` are dropped/swapped with a warning.
+`TURSO_SECONDARIES_ONLY=1` with no valid secondary pairs falls back
+to the primary with a loud warning (check for an empty
+`SECONDARY_TURSO_ACCOUNTS` in `.env`). If every account is bad the
+scraper UI stays up showing the error instead of crash-looping.
+
 Data is **not** migrated between accounts: after a switch, reads serve
 the new account and the scraper refills it (checkpoints buffered at
 switch time carry over). Accounts are used in order and never switch

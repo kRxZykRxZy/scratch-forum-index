@@ -61,20 +61,77 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+_TURSO_URL_SCHEMES = ("libsql://", "turso://", "https://",
+                      "http://", "wss://", "ws://")
+
+
+def _looks_like_turso_url(value: str) -> bool:
+    value = str(value or "").strip()
+    if not value.lower().startswith(_TURSO_URL_SCHEMES):
+        return False
+    host = value.split("://", 1)[1].split("/", 1)[0].strip()
+    return bool(host) and ("." in host or host.startswith("localhost")) \
+        and not any(ch.isspace() for ch in value)
+
+
+def _looks_like_turso_token(value: str) -> bool:
+    value = str(value or "").strip()
+    return bool(value) and "://" not in value \
+        and not any(ch.isspace() for ch in value)
+
+
+def validate_turso_pair(url: str, token: str) -> str:
+    """'' if the pair is shaped right, else a secret-free reason.
+
+    Shape only: a well-shaped token can still belong to another
+    database (Turso then answers 404 "auth role not found"); the
+    DB layer marks such accounts bad and tries the next one."""
+    if not _looks_like_turso_url(url):
+        return "URL is not libsql://host / turso://host / https://host"
+    if not _looks_like_turso_token(token):
+        return "token is empty or looks like a URL"
+    if url.strip() == token.strip():
+        return "URL and token are identical"
+    return ""
+
+
 def parse_secondary_turso_accounts(
         raw: str | None) -> list[tuple[str, str]]:
-    """Parse SECONDARY_TURSO_ACCOUNTS.
+    """Parse + validate SECONDARY_TURSO_ACCOUNTS.
 
     Format is semicolon-separated alternating URL/token pairs:
     ``turso://host;token;turso://host2;token2``. Whitespace around
-    every part is trimmed. Empty/incomplete trailing pairs are
-    ignored rather than crashing startup on a typo."""
+    every part is trimmed. Empty/incomplete trailing pairs,
+    malformed pairs and duplicate URLs are dropped with a
+    secret-free warning rather than crashing startup on a typo;
+    an obviously swapped token;URL pair is swapped back."""
     parts = [part.strip() for part in str(raw or "").split(";")]
     accounts: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
     for i in range(0, len(parts) - 1, 2):
         url, token = parts[i], parts[i + 1]
-        if url and token:
-            accounts.append((url, token))
+        if not url and not token:
+            continue
+        if _looks_like_turso_url(token) \
+                and _looks_like_turso_token(url) \
+                and not _looks_like_turso_url(url):
+            print(f"SECONDARY_TURSO_ACCOUNTS pair {i // 2 + 1}: "
+                  "token;URL order detected, swapping")
+            url, token = token, url
+        problem = validate_turso_pair(url, token)
+        if problem:
+            print(f"SECONDARY_TURSO_ACCOUNTS pair {i // 2 + 1} "
+                  f"ignored: {problem}")
+            continue
+        if url in seen_urls:
+            print(f"SECONDARY_TURSO_ACCOUNTS pair {i // 2 + 1} "
+                  "ignored: duplicate URL")
+            continue
+        seen_urls.add(url)
+        accounts.append((url, token))
+    if len(parts) % 2 == 1 and parts and parts[-1]:
+        print("SECONDARY_TURSO_ACCOUNTS: trailing unpaired part "
+              "ignored (pairs are URL;token;URL;token)")
     return accounts
 
 
@@ -297,6 +354,38 @@ class Config:
     @property
     def using_turso(self) -> bool:
         return bool(self.turso_url and self.turso_token)
+
+    def turso_env_warnings(self) -> list[str]:
+        """Secret-free config warnings (mismatched/empty pairs)."""
+        warnings = []
+        if bool(self.turso_url) != bool(self.turso_token):
+            warnings.append(
+                "only one of TURSO_DATABASE_URL / TURSO_AUTH_TOKEN "
+                "is set; Turso disabled, local SQLite used")
+        elif self.using_turso:
+            problem = validate_turso_pair(
+                self.turso_url, self.turso_token)
+            if problem:
+                warnings.append(
+                    f"TURSO_DATABASE_URL/TURSO_AUTH_TOKEN pair: "
+                    f"{problem}")
+        secondaries = parse_secondary_turso_accounts(
+            self.secondary_turso_accounts) \
+            if self.turso_rollover else []
+        if self.turso_rollover and self.turso_secondaries_only \
+                and not secondaries:
+            warnings.append(
+                "TURSO_SECONDARIES_ONLY=1 but SECONDARY_TURSO_"
+                "ACCOUNTS has no valid URL;token pairs; falling "
+                "back to the primary account (check .env / Render "
+                "env -- an empty or mismatched pair is the usual "
+                "cause of Turso 404 'auth role not found')")
+        if self.secondary_turso_accounts.strip() \
+                and not self.turso_rollover:
+            warnings.append(
+                "SECONDARY_TURSO_ACCOUNTS is set but "
+                "TURSO_ROLLOVER is not 1; secondaries ignored")
+        return warnings
 
     @property
     def turso_accounts(self) -> list[tuple[str, str]]:
