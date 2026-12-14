@@ -1,102 +1,75 @@
-# Scratch Forum Scraper (SQLite per category)
+# Scratch Forum Index (C++)
 
-No site, no Render, no Turso. Scraper + local UI + Colab notebook.
+Entirely C++ (`src/main.cpp`, single binary). `main.py` is only a startup
+launcher that `exec`s the binary — no logic in Python.
 
-## Storage
+Runs on Render (Docker), scrapes the Scratch forums at up to
+**100 req/s** (`SCRAPE_RPS`), stores **one SQLite file per category**
+(`<category-id>.db`, BBCode preserved), and pushes the DBs to
+**Backblaze B2** every `B2_SYNC_SECONDS` (default 300s), pulling them
+back on startup so a fresh Render instance resumes.
 
-```
-C:/db/counter.txt
-C:/db/<category-id>.db      e.g. C:/db/7.db — 39 files total
-```
+Speed: `-O3 -march=x86-64-v3 -flto`, AVX2 substring scan in the parser,
+thread-local libcurl handles (keepalive, gzip, HTTP/2), 48 workers,
+token-bucket rate limiter, batched SQLite transactions (WAL).
 
-One SQLite DB per category (WAL mode): `posts` table (id, topic_id,
-author, body_text, **body_bbcode**, body_html, created/edited dates,
-position, url, topic title/author, scraped_at), `topics`, `meta`,
-indexes on `(topic_id, position)`, `author`, `created_at`, and an
-FTS5 full-text index over body_text+body_bbcode (`--no-fts` / `FTS=0`
-to skip it for faster flushes). Query example:
+Proxies rotate per request with per-proxy cooldown and retry on a
+different route: Geonix free proxies (auto-fetched, `GEONIX_PROXIES=1`),
+cors.lol (`CORS_LOL_API_KEY`), manual `PROXY_URLS` (comma-separated,
+http/https/socks5). Direct is the fallback; a direct 401/403/429/521
+triggers a global backoff cooldown.
 
-```sql
-SELECT id, author, body_bbcode FROM posts WHERE topic_id = 42 ORDER BY position;
-SELECT p.id FROM posts_fts f JOIN posts p ON p.id = f.rowid
- WHERE posts_fts MATCH 'scratchblocks';
-```
+## APIs
 
-`counter.txt` is the live total (one integer, atomically replaced),
-resumed on start, seeded from the DBs if missing. Resume is by post
-ids already in the DB: complete topics are skipped with no request.
-**Legacy migration:** old `C:/db/<category>/<topic>/<post>.jsonl`
-folders are auto-imported into `<category>.db` on start / `--count` /
-`--migrate` (batched, originals kept, folder marked
-`.migrated-to-sqlite`). You can delete the old folders after checking.
+- `GET /api/posts-count` — plain-text total posts indexed
+- `GET /api/posts-per-second` — plain-text real new posts/s (30s window)
+- `GET /api/posts` — alias of posts-count
+- `GET /health` — JSON: posts, pps, req/s, queue, category/page, phase,
+  proxies, B2 status, uptime
 
-## RAM cache (5GB) + proxies
+## Render env cleanup
 
-Posts accumulate in a **5GB RAM cache** and flush into SQLite (one
-transaction per category) **only at 5GB**, on **Flush cache to disk**,
-or safety flush on Stop/finish. Never periodic — except Colab mode
-(below). Crash before flush loses cached posts; they re-scrape next
-run and counter.txt may overcount until "Count posts in DB" repairs it.
+Delete **all** old env vars (Turso, CounterAPI, JSONPad, site-only,
+cache, admin, scrape lifecycle, etc.). Keep/set only:
 
-Proxies rotate per request with per-proxy health/backoff; direct is
-fallback. `PROXY_URLS=http://host1:port;http://host2:port`, UI box, or
-`--proxies`. Public keyless proxies opt-in only (`PUBLIC_PROXIES=1`).
-**cors.lol needs an API key:** set `CORS_LOL_API_KEY=clol_live_…`
-(env / Docker / Colab secret) or paste it into the UI password field.
-That alone adds `api.cors.lol` to the rotation (other public proxies
-stay off), sent as the `X-API-Key` header per cors.lol docs. The key
-is never echoed in the UI/logs/stats — only "key set" is shown. Never
-commit it. Free tier is ~30 req/min / 1,000 req/day, so it is a
-fallback in the rotation, not a primary route at high req/s.
+| Key | Value |
+|---|---|
+| `SCRAPE_RPS` | `100` |
+| `WORKERS` | `48` |
+| `DB_DIR` | `/tmp/db` |
+| `B2_BUCKET` | `scratch-indexer` |
+| `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` |
+| `B2_REGION` | `us-east-005` |
+| `B2_SYNC_SECONDS` | `300` |
+| `GEONIX_PROXIES` | `1` |
+| `GEONIX_LIMIT` | `100` |
+| `B2_KEY_ID` | *(secret, dashboard only)* |
+| `B2_APPLICATION_KEY` | *(secret, dashboard only)* |
+| `CORS_LOL_API_KEY` | *(secret, optional)* |
 
-**Geonix free proxies (auto-fetch):** tick **Geonix free proxies** in
-the UI, set `GEONIX_PROXIES=1`, or pass `--geonix-proxies`. It parses
-the free.geonix.com HTTP / HTTPS / SOCKS5 listing pages, TCP-health-
-checks candidates, puts up to `GEONIX_LIMIT` (default 100) reachable
-ones into the same health/cooldown rotation (SOCKS5 is native stdlib,
-no pip installs), and refreshes every `GEONIX_REFRESH_SECONDS`
-(default 900). Manual/public/cors.lol proxies stay in rotation
-alongside; unticking removes only the Geonix group. Free proxies are
-run by strangers, die fast, and can see unencrypted traffic — the
-scraper only sends public forum GETs, but never route logged-in or
-private traffic through them.
+`render.yaml` declares the non-secret ones; the three secrets are
+`sync: false` and must be set in the Render dashboard. Keys are never
+hardcoded or committed. In Backblaze, create an application key
+restricted to the `scratch-indexer` bucket (read + write).
 
-## Run (Windows)
+Render service: Docker runtime, health check path `/health`.
+`PORT` is provided by Render automatically.
 
-```powershell
-docker compose up --build        # UI localhost:8010, data C:/db
-py build_scraper.py              # single binary -> dist\scratch-forum-scraper.exe
-py scraper_ui.py                 # UI + autostart
-py scraper.py --rps 10           # headless, 50% CPU, queue 5000
-py scraper.py --migrate          # legacy JSONL -> SQLite, then count
-py scraper.py --count
-```
+## B2 layout
 
-## Colab mode (Google Drive)
+- `<category-id>.db` — one SQLite DB per category (snapshot via the
+  SQLite backup API, so uploads are consistent while scraping)
+- `manifest.json` — total + per-category post counts (startup pull list)
+- `counter.txt` — plain-text total
 
-Open **`Scratch_Forum_Scraper_Colab.ipynb`** in Colab and run the cells:
-mount Drive → clone → count → scrape.
+## Run locally
 
-- DBs + counter live at `/content/drive/MyDrive/scratch-forum-db`
-  (`<category>.db` + `counter.txt`). Mounting Drive at startup **pulls**
-  them; resume is automatic.
-- **Auto flush/upload every 5 minutes**: RAM cache → SQLite on Drive,
-  WAL-checkpointed, counter.txt flushed. A disconnect loses at most
-  ~5 min of cached posts. Cache capped at 1GB RAM in Colab.
-- Manual equivalent: `python3 scraper.py --colab --rps 10`
-  (`COLAB=1` env also works; `--auto-flush-seconds N` overrides).
-- 401/521 = Colab IP blocked: wait, lower `--rps`, or `--proxies ...`.
-  Don't run two sessions on the same Drive folder at once.
-
-## UI
-
-Dark app-like dashboard: total/counter, RAM cache + flush state,
-posts/s + req/s chart, proxy table, category progress, logs/errors;
-Start/Stop, Flush, live req/s / cache / proxies, workers, CPU %,
-queue, mode, categories, DB root.
-
-## Tests
-
-```powershell
-py -m unittest discover -s tests -v
+```sh
+docker build -t scratch-forum-index .
+docker run -p 10000:10000 -e B2_KEY_ID=... -e B2_APPLICATION_KEY=... \
+  scratch-forum-index
+# or native:
+g++ -O3 -march=x86-64-v3 -flto -std=c++17 -o indexer src/main.cpp \
+  -lcurl -lsqlite3 -lssl -lcrypto -lpthread
+PORT=10000 ./indexer
 ```

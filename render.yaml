@@ -1,81 +1,32 @@
 services:
   - type: web
     name: scratch-forum-index
-    runtime: python
+    runtime: docker
     plan: free
-    buildCommand: "cd frontend && npm install && npm run build && cd .. && python3 cpp/build.py"
-    startCommand: python3 app.py
     healthCheckPath: /health
     envVars:
-      - key: TURSO_DATABASE_URL
-        sync: false        # set in Render dashboard
-      - key: TURSO_AUTH_TOKEN
-        sync: false        # set in Render dashboard (secret)
-      - key: TURSO_ROLLOVER
-        value: "1"         # 1 = roll over to secondary Turso accounts on quota/limit errors
-      - key: SECONDARY_TURSO_ACCOUNTS
-        sync: false        # turso://host;token;turso://host2;token2 (secret, only used when TURSO_ROLLOVER=1)
-      - key: SCRAPE_ON_START
-        value: "0"
-      - key: SCRAPE_INTERVAL_MINUTES
-        value: "30"
-      - key: SCRAPE_MODE
-        value: "off"  # SITE-ONLY on Render; local binary scrapes
-      - key: SCRAPE_LIFECYCLE
-        value: "0"
-      - key: SITE_ONLY
-        value: "1"
-      - key: REINDEX_INTERVAL_MINUTES
-        value: "30"
       - key: SCRAPE_RPS
-        value: "50"  # default 50 req/s total, admin cap 100 (old persisted admin rps ignored: version bump)
-      - key: SCRAPE_WORKERS
-        value: "32"  # mostly network-waiting threads feeding 50 req/s
-      - key: SCRAPE_CPU_FRACTION
-        value: "0.7"  # scraper capped 70% CPU, reserve for web/priority endpoints (SCRAPE_PROCESSES=1 keeps single-process)
-      - key: SCRAPE_CPU_FRACTION_AFTER_BACKFILL
-        value: "0.3"  # reindex/latest capped 30% CPU
-      - key: SCRAPE_PROCESSES
-        value: "1"
-      - key: WRITE_CONCURRENCY
-        value: "12"  # parallel pipelines across all secondaries
-      - key: WRITE_BATCH_ROWS
         value: "100"
-      - key: WRITE_PIPELINE_MAX_BYTES
-        value: "524288"  # 512KiB pipelines (also 100 stmts/12000 args); failures split+retry on async flush thread
-      - key: WRITE_PIPELINE_TIMEOUT_SECONDS
-        value: "15"
-      - key: DB_FLUSH_SECONDS
-        value: "60"  # async flush to Turso every 60 seconds (2000-row slices); fetchers never wait
-      - key: DB_FLUSH_SLICE_ROWS
-        value: "2000"
-      - key: DB_BUFFER_MAX_BYTES
-        value: "100000000"  # only early-flush trigger: 100MB buffer cap, no row cap
-      - key: SCRAPE_QUEUE_SIZE
-        value: "256"  # RAM bound only; backpressure is 100MB buffer byte cap, not queue-full
-      - key: SCRAPE_HTTP_CONNECTIONS
-        value: "128"  # bounded keepalive pool, TLS reuse
-      - key: SCRAPE_PREFETCH_PAGES
-        value: "512"  # explicit prefetch window ahead of consumer
-      - key: ADMIN_PASSWORD
-        sync: false        # set in Render dashboard (secret, never commit)
-      - key: POSTS_COUNT_REFRESH_SECONDS
-        value: "0"  # NO periodic COUNT(*) (burns Turso row reads); incremental counter only, admin manual recount
-      - key: POSTS_COUNT_BASELINE
-        value: "0"  # seed only; restored Turso scrape_state counter (same epoch) wins over baseline, redeploy keeps total
-      - key: POSTS_COUNTER_EPOCH
-        value: "2026-12-14-reset"
-      - key: TURSO_SECONDARIES_ONLY
-        value: "1"  # never primary; rollover cycles secondaries
-      - key: TURSO_PARALLEL_SECONDARIES
-        value: "1"  # split flush slices across all secondaries at once (hash by post id, merged search)
-      - key: JSONPAD_TOKEN
-        sync: false  # api.jsonpad.io x-api-token (secret; set in dashboard)
-      - key: JSONPAD_LIST
-        value: "b3ddd329-c492-4f56-8fa7-ee58bb30f820"
-      - key: JSONPAD_ITEM
-        value: "4c528d19-5698-4dd4-b4ff-5a04c0727d0c"
-      - key: JSONPAD_SYNC_SECONDS
-        value: "30"  # site pulls counter JSON every 30s (read-only) (720/day, mind plan limits); Turso authoritative
-      - key: CACHE_MB
-        value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)
+      - key: WORKERS
+        value: "48"
+      - key: DB_DIR
+        value: /tmp/db
+      - key: B2_BUCKET
+        value: scratch-indexer
+      - key: B2_ENDPOINT
+        value: https://s3.us-east-005.backblazeb2.com
+      - key: B2_REGION
+        value: us-east-005
+      - key: B2_SYNC_SECONDS
+        value: "300"
+      - key: GEONIX_PROXIES
+        value: "1"
+      - key: GEONIX_LIMIT
+        value: "100"
+      # Secrets: set in Render dashboard only, never in the repo.
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APPLICATION_KEY
+        sync: false
+      - key: CORS_LOL_API_KEY
+        sync: false

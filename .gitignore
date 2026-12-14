@@ -1,7 +1,8 @@
-__pycache__/
-*.pyc
+indexer
+*.db
+*.db-wal
+*.db-shm
+*.db.upload
 db/
-dist/
-build/
-*.spec
 .env
+__pycache__/

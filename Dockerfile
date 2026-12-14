@@ -1,7 +1,20 @@
-FROM python:3.12-slim
+FROM debian:bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      g++ libcurl4-openssl-dev libsqlite3-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY src/main.cpp .
+# x86-64-v3 = AVX2/FMA/BMI2 (Render x86_64); LTO + O3 for the hot parser.
+RUN g++ -O3 -march=x86-64-v3 -flto -std=c++17 -Wall -Wextra \
+      -o indexer main.cpp -lcurl -lsqlite3 -lssl -lcrypto -lpthread \
+    && strip indexer
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libcurl4 libsqlite3-0 libssl3 python3-minimal ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY scraper.py scraper_ui.py ./
-ENV DB_ROOT=/db UI_HOST=0.0.0.0 UI_PORT=8010 SCRAPE_RPS=10 SCRAPE_WORKERS=0 SCRAPE_CPU_FRACTION=0.5 SCRAPE_QUEUE_SIZE=5000 CACHE_MB=5120 CACHE_FLUSH_MB=5120
-VOLUME ["/db"]
-EXPOSE 8010
-CMD ["python", "scraper_ui.py"]
+COPY --from=build /build/indexer /app/indexer
+COPY main.py /app/main.py
+ENV DB_DIR=/tmp/db SCRAPE_RPS=100 WORKERS=48
+CMD ["python3", "main.py"]

@@ -1,5 +1,7 @@
-__pycache__
-db
-dist
-build
 .git
+*.db
+*.db-wal
+*.db-shm
+db/
+.env
+indexer
