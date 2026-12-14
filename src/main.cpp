@@ -191,7 +191,7 @@ struct Config {
     // cannot silently re-enable proxy routes.
     bool geonix = envl("PROXIES", 0) != 0;
     long geonix_limit = envl("GEONIX_LIMIT", 200);
-    long hedge_ms = envl("HEDGE_MS", 4000);  // hedge slow fetches
+    long hedge_ms = envl("HEDGE_MS", 2000);  // hedge slow fetches
     // Cloudflare WARP (unauthenticated wgcf registration) via userspace
     // wireproxy SOCKS5; direct is the fallback route.
     bool warp = envl("WARP", 1) != 0;
@@ -219,6 +219,13 @@ struct Stats {
     }
     std::string get_warp_ip() {
         std::lock_guard<std::mutex> lk(warp_mu); return warp_ip;
+    }
+    std::string warp_error;
+    void set_warp_error(const std::string& e) {
+        std::lock_guard<std::mutex> lk(warp_mu); warp_error = e;
+    }
+    std::string get_warp_error() {
+        std::lock_guard<std::mutex> lk(warp_mu); return warp_error;
     }
     std::string phase = "starting";
     std::mutex phase_mu;
@@ -264,13 +271,13 @@ struct Stats {
 struct Limiter {
     std::mutex mu;
     double tokens = 4;
-    double cur = 10;
+    double cur = 35;
     Clock::time_point last = Clock::now();
     double rate() { std::lock_guard<std::mutex> lk(mu); return cur; }
     void feedback(bool good, bool bad) {
         std::lock_guard<std::mutex> lk(mu);
-        if (good) cur = std::min<double>(CFG.rps, cur + 0.2);
-        else if (bad) cur = std::max(3.0, cur * 0.93);
+        if (good) cur = std::min<double>(CFG.rps, cur + 0.5);
+        else if (bad) cur = std::max(15.0, cur * 0.98);
     }
     void wait() {
         for (;;) {
@@ -567,9 +574,9 @@ static Response fetch_route(const std::string& url,
     // proxies still fail fast.
     curl_easy_setopt(c, CURLOPT_TIMEOUT,
                      timeout_s ? timeout_s
-                               : (via_warp ? 12L : !via_proxy ? 20L : 7L));
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 512L);
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 10L);
+                               : (via_warp ? 10L : !via_proxy ? 15L : 7L));
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 1024L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 6L);
     if (proxy_url.rfind("https://", 0) == 0) {
         // TLS to the proxy itself: its cert is meaningless (free proxy),
         // the CONNECT tunnel to Scratch is still end-to-end verified.
@@ -635,7 +642,7 @@ static Response fetch(const std::string& url, int retries = 2) {
     for (int attempt = 0; attempt < retries; ++attempt) {
         if (attempt > 0)  // retry spacing, not an instant re-blast
             std::this_thread::sleep_for(std::chrono::milliseconds(
-                800 * attempt +
+                300 * attempt +
                 int(std::hash<std::thread::id>{}(
                         std::this_thread::get_id()) % 700)));
         auto shared = std::make_shared<Shared>();
@@ -646,7 +653,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             std::thread([shared, url, route] {
                 // Cap concurrent fetches: detached hedge/retry threads
                 // otherwise pile past the worker count and thrash TLS.
-                while (g_inflight.load() >= 14)
+                while (g_inflight.load() >= 48)
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(50));
                 g_inflight++;
@@ -824,35 +831,15 @@ static bool warp_start() {
     std::string wgcf = warp_bin("WGCF_BIN", "wgcf");
     std::string wireproxy = warp_bin("WIREPROXY_BIN", "wireproxy");
     int rc = run_cmd({wgcf, "register", "--accept-tos"}, dir, 60);
-    if (rc != 0) { LOG("warp: wgcf register failed rc=%d", rc); return false; }
+    if (rc != 0) { LOG("warp: wgcf register failed rc=%d", rc); STATS.set_warp_error("register rc=" + std::to_string(rc)); return false; }
     rc = run_cmd({wgcf, "generate", "--keepalive=25"}, dir, 30);
-    if (rc != 0) { LOG("warp: wgcf generate failed rc=%d", rc); return false; }
+    if (rc != 0) { LOG("warp: wgcf generate failed rc=%d", rc); STATS.set_warp_error("generate rc=" + std::to_string(rc)); return false; }
     std::ifstream in(fs::path(dir) / "wgcf-profile.conf");
     std::string profile((std::istreambuf_iterator<char>(in)),
                         std::istreambuf_iterator<char>());
     if (profile.find("[Peer]") == std::string::npos) {
-        LOG("warp: generated profile invalid");
+        LOG("warp: generated profile invalid"); STATS.set_warp_error("profile invalid");
         return false;
-    }
-    // IPv4-only tunnel: the v6 egress was slow/throttled to Scratch.
-    {
-        std::string out;
-        size_t i = 0;
-        while (i < profile.size()) {
-            size_t eol = profile.find('\n', i);
-            if (eol == std::string::npos) eol = profile.size();
-            std::string line = profile.substr(i, eol - i);
-            bool v6_addr = line.rfind("Address", 0) == 0 &&
-                           line.find(':') != std::string::npos &&
-                           line.find("::") != std::string::npos;
-            if (!v6_addr) {
-                size_t v6 = line.find(", ::/0");
-                if (v6 != std::string::npos) line.erase(v6);
-                out += line + "\n";
-            }
-            i = eol + 1;
-        }
-        profile = out;
     }
     // Rotate the WireGuard endpoint port across reconnects: some
     // networks block UDP 2408 but pass 500/4500/8443 etc.
@@ -892,7 +879,7 @@ static bool warp_start() {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         int st = 0;
         if (waitpid(g_warp_pid, &st, WNOHANG) == g_warp_pid) {
-            LOG("warp: wireproxy exited early");
+            LOG("warp: wireproxy exited early"); STATS.set_warp_error("wireproxy exited");
             g_warp_pid = -1;
             return false;
         }
@@ -900,13 +887,14 @@ static bool warp_start() {
             STATS.warp_up = true;
             STATS.warp_fail_streak = 0;
             PROXIES.set_warp_up(true);
+            STATS.set_warp_error("");
             LOG("warp: up, egress %s (rotation %lld)",
                 STATS.get_warp_ip().c_str(),
                 STATS.warp_rotations.load());
             return true;
         }
     }
-    LOG("warp: tunnel did not verify (warp=on) in 30s");
+    LOG("warp: tunnel did not verify (warp=on) in 30s"); STATS.set_warp_error("trace not warp=on");
     warp_stop();
     return false;
 }
@@ -2096,7 +2084,7 @@ static std::string health_json() {
         "\"pending_topics\":%lld,\"rps_effective\":%.2f,"
         "\"warp\":%s,\"warp_ip\":\"%s\",\"warp_rotations\":%lld,"
         "\"warp_fail_streak\":%lld,\"warp_ok\":%lld,"
-        "\"warp_fail\":%lld}",
+        "\"warp_fail\":%lld,\"warp_error\":\"%s\"}",
         STATS.total.load(), STATS.rate(true), STATS.rate(false),
         STATS.requests.load(), STATS.errors.load(),
         STATS.topics_done.load(), STATS.queue_depth.load(),
@@ -2112,7 +2100,7 @@ static std::string health_json() {
         LIMITER.rate(), STATS.warp_up.load() ? "true" : "false",
         STATS.get_warp_ip().c_str(), STATS.warp_rotations.load(),
         STATS.warp_fail_streak.load(), STATS.warp_ok.load(),
-        STATS.warp_fail.load());
+        STATS.warp_fail.load(), STATS.get_warp_error().c_str());
     return buf;
 }
 static void handle_client(int fd) {
@@ -2224,7 +2212,7 @@ static bool producer_cat(int cat, bool backfill) {
     }
     int last_page = backfill ? INT_MAX : 5;
     for (int page = start_page; page <= last_page; ++page) {
-        while (QUEUE.size() > 12000)
+        while (QUEUE.size() > 600)
             std::this_thread::sleep_for(std::chrono::seconds(2));
         STATS.category = cat;
         STATS.page = page;
@@ -2232,7 +2220,7 @@ static bool producer_cat(int cat, bool backfill) {
                           std::to_string(cat) + "/?page=" +
                           std::to_string(page);
         Response r;
-        for (int attempt = 0; attempt < 4; ++attempt) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
             r = fetch(url);
             if (r.status == 200) break;
             std::this_thread::sleep_for(
@@ -2334,7 +2322,7 @@ static void producer_loop() {
     // them. Each thread stays in backfill for its categories until
     // enumeration is complete and no pending topics remain; only
     // then does it reindex. Failed categories retry in backfill.
-    const int P = 4;
+    const int P = 6;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
@@ -2452,7 +2440,7 @@ int main() {
     }
     // Cap workers: 96 threads + hedge threads on Render free
     // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 12);
+    int workers = std::min(CFG.workers, 32);
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
