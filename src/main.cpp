@@ -747,7 +747,7 @@ static bool geonix_refresh() {
         for (size_t i = 0; i < per_src.size(); ++i) {
             th.emplace_back([&, i] {
                 const Src& src = srcs[i];
-                Response r = fetch_route(src.url, "", "", "", nullptr, 20);
+                Response r = fetch_route(src.url, "", "", "", nullptr, 10);
                 if (r.status != 200) {
                     LOG("proxy source %s -> %ld curl(%ld): %s", src.name,
                         r.status, r.curl_code, r.error.c_str());
@@ -776,6 +776,21 @@ static bool geonix_refresh() {
     if (cand.empty()) {
         LOG("free proxies: no candidates, keeping previous rotation");
         return PROXIES.size() > 1;
+    }
+    // Seed rotation immediately with unchecked best-first candidates
+    // when the pool is (near-)empty: health-checking takes ~1-2 min
+    // and direct-only in that window is pps=0 (Render IP timed out
+    // 745/769). Checked results replace this seed below.
+    if (PROXIES.size() < 20) {
+        std::vector<std::pair<double, std::string>> seed;
+        for (auto& c : cand) {
+            if ((long)seed.size() >= std::min<long>(CFG.geonix_limit, 200))
+                break;
+            seed.push_back({4.0, c});
+        }
+        PROXIES.replace_kind("geonix", seed);
+        LOG("free proxies: seeded %zu unchecked candidates, "
+            "health-checking %zu", seed.size(), cand.size());
     }
     // Health-check against Scratch: keep 200s, fastest first. 12s
     // timeout: the old 5s/2s-connect check passed 0/700 on Render
