@@ -1192,6 +1192,14 @@ class Database:
                 self._turso_switch_reason = reason
                 self._turso_switched_at = switched_at
                 self._turso_last_switch_error = ""
+                # Carry the per-category counter/total over to the
+                # new account untouched (no COUNT reads); scraping
+                # and flushing continue there incrementally.
+                with self._posts_count_lock:
+                    for entry in self._posts_count_per_account:
+                        entry["active"] = (
+                            entry.get("account") == index + 1)
+                self._persist_posts_count_state()
                 self._fts_available = None
                 self._fts_error = ""
                 self._persist_turso_rollover_state()
