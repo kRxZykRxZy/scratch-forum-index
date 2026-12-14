@@ -49,15 +49,15 @@ canvas{width:100%;height:110px;display:block}
 <button class="danger" id="stop">Stop</button>
 </header><main>
 <div class="card warn"><b>RAM cache first, disk on flush.</b> Posts are
-held in a <b>5GB RAM cache</b> and written one file per post
-(<code id="layout"></code>) ONLY when the cache hits 5GB, you press
+held in a <b>5GB RAM cache</b> and flushed into SQLite
+(<code id="layout"></code>, one DB per category) ONLY when the cache hits 5GB, you press
 <b>Flush cache to disk</b> (safety flush on Stop/finish) — then it empties and
 scraping continues. A crash before a flush loses cached posts (re-scraped
 next run). Live total is in <code>counter.txt</code> in the DB root.
-Millions of files will be slow to list/back up/scan — SSD, exclude from
-antivirus real-time scans.</div>
+39 category DBs with topic/author/date indexes + FTS5 search.
+Legacy JSONL folders auto-migrate into SQLite on start.</div>
 <section class="grid" id="stats"></section>
-<section class="card"><h2>Posts / second (new files) &amp; requests / second</h2>
+<section class="card"><h2>Posts / second (new posts) &amp; requests / second</h2>
 <canvas id="chart" width="1000" height="220"></canvas>
 <div class="sub"><span style="color:#34d399">— posts/s</span>
 <span style="color:#60a5fa">— req/s</span></div></section>
@@ -77,7 +77,7 @@ antivirus real-time scans.</div>
 placeholder="http://host:port"></textarea></label>
 <label>Public proxies<input id="public_proxies" type="checkbox"></label>
 <button id="apply">Apply</button>
-<button class="ghost" id="count">Count files on disk (slow)</button>
+<button class="ghost" id="count">Count posts in DB + migrate legacy</button>
 </div><div class="sub">Req/s, cache size, flush threshold and proxies apply
 instantly (rotation with per-proxy cooldown; direct is fallback when all
 proxies cool down). Workers / DB root / mode / categories apply on next
@@ -129,7 +129,7 @@ $('dot').className='dot'+(s.running?' on':'');
 $('phase').textContent=s.phase+(s.current_category?
 ` · category ${s.current_category}`:'')+(s.current_topic?
 ` · topic ${s.current_topic}`:'');
-$('layout').textContent=s.config.db_root+'/<category>/<topic>/<post>.jsonl';
+$('layout').textContent=s.config.db_root+'/<category>.db';
 if(!filled){filled=true;$('rps').value=s.config.rps;
 $('workers').value=s.config.workers;$('cpu').value=Math.round(s.config.cpu_fraction*100);$('queue').value=s.config.queue_size;$('mode').value=s.config.mode;
 $('categories').value=(s.config.categories||[]).join(',');
@@ -138,7 +138,7 @@ $('cache_mb').value=s.config.cache_mb;$('cache_flush_mb').value=s.config.cache_f
 $('public_proxies').checked=!!s.config.public_proxies}
 hist.push([s.posts_per_second,s.measured_rps]);if(hist.length>120)hist.shift();
 draw();
-const disk=s.disk_count?fmt(s.disk_count.posts)+' files on disk':'not counted';
+const disk=s.disk_count?fmt(s.disk_count.posts)+' posts in SQLite':'not counted';
 $('stats').innerHTML=[
 card('Total posts',fmt(s.counter_total),s.counter_path+' · live counter'),
 card('Posts cached',fmt(s.posts_written),'this run · '+disk),
@@ -151,13 +151,13 @@ s.cache_flush_count+' flushes'+(s.last_flush_at?' · last '+s.last_flush_at+
 s.last_flush_seconds+'s)':'')+(s.cache_flush_errors?' · '+s.cache_flush_errors+' errors kept in cache':'')),
 card('Posts / second',s.posts_per_second,'new posts into cache'),
 card('Requests / second',s.measured_rps,fmt(s.requests)+' total'),
-card('Skipped existing',fmt(s.posts_skipped_existing),'resume by files'),
+card('Skipped existing',fmt(s.posts_skipped_existing),'resume by DB post ids'),
 card('Topics done',fmt(s.topics_done),fmt(s.topics_seen)+' seen · '+
 fmt(s.topics_skipped_complete)+' already complete'),
 card('Categories',fmt(s.categories_done)+' / '+fmt(s.categories_total),''),
 card('Errors',fmt(s.request_errors),(s.blocked_for_seconds?('blocked '+s.blocked_for_seconds+'s · streak '+s.block_streak+' · '):'')+(s.last_error||'')),
 card('Queue',fmt(s.queue_depth),'max '+fmt(s.config.queue_size)+' · '+s.config.effective_workers+' workers · '+Math.round(s.config.cpu_fraction*100)+'% CPU'),
-card('DB root',s.config.db_root,'<category>/<topic>/<post>.jsonl')
+card('DB root',s.config.db_root,'<category>.db · SQLite per category')
 ].join('');
 $('cachebar').style.width=Math.min(100,s.cache_percent)+'%';
 $('cachetext').textContent=s.cache_mb+' MB cached + '+s.cache_flushing_mb+

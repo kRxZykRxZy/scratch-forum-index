@@ -1,7 +1,7 @@
 import json, sys, tempfile, threading, unittest, urllib.request
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scraper import (Config, FileStore, Scraper, parse_categories,
+from scraper import (Config, FileStore, SqliteStore, Scraper, parse_categories,
                      parse_posts, parse_topic_list)
 from scraper_ui import make_handler
 from http.server import ThreadingHTTPServer
@@ -37,16 +37,18 @@ class StoreTests(unittest.TestCase):
     def test_layout_resume_no_overwrite(self):
         with tempfile.TemporaryDirectory() as d:
             s = FileStore(d)
-            post = {"id": 100, "topic_id": 42, "category_id": 7, "body_text": "x"}
+            post = {"id": 100, "topic_id": 42, "category_id": 7,
+                    "body_text": "x", "body_bbcode": "[b]x[/b]",
+                    "author": "alice"}
             self.assertTrue(s.write_post(post))
-            path = Path(d) / "7" / "42" / "100.jsonl"
-            self.assertTrue(path.exists())
-            self.assertEqual(json.loads(path.read_text())["body_text"], "x")
+            self.assertTrue((Path(d) / "7.db").exists())
+            self.assertEqual(s.get_post(7, 100)["body_bbcode"], "[b]x[/b]")
             self.assertFalse(s.write_post({**post, "body_text": "changed"}))
-            self.assertEqual(json.loads(path.read_text())["body_text"], "x")
+            self.assertEqual(s.get_post(7, 100)["body_text"], "x")
             self.assertEqual(s.existing_ids(7, 42), {100})
-            self.assertEqual(s.count_all(),
-                             {"posts": 1, "topics": 1, "categories": 1})
+            c = s.count_all()
+            self.assertEqual((c["posts"], c["topics"], c["categories"]), (1, 1, 1))
+            self.assertEqual([x["id"] for x in s.search(7, "x")], [100])
     def test_counter_live_resume_and_seed(self):
         with tempfile.TemporaryDirectory() as d:
             s = FileStore(d)
@@ -64,7 +66,7 @@ class StoreTests(unittest.TestCase):
             self.assertTrue(s2.write_post({**post, "id": 101}))
             s2.flush_counter()
             self.assertEqual((Path(d)/"counter.txt").read_text().strip(), "2")
-            # Missing counter: seeded once from files on disk, then bumped.
+            # Missing counter: seeded once from DBs, then bumped.
             (Path(d)/"counter.txt").unlink()
             s3 = FileStore(d)
             self.assertTrue(s3.write_post({**post, "id": 102}))
@@ -85,10 +87,10 @@ class RunTests(unittest.TestCase):
             s = Scraper(cfg, fetcher=fake_fetch)
             s.start(); s._thread.join(10)
             self.assertEqual(s.stats["posts_written"], 2)
-            self.assertTrue((Path(d)/"7"/"42"/"101.jsonl").exists())
+            self.assertTrue((Path(d)/"7.db").exists())
             self.assertEqual((Path(d)/"counter.txt").read_text().strip(), "2")
             self.assertEqual(s.snapshot()["counter_total"], 2)
-            # Second run: topic folder has replies+1 files -> no topic fetch.
+            # Second run: DB has replies+1 posts -> no topic fetch.
             calls = []
             def fetch2(url):
                 calls.append(url); return fake_fetch(url)
@@ -204,12 +206,12 @@ class RamCacheTests(unittest.TestCase):
             self.assertTrue(cache.add(self._post(101)))
             self.assertFalse(cache.add(self._post(100)))   # dup in cache
             # Nothing on disk yet, but counter.txt is live.
-            self.assertFalse((Path(d)/"7"/"42"/"100.jsonl").exists())
+            self.assertFalse((Path(d)/"7.db").exists())
             store.flush_counter()
             self.assertEqual((Path(d)/"counter.txt").read_text().strip(), "2")
             self.assertEqual(cache.topic_ids(7, 42), {100, 101})
             self.assertTrue(cache.flush_sync("manual"))
-            self.assertTrue((Path(d)/"7"/"42"/"100.jsonl").exists())
+            self.assertTrue((Path(d)/"7.db").exists())
             self.assertEqual(cache.stats()["cache_posts"], 0)   # emptied
             self.assertEqual(cache.stats()["posts_flushed"], 2)
             store.flush_counter()
@@ -246,15 +248,15 @@ class RamCacheTests(unittest.TestCase):
             store = FileStore(d); store.ensure_counter()
             cache = RamCache(store, cap_bytes=10**9, flush_bytes=10**9)
             cache.add(self._post(100))
-            orig = store.write_line
-            store.write_line = lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+            orig = store.write_posts
+            store.write_posts = lambda *a: (_ for _ in ()).throw(OSError("disk full"))
             cache.flush_sync("manual")
             self.assertEqual(cache.stats()["cache_posts"], 1)  # not lost
             self.assertEqual(cache.stats()["cache_flush_errors"], 1)
-            store.write_line = orig
+            store.write_posts = orig
             cache.flush_sync("manual")
             self.assertEqual(cache.stats()["cache_posts"], 0)
-            self.assertTrue((Path(d)/"7"/"42"/"100.jsonl").exists())
+            self.assertTrue((Path(d)/"7.db").exists())
     def test_defaults_5gb_never_flush_below(self):
         c = Config()
         self.assertEqual((c.cache_mb, c.cache_flush_mb), (5120.0, 5120.0))
@@ -336,7 +338,7 @@ class ProxyTests(unittest.TestCase):
                 api = json.loads(urllib.request.urlopen(base + "/api").read())
                 self.assertEqual(api["cache_posts"], 1)
                 self.assertEqual(api["cache_cap_mb"], 5120)
-                self.assertFalse((Path(d)/"7"/"42"/"100.jsonl").exists())
+                self.assertFalse((Path(d)/"7.db").exists())
                 req = urllib.request.Request(
                     base + "/api/control",
                     data=json.dumps({"action": "flush"}).encode(),
@@ -344,9 +346,54 @@ class ProxyTests(unittest.TestCase):
                 self.assertTrue(json.loads(
                     urllib.request.urlopen(req).read())["ok"])
                 s.cache.flush_sync("manual")
-                self.assertTrue((Path(d)/"7"/"42"/"100.jsonl").exists())
+                self.assertTrue((Path(d)/"7.db").exists())
                 health = json.loads(
                     urllib.request.urlopen(base + "/health").read())
                 self.assertEqual(health["posts_flushed"], 1)
             finally:
                 server.shutdown()
+
+
+class SqliteColabTests(unittest.TestCase):
+    def test_legacy_jsonl_migration_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            legacy = Path(d) / "7" / "42"; legacy.mkdir(parents=True)
+            (legacy / "100.jsonl").write_text(json.dumps(
+                {"id": 100, "topic_id": 42, "category_id": 7,
+                 "body_text": "old", "body_bbcode": "[i]old[/i]"}) + "\n")
+            s = SqliteStore(d)
+            self.assertEqual(s.existing_ids(7, 42), {100})  # pre-migration
+            self.assertEqual(s.migrate_legacy(), 1)
+            self.assertTrue((Path(d) / "7.db").exists())
+            self.assertEqual(s.get_post(7, 100)["body_bbcode"], "[i]old[/i]")
+            self.assertTrue((legacy.parent / ".migrated-to-sqlite").exists())
+            self.assertEqual(s.migrate_legacy(), 0)          # marked, skip
+            self.assertEqual(s.count_all()["posts"], 1)
+    def test_batch_flush_topics_and_indexes(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = SqliteStore(d)
+            posts = [{"id": i, "topic_id": 42, "category_id": 7,
+                      "author": "alice", "body_text": f"hello {i}",
+                      "body_bbcode": f"hello {i}", "position": i,
+                      "topic_title": "Hi", "topic_author": "alice"}
+                     for i in range(100, 130)]
+            self.assertEqual(s.write_posts(7, posts), (30, 0))
+            self.assertEqual(s.write_posts(7, posts), (0, 30))
+            import sqlite3
+            conn = sqlite3.connect(str(Path(d) / "7.db"))
+            idx = {r[1] for r in conn.execute("PRAGMA index_list(posts)")}
+            self.assertTrue({"idx_posts_topic", "idx_posts_author",
+                             "idx_posts_created"} <= idx)
+            self.assertEqual(conn.execute(
+                "SELECT title FROM topics WHERE id=42").fetchone()[0], "Hi")
+            self.assertEqual(len(s.search(7, "hello")), 30)
+    def test_colab_config(self):
+        import os
+        from unittest import mock
+        from scraper import COLAB_DRIVE_ROOT
+        with mock.patch.dict(os.environ, {"COLAB": "1"}):
+            c = Config.from_env()
+        self.assertTrue(c.colab)
+        self.assertEqual(c.db_root, COLAB_DRIVE_ROOT)
+        self.assertEqual(c.auto_flush_seconds, 300.0)
+        self.assertEqual(c.cache_mb, 1024.0)

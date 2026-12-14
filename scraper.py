@@ -1,27 +1,22 @@
-"""Scratch forum scraper: filesystem only, no database.
+"""Scratch forum scraper: SQLite, one database per category.
 
-Layout (exactly):
-    <db-root>/<category-id>/<topic-id>/<post-id>.jsonl
+Layout:
+    <db-root>/<category-id>.db    e.g. C:/db/7.db  (39 files total)
     <db-root>/counter.txt          live total posts indexed
 
-Default db-root is C:/db on Windows, ./db elsewhere. Each .jsonl file
-contains one JSON object on one line. Resume is by existing files: a
-topic whose folder already holds replies+1 post files is skipped
-without any network request; individual existing post files are never
-rewritten in backfill mode.
+Each category DB has posts (id, topic_id, author, body_text,
+body_bbcode, body_html, dates, position, url, topic title/author),
+topics and meta tables, indexes on topic/author/date, and an FTS5
+full-text index over body_text+body_bbcode (when SQLite supports it).
+WAL mode. Resume is by post ids already in the DB (plus any legacy
+<category>/<topic>/<post>.jsonl files, which are auto-migrated into
+SQLite on start/count and then marked migrated, never deleted).
 
-Posts are NOT written straight to disk. They accumulate in a RAM cache
-(5GB total by default) and are flushed to the files above ONLY
-when the cache reaches 5GB or the UI "Flush cache" button is
-pressed (plus a safety flush on stop/finish so RAM posts are not
-lost when the process exits). Never flushed periodically. counter.txt is incremented live as posts enter the
-cache. Trade-off: a crash/power loss before a flush loses the cached
-posts (they are re-scraped next run; counter.txt may then overcount
-until "Count files on disk" repairs it).
-
-Fetching rotates through configured proxies (PROXY_URLS / UI) with
-per-proxy health and backoff; direct is the fallback when every proxy
-is cooling down. Keyless public proxies are opt-in (PUBLIC_PROXIES=1).
+Posts accumulate in a RAM cache (5GB default) and flush into SQLite
+in one transaction per category ONLY at 5GB, on the UI Flush button,
+or safety flush on stop/finish. counter.txt increments live on cache
+entry. Crash before flush loses cached posts; they re-scrape next run.
+Proxies rotate with per-proxy health/backoff; direct is fallback.
 """
 from __future__ import annotations
 
@@ -29,6 +24,7 @@ import argparse
 import gzip
 import http.client
 import socket
+import sqlite3
 import ssl
 import html as html_lib
 import json
@@ -54,10 +50,20 @@ VOID = {"br", "img", "hr", "meta", "link", "input", "area", "base",
         "col", "embed", "source", "track", "wbr"}
 
 
+COLAB_DRIVE_ROOT = "/content/drive/MyDrive/scratch-forum-db"
+
+
+def in_colab() -> bool:
+    return bool(os.environ.get("COLAB_RELEASE_TAG")
+                or os.path.isdir("/content/drive"))
+
+
 def default_db_root() -> str:
     env = os.environ.get("DB_ROOT") or os.environ.get("SCRAPER_DB_ROOT")
     if env:
         return env
+    if in_colab():
+        return COLAB_DRIVE_ROOT
     return "C:/db" if os.name == "nt" else "db"
 
 
@@ -467,26 +473,114 @@ def parse_posts(html, topic_id, category_id=0, page=1, per_page=20):
 
 
 # ------------------------------------------------------------------- store
-class FileStore:
-    """One file per post: <root>/<category>/<topic>/<post>.jsonl
+POST_COLUMNS = ("id", "topic_id", "category_id", "author", "body_text",
+                "body_bbcode", "body_html", "created_at", "edited_at",
+                "position", "url", "topic_title", "topic_author",
+                "scraped_at")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS topics(
+  id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL,
+  title TEXT DEFAULT '', author TEXT DEFAULT '',
+  replies INTEGER DEFAULT 0, views INTEGER DEFAULT 0,
+  updated_at TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS posts(
+  id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL,
+  category_id INTEGER NOT NULL, author TEXT DEFAULT '',
+  body_text TEXT DEFAULT '', body_bbcode TEXT DEFAULT '',
+  body_html TEXT DEFAULT '', created_at TEXT DEFAULT '',
+  edited_at TEXT DEFAULT '', position INTEGER DEFAULT 0,
+  url TEXT DEFAULT '', topic_title TEXT DEFAULT '',
+  topic_author TEXT DEFAULT '', scraped_at TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_posts_topic ON posts(topic_id, position);
+CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author);
+CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at);
+CREATE INDEX IF NOT EXISTS idx_topics_author ON topics(author);
+"""
+FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(
+  body_text, body_bbcode, content='posts', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS posts_fts_ai AFTER INSERT ON posts BEGIN
+  INSERT INTO posts_fts(rowid, body_text, body_bbcode)
+  VALUES (new.id, new.body_text, new.body_bbcode); END;
+"""
 
-    Plus <root>/counter.txt: live total posts indexed, one integer.
-    Resumed from on start (never recounted unless the file is missing
-    or unreadable, when it is seeded once from the files on disk).
+
+class SqliteStore:
+    """One SQLite DB per category: <root>/<category-id>.db
+
+    Plus <root>/counter.txt: live total, resumed on start, seeded once
+    from the DBs (after legacy JSONL migration) if missing.
+    Legacy <root>/<category>/<topic>/<post>.jsonl files are migrated
+    in (INSERT OR IGNORE, batched) and the category folder marked
+    .migrated-to-sqlite; originals are left untouched.
     """
 
-    COUNTER_FLUSH_SECONDS = 0.1   # file lags memory by at most this
+    COUNTER_FLUSH_SECONDS = 0.1
 
-    def __init__(self, root, fsync=False):
+    def __init__(self, root, fsync=False, fts=True):
         self.root = Path(root)
         self.fsync = fsync
-        self._dirs = set()
-        self._lock = threading.Lock()
-        self._counter = None            # None = not loaded yet
+        self.fts = fts
+        self._conns = {}
+        self._locks = {}
+        self._guard = threading.Lock()
+        self._counter = None
         self._counter_lock = threading.Lock()
         self._counter_dirty = False
         self._counter_flushed_at = 0.0
-        self.counter_source = ""        # file | counted | new
+        self.counter_source = ""
+        self.legacy_migrated = 0
+
+    # -- connections ------------------------------------------------------
+    def db_path(self, category_id):
+        return self.root / f"{int(category_id)}.db"
+
+    def _conn(self, category_id):
+        cid = int(category_id)
+        with self._guard:
+            if cid not in self._conns:
+                self.root.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(self.db_path(cid)),
+                                       check_same_thread=False,
+                                       timeout=60)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=%s" %
+                             ("FULL" if self.fsync else "NORMAL"))
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-65536")
+                conn.execute("PRAGMA mmap_size=268435456")
+                conn.executescript(SCHEMA)
+                if self.fts:
+                    try:
+                        conn.executescript(FTS_SCHEMA)
+                    except sqlite3.Error:
+                        pass        # SQLite built without FTS5
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta VALUES('category_id',?)",
+                    (str(cid),))
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta VALUES('schema_version','1')")
+                conn.commit()
+                self._conns[cid] = conn
+                self._locks[cid] = threading.Lock()
+            return self._conns[cid], self._locks[cid]
+
+    def close(self):
+        with self._guard:
+            for conn in self._conns.values():
+                try:
+                    conn.commit(); conn.close()
+                except sqlite3.Error:
+                    pass
+            self._conns.clear()
+
+    def category_ids(self):
+        try:
+            return sorted(int(p.stem) for p in self.root.glob("*.db")
+                          if p.stem.isdigit())
+        except OSError:
+            return []
 
     # -- counter.txt ------------------------------------------------------
     @property
@@ -494,7 +588,6 @@ class FileStore:
         return self.root / "counter.txt"
 
     def read_counter_file(self):
-        """Integer in counter.txt, or None if missing/unreadable."""
         try:
             return max(0, int(self.counter_path.read_text(
                 encoding="utf-8").strip().split()[0]))
@@ -502,7 +595,6 @@ class FileStore:
             return None
 
     def load_counter(self):
-        """Load counter.txt into memory if present (no write, no count)."""
         with self._counter_lock:
             if self._counter is None:
                 value = self.read_counter_file()
@@ -512,7 +604,6 @@ class FileStore:
             return self._counter
 
     def ensure_counter(self):
-        """Resume from counter.txt; seed once by counting files if absent."""
         with self._counter_lock:
             if self._counter is not None:
                 return self._counter
@@ -520,6 +611,7 @@ class FileStore:
             if value is not None:
                 self._counter, self.counter_source = value, "file"
             else:
+                self.migrate_legacy()
                 counted = self.count_all()["posts"]
                 self._counter = counted
                 self.counter_source = "counted" if counted else "new"
@@ -542,12 +634,11 @@ class FileStore:
         tmp = self.root / f".counter.txt.{os.getpid()}." \
                           f"{threading.get_ident()}.tmp"
         try:
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                f.write(f"{self._counter}\n")
+            with open(tmp, "w", encoding="utf-8", newline=chr(10)) as f:
+                f.write(str(self._counter)+chr(10))
                 if self.fsync:
-                    f.flush()
-                    os.fsync(f.fileno())
-            os.replace(tmp, self.counter_path)   # atomic for live readers
+                    f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, self.counter_path)
         finally:
             try:
                 tmp.unlink()
@@ -570,11 +661,10 @@ class FileStore:
         with self._counter_lock:
             self._counter += n
             self._counter_dirty = True
-            self._flush_counter_locked()        # throttled, still live
+            self._flush_counter_locked()
             return self._counter
 
     def adjust_counter(self, delta):
-        """Repair counter (e.g. cached post found already on disk)."""
         self.ensure_counter()
         with self._counter_lock:
             self._counter = max(0, self._counter + int(delta))
@@ -583,7 +673,6 @@ class FileStore:
             return self._counter
 
     def set_counter(self, value):
-        """Authoritative recount: overwrite counter.txt with value."""
         with self._counter_lock:
             self._counter = max(0, int(value))
             self.counter_source = "counted"
@@ -591,94 +680,179 @@ class FileStore:
             self._flush_counter_locked(force=True)
             return self._counter
 
-    def post_path(self, category_id, topic_id, post_id):
-        return (self.root / str(int(category_id)) / str(int(topic_id))
-                / f"{int(post_id)}.jsonl")
-
-    def topic_dir(self, category_id, topic_id):
-        return self.root / str(int(category_id)) / str(int(topic_id))
-
+    # -- posts --------------------------------------------------------------
     def existing_ids(self, category_id, topic_id):
-        d = self.topic_dir(category_id, topic_id)
+        ids = set()
+        if self.db_path(category_id).exists():
+            conn, lock = self._conn(category_id)
+            with lock:
+                ids = {r[0] for r in conn.execute(
+                    "SELECT id FROM posts WHERE topic_id=?",
+                    (int(topic_id),))}
+        # Legacy JSONL not yet migrated still counts for resume.
+        d = self.root / str(int(category_id)) / str(int(topic_id))
         try:
-            return {int(p.stem) for p in d.iterdir()
+            ids |= {int(p.stem) for p in d.iterdir()
                     if p.suffix == ".jsonl" and p.stem.isdigit()}
         except (FileNotFoundError, NotADirectoryError):
-            return set()
+            pass
+        return ids
 
     def existing_count(self, category_id, topic_id):
         return len(self.existing_ids(category_id, topic_id))
 
-    def write_line(self, category_id, topic_id, post_id, line):
-        """Atomically write one pre-serialised post file (bytes or str).
+    @staticmethod
+    def _row(post, category_id):
+        return tuple(
+            int(post.get(c) or 0) if c in ("id", "topic_id", "position")
+            else int(category_id) if c == "category_id"
+            else str(post.get(c) or "") for c in POST_COLUMNS)
 
-        False if it already existed. Does NOT touch counter.txt: the
-        RAM cache increments it when the post is accepted, so flushing
-        must not count it again.
-        """
-        path = self.post_path(category_id, topic_id, post_id)
-        if path.exists():
-            return False
-        with self._lock:
-            if path.parent not in self._dirs:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self._dirs.add(path.parent)
-        if isinstance(line, str):
-            line = line.encode("utf-8")
-        tmp = path.with_name(f".{path.name}.{os.getpid()}."
-                             f"{threading.get_ident()}.tmp")
-        try:
-            with open(tmp, "wb") as f:
-                f.write(line)
-                if self.fsync:
-                    f.flush()
-                    os.fsync(f.fileno())
-            try:
-                os.link(tmp, path)      # never overwrite an existing post
-            except FileExistsError:
-                return False
-            except OSError:
-                if path.exists():
-                    return False
-                os.replace(tmp, path)
-                return True
-            return True
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    def write_posts(self, category_id, posts):
+        """Insert a batch in ONE transaction. Returns (written, existed).
+        Existing ids are ignored, never overwritten. No counter change:
+        the RAM cache counted them on entry."""
+        posts = list(posts)
+        if not posts:
+            return 0, 0
+        conn, lock = self._conn(category_id)
+        sql = ("INSERT OR IGNORE INTO posts(%s) VALUES (%s)" %
+               (",".join(POST_COLUMNS), ",".join("?" * len(POST_COLUMNS))))
+        with lock:
+            ids = [int(p["id"]) for p in posts]
+            pre = set()
+            for i in range(0, len(ids), 900):
+                chunk = ids[i:i + 900]
+                marks = ",".join("?" * len(chunk))
+                pre |= {r[0] for r in conn.execute(
+                    f"SELECT id FROM posts WHERE id IN ({marks})", chunk)}
+            written = len(set(ids) - pre)
+            with conn:      # transaction: all or nothing
+                conn.executemany(sql, [self._row(p, category_id)
+                                       for p in posts])
+                topics = {}
+                for p in posts:
+                    topics[int(p["topic_id"])] = p
+                conn.executemany(
+                    "INSERT INTO topics(id,category_id,title,author,"
+                    "updated_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO "
+                    "UPDATE SET title=excluded.title,"
+                    "author=excluded.author,updated_at=excluded.updated_at",
+                    [(tid, int(category_id),
+                      str(p.get("topic_title") or ""),
+                      str(p.get("topic_author") or ""),
+                      str(p.get("scraped_at") or ""))
+                     for tid, p in topics.items()])
+        return written, len(posts) - written
 
     def write_post(self, post):
-        """Direct-to-disk write (tests/tools). The scraper itself goes
-        through the RAM cache; see RamCache.add / flush."""
-        path = self.post_path(post["category_id"], post["topic_id"], post["id"])
-        if path.exists():
-            return False
-        self.ensure_counter()   # seed from disk before this file exists
-        line = json.dumps(post, ensure_ascii=False, separators=(",", ":")) + "\n"
-        if self.write_line(post["category_id"], post["topic_id"],
-                           post["id"], line):
+        """Direct insert (tests/tools); scraper goes via RAM cache."""
+        self.ensure_counter()
+        written, _ = self.write_posts(post["category_id"], [post])
+        if written:
             self.increment_counter()
             return True
         return False
 
-    def count_all(self):
-        """Count every post file. Slow with millions of files: opt-in only."""
-        total = topics = categories = 0
-        if not self.root.exists():
-            return {"posts": 0, "topics": 0, "categories": 0}
-        for cat in self.root.iterdir():
-            if not cat.is_dir() or not cat.name.isdigit():
-                continue
-            categories += 1
-            for topic in cat.iterdir():
-                if not topic.is_dir() or not topic.name.isdigit():
+    def get_post(self, category_id, post_id):
+        conn, lock = self._conn(category_id)
+        with lock:
+            cur = conn.execute("SELECT %s FROM posts WHERE id=?" %
+                               ",".join(POST_COLUMNS), (int(post_id),))
+            row = cur.fetchone()
+        return dict(zip(POST_COLUMNS, row)) if row else None
+
+    def search(self, category_id, query, limit=50):
+        """FTS5 search if available, else LIKE. Returns post dicts."""
+        conn, lock = self._conn(category_id)
+        with lock:
+            try:
+                cur = conn.execute(
+                    "SELECT p.%s FROM posts_fts f JOIN posts p "
+                    "ON p.id=f.rowid WHERE posts_fts MATCH ? LIMIT ?" %
+                    ",p.".join(POST_COLUMNS), (query, int(limit)))
+            except sqlite3.Error:
+                cur = conn.execute(
+                    "SELECT %s FROM posts WHERE body_text LIKE ? "
+                    "LIMIT ?" % ",".join(POST_COLUMNS),
+                    (f"%{query}%", int(limit)))
+            return [dict(zip(POST_COLUMNS, r)) for r in cur.fetchall()]
+
+    # -- legacy JSONL migration ---------------------------------------------
+    def legacy_categories(self):
+        try:
+            return sorted(int(p.name) for p in self.root.iterdir()
+                          if p.is_dir() and p.name.isdigit()
+                          and not (p / ".migrated-to-sqlite").exists())
+        except OSError:
+            return []
+
+    def migrate_legacy(self, log=None, batch=2000):
+        """Import <cat>/<topic>/<post>.jsonl into <cat>.db, batched.
+        Originals kept; folder marked migrated when done. Resumable:
+        INSERT OR IGNORE, marker only written after a full pass."""
+        total = 0
+        for cid in self.legacy_categories():
+            cat_dir = self.root / str(cid)
+            pending = []
+            for topic_dir in sorted(cat_dir.iterdir()):
+                if not topic_dir.is_dir() or not topic_dir.name.isdigit():
                     continue
-                topics += 1
-                total += sum(1 for p in topic.iterdir()
-                             if p.suffix == ".jsonl" and p.stem.isdigit())
-        return {"posts": total, "topics": topics, "categories": categories}
+                for f in topic_dir.iterdir():
+                    if f.suffix != ".jsonl" or not f.stem.isdigit():
+                        continue
+                    try:
+                        post = json.loads(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    post.setdefault("id", int(f.stem))
+                    post.setdefault("topic_id", int(topic_dir.name))
+                    post["category_id"] = cid
+                    pending.append(post)
+                    if len(pending) >= batch:
+                        total += self.write_posts(cid, pending)[0]
+                        pending = []
+            if pending:
+                total += self.write_posts(cid, pending)[0]
+            try:
+                (cat_dir / ".migrated-to-sqlite").write_text(
+                    datetime.now().isoformat() + chr(10), encoding="utf-8")
+            except OSError:
+                pass
+            if log:
+                log(f"migrated legacy category {cid} JSONL -> {cid}.db")
+        self.legacy_migrated += total
+        return total
+
+    def checkpoint(self):
+        """WAL checkpoint so .db files are complete on disk/Drive."""
+        with self._guard:
+            items = list(self._conns.items())
+        for cid, conn in items:
+            with self._locks[cid]:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+
+    def count_all(self):
+        """Posts/topics/categories across category DBs (fast COUNT)."""
+        total = topics = 0
+        cats = self.category_ids()
+        for cid in cats:
+            conn, lock = self._conn(cid)
+            with lock:
+                total += conn.execute(
+                    "SELECT COUNT(*) FROM posts").fetchone()[0]
+                topics += conn.execute(
+                    "SELECT COUNT(*) FROM topics").fetchone()[0]
+        return {"posts": total, "topics": topics,
+                "categories": len(cats),
+                "legacy_unmigrated": self.legacy_categories()}
+
+
+# Backwards-compatible name (old FS store).
+FileStore = SqliteStore
 
 
 # ---------------------------------------------------------------- RAM cache
@@ -686,8 +860,8 @@ class RamCache:
     """5GB RAM cache of scraped posts; disk only on flush.
 
     Posts are serialised once, held as bytes keyed by
-    (category, topic, post), and written to
-    <root>/<category>/<topic>/<post>.jsonl when the cache reaches the
+    (category, topic, post), and flushed into
+    <root>/<category>.db when the cache reaches the
     flush threshold (default = the 5GB cap: never auto-flush
     below 5GB), on manual flush (UI button), or safety flush on
     stop/finish. Flushing swaps the buffer out and
@@ -700,7 +874,7 @@ class RamCache:
     counter.txt increments when a post enters the cache (live total),
     not on flush. Failed flush writes are put back in the cache, never
     dropped. A crash before flush loses cached posts; they re-scrape
-    next run because resume is by files on disk.
+    next run because resume is by post ids in SQLite.
     """
 
     ENTRY_OVERHEAD = 160        # dict/key/topic-index RAM per post, approx
@@ -712,7 +886,7 @@ class RamCache:
         self.flush_bytes = max(1, int(flush_bytes or cap_bytes))
         self._log = log or (lambda msg: None)
         self._cond = threading.Condition()
-        self._posts = {}                    # key -> line bytes
+        self._posts = {}                    # key -> post dict
         self._topic_ids = {}                # (cat, topic) -> {post ids}
         self._bytes = 0
         self._flushing = False
@@ -758,9 +932,9 @@ class RamCache:
         False if already cached / stopping while waiting for space."""
         key = (int(post["category_id"]), int(post["topic_id"]),
                int(post["id"]))
-        line = (json.dumps(post, ensure_ascii=False,
-                           separators=(",", ":")) + "\n").encode("utf-8")
-        size = len(line) + self.ENTRY_OVERHEAD
+        size = len(json.dumps(post, ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8")) \
+            + self.ENTRY_OVERHEAD
         with self._cond:
             while True:
                 if key in self._posts:
@@ -776,7 +950,7 @@ class RamCache:
                 if stop is not None and stop.is_set():
                     return False     # not counted; re-scraped next run
                 self._cond.wait(timeout=0.25)
-            self._posts[key] = line
+            self._posts[key] = post
             self._topic_ids.setdefault(key[:2], set()).add(key[2])
             self._bytes += size
             over = self._bytes >= self.flush_bytes
@@ -814,7 +988,7 @@ class RamCache:
     def flush_async(self, reason="manual"):
         with self._cond:
             started = self._start_flush_locked(
-                reason, force=(reason == "manual"))
+                reason, force=(reason in ("manual", "colab-auto")))
         return started
 
     def flush_sync(self, reason="manual", timeout=None):
@@ -848,26 +1022,29 @@ class RamCache:
         started = time.monotonic()
         written = existed = 0
         failed = {}
-        for (cid, tid, pid), line in snapshot.items():
+        by_cat = {}
+        for key, post in snapshot.items():
+            by_cat.setdefault(key[0], []).append((key, post))
+        for cid, items in by_cat.items():
             try:
-                if self.store.write_line(cid, tid, pid, line):
-                    written += 1
-                else:
-                    existed += 1
-            except OSError as e:
-                failed[(cid, tid, pid)] = line
-                self._log(f"ERROR cache flush write {cid}/{tid}/{pid}: {e}")
+                w, e = self.store.write_posts(
+                    cid, [post for _k, post in items])
+                written += w; existed += e
+            except Exception as e:      # sqlite/OSError: keep in cache
+                for key, post in items:
+                    failed[key] = post
+                self._log(f"ERROR cache flush category {cid}: {e}")
         if existed:
-            # Counted on cache entry but already on disk (counted in a
-            # previous run): repair counter.txt downwards.
             self.store.adjust_counter(-existed)
         with self._cond:
-            if failed:      # never drop posts: back into the cache
-                for key, line in failed.items():
+            if failed:
+                for key, post in failed.items():
                     if key not in self._posts:
-                        self._posts[key] = line
+                        self._posts[key] = post
                         self._topic_ids.setdefault(key[:2], set()).add(key[2])
-                        self._bytes += len(line) + self.ENTRY_OVERHEAD
+                        self._bytes += len(json.dumps(
+                            post, ensure_ascii=False).encode()) \
+                            + self.ENTRY_OVERHEAD
                 self.flush_errors += len(failed)
                 self._auto_flush_cooldown_until = time.monotonic() + 60
             self._flushing = False
@@ -882,10 +1059,11 @@ class RamCache:
             self._cond.notify_all()
         try:
             self.store.flush_counter(force=True)
-        except OSError:
+            self.store.checkpoint()
+        except Exception:
             pass
-        self._log(f"cache flush done ({reason}): {written:,} files written"
-                  + (f", {existed:,} already on disk" if existed else "")
+        self._log(f"cache flush done ({reason}): {written:,} posts -> SQLite"
+                  + (f", {existed:,} already in DB" if existed else "")
                   + (f", {len(failed):,} FAILED kept in cache" if failed else "")
                   + f" in {self.last_flush_seconds:.1f}s; cache empty, "
                     f"scraping continues")
@@ -1038,6 +1216,9 @@ class Config:
     public_proxies: bool = False    # keyless public proxies, opt-in
     cache_mb: float = 5120.0        # RAM cache total: 5GB
     cache_flush_mb: float = 5120.0  # flush ONLY at 5GB / manual button
+    fts: bool = True
+    colab: bool = False
+    auto_flush_seconds: float = 0.0
 
     @classmethod
     def from_env(cls):
@@ -1058,6 +1239,15 @@ class Config:
             "CACHE_MB", os.environ.get("RAM_CACHE_MB", c.cache_mb)))
         c.cache_flush_mb = float(os.environ.get(
             "CACHE_FLUSH_MB", c.cache_flush_mb))
+        c.fts = os.environ.get("FTS", "1").lower() not in ("0", "false", "no")
+        c.colab = os.environ.get("COLAB", "").lower() in ("1", "true", "yes") or in_colab()
+        if c.colab:
+            c.db_root = COLAB_DRIVE_ROOT
+            c.auto_flush_seconds = 300.0
+            c.cache_mb = min(c.cache_mb, 1024.0)
+            c.cache_flush_mb = min(c.cache_flush_mb, c.cache_mb)
+        c.auto_flush_seconds = float(os.environ.get(
+            "AUTO_FLUSH_SECONDS", c.auto_flush_seconds))
         return c
 
     @property
@@ -1088,7 +1278,7 @@ class Config:
                 "fsync": self.fsync, "proxy_count": len(self.proxies),
                 "public_proxies": self.public_proxies,
                 "cache_mb": self.cache_mb,
-                "cache_flush_mb": self.cache_flush_mb}
+                "cache_flush_mb": self.cache_flush_mb, "fts": self.fts, "colab": self.colab, "auto_flush_seconds": self.auto_flush_seconds}
 
 
 class RateLimiter:
@@ -1204,7 +1394,7 @@ class KeepAliveFetcher:
 class Scraper:
     def __init__(self, config=None, fetcher=None):
         self.config = config or Config.from_env()
-        self.store = FileStore(self.config.db_root, self.config.fsync)
+        self.store = SqliteStore(self.config.db_root, self.config.fsync, self.config.fts)
         self.limiter = RateLimiter(self.config.rps)
         self._fetcher = fetcher
         self._http = KeepAliveFetcher(self.config.timeout)
@@ -1270,7 +1460,7 @@ class Scraper:
         self.store.maybe_flush_counter()   # file catches up when UI polls
         counter = self.store.counter_value()
         if counter is None:     # db root changed / not started yet
-            counter = FileStore(self.config.db_root).read_counter_file()
+            counter = SqliteStore(self.config.db_root).read_counter_file()
         s.update({
             "counter_total": counter or 0,
             "counter_path": str(Path(self.config.db_root) / "counter.txt"),
@@ -1281,7 +1471,7 @@ class Scraper:
             "disk_count": self.disk_count,
             "logs": list(self.logs)[-60:],
             "errors": list(self.errors)[-20:],
-            "layout": "<db-root>/<category>/<topic>/<post>.jsonl",
+            "layout": "<db-root>/<category>.db (SQLite per category)",
             "http": self._http.stats(),
             "proxies": self.proxies.stats(),
             "proxy_count": len(self.proxies),
@@ -1421,6 +1611,20 @@ class Scraper:
         return None
 
     # -- work -------------------------------------------------------------
+    def _auto_flush_loop(self):
+        interval = max(10.0, float(self.config.auto_flush_seconds))
+        while not self._stop.wait(interval):
+            if not self.stats["running"]:
+                return
+            if self.cache.flush_async("colab-auto"):
+                self.log("auto-flush to Drive started")
+            else:
+                try:
+                    self.store.flush_counter(force=True)
+                    self.store.checkpoint()
+                except Exception:
+                    pass
+
     def _scrape_topic(self, topic):
         cid, tid = topic["category_id"], topic["id"]
         expected = int(topic.get("replies") or 0) + 1
@@ -1481,7 +1685,7 @@ class Scraper:
                 self.cache.stats()["cache_flushing"]:
             self.log("flushing leftover RAM cache before start…")
             self.cache.flush_sync("before start")
-        self.store = FileStore(cfg.db_root, cfg.fsync)
+        self.store = SqliteStore(cfg.db_root, cfg.fsync, cfg.fts)
         self.cache.store = self.store
         self.cache.set_limits(cfg.cache_cap_bytes, cfg.cache_flush_bytes)
         self.proxies.set(cfg.proxies, cfg.public_proxies)
@@ -1491,9 +1695,15 @@ class Scraper:
                               finished_at="")
         try:
             self.store.root.mkdir(parents=True, exist_ok=True)
+            migrated = self.store.migrate_legacy(log=self.log)
+            if migrated:
+                self.log(f"legacy JSONL migrated: {migrated:,} posts")
             total = self.store.ensure_counter()
+            if cfg.auto_flush_seconds:
+                threading.Thread(target=self._auto_flush_loop, daemon=True, name="auto-flush").start()
+                self.log(f"auto-flush every {cfg.auto_flush_seconds:.0f}s -> {self.store.root}")
             self.log(f"db root {self.store.root} "
-                     f"layout <category>/<topic>/<post>.jsonl")
+                     f"layout <category>.db per category (SQLite)")
             self.log(f"counter.txt total {total:,} "
                      f"(resumed from {self.store.counter_source})")
             self.log(f"RAM cache {cfg.cache_mb:.0f} MB total, flush to "
@@ -1660,7 +1870,7 @@ class Scraper:
             cfg.db_root = str(data["db_root"]).strip()
             if not self.stats["running"] and \
                     not self.cache.stats()["cache_posts"]:
-                self.store = FileStore(cfg.db_root, cfg.fsync)
+                self.store = SqliteStore(cfg.db_root, cfg.fsync, cfg.fts)
                 self.cache.store = self.store
                 self.store.load_counter()
         if "categories" in data:
@@ -1689,6 +1899,10 @@ class Scraper:
         if "cache_flush_mb" in data:
             cfg.cache_flush_mb = max(
                 0.001, min(65536.0, float(data["cache_flush_mb"])))
+        if "auto_flush_seconds" in data:
+            cfg.auto_flush_seconds = max(0.0, float(data["auto_flush_seconds"]))
+        if "fts" in data:
+            cfg.fts = bool(data["fts"])
         if "cache_mb" in data or "cache_flush_mb" in data:
             cfg.cache_flush_mb = min(cfg.cache_flush_mb, cfg.cache_mb)
             self.cache.set_limits(cfg.cache_cap_bytes,
@@ -1696,22 +1910,24 @@ class Scraper:
         return cfg.public()
 
     def count_disk(self):
-        self.disk_count = FileStore(self.config.db_root).count_all()
+        _s = SqliteStore(self.config.db_root)
+        _s.migrate_legacy(log=self.log)
+        self.disk_count = _s.count_all()
         cached = self.cache.stats()["cache_posts"]
         if not self.stats["running"] and not cached:
             # Recount is authoritative: repair any counter.txt drift.
             # (Skipped while posts sit in RAM: disk count excludes them.)
-            self.store = FileStore(self.config.db_root, self.config.fsync)
+            self.store = SqliteStore(self.config.db_root, self.config.fsync, self.config.fts)
             self.cache.store = self.store
             self.store.set_counter(self.disk_count["posts"])
         elif cached:
-            self.log(f"counted {self.disk_count['posts']:,} files on disk; "
+            self.log(f"counted {self.disk_count['posts']:,} posts in SQLite; "
                      f"{cached:,} more in RAM cache, counter.txt left as is")
         return self.disk_count
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Scratch forum FS scraper")
+    p = argparse.ArgumentParser(description="Scratch forum SQLite scraper")
     p.add_argument("--db-root", default=default_db_root(),
                    help="default C:/db on Windows, ./db elsewhere")
     p.add_argument("--rps", type=float, default=10)
@@ -1735,7 +1951,13 @@ def main(argv=None):
     p.add_argument("--ui", action="store_true", help="serve the UI instead")
     p.add_argument("--port", type=int, default=8010)
     p.add_argument("--count", action="store_true",
-                   help="count existing post files (slow) and exit")
+                   help="migrate legacy JSONL, count DB posts, exit")
+    p.add_argument("--migrate", action="store_true",
+                   help="migrate legacy JSONL into SQLite and exit")
+    p.add_argument("--colab", action="store_true",
+                   help="Drive mode: /content/drive/MyDrive/scratch-forum-db, auto-flush 5min")
+    p.add_argument("--auto-flush-seconds", type=float, default=None)
+    p.add_argument("--no-fts", action="store_true")
     a = p.parse_args(argv)
     cfg = Config.from_env()
     cfg.db_root, cfg.rps, cfg.workers = a.db_root, a.rps, a.workers
@@ -1752,7 +1974,22 @@ def main(argv=None):
                        if x.strip()]
     if a.public_proxies:
         cfg.public_proxies = True
+    if a.colab:
+        cfg.colab = True
+        cfg.db_root = COLAB_DRIVE_ROOT
+        cfg.auto_flush_seconds = 300.0
+        cfg.cache_mb = min(cfg.cache_mb, 1024.0)
+        cfg.cache_flush_mb = min(cfg.cache_flush_mb, cfg.cache_mb)
+    if a.auto_flush_seconds is not None:
+        cfg.auto_flush_seconds = a.auto_flush_seconds
+    if a.no_fts:
+        cfg.fts = False
     scraper = Scraper(cfg)
+    if a.migrate:
+        scraper.store.root.mkdir(parents=True, exist_ok=True)
+        print(f"migrated {scraper.store.migrate_legacy()} legacy posts")
+        print(json.dumps(scraper.count_disk(), indent=2))
+        return 0
     if a.count:
         print(json.dumps(scraper.count_disk(), indent=2))
         return 0
