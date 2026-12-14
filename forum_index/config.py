@@ -217,7 +217,7 @@ class Config:
         1, min(_int("REINDEX_TOPICS_PER_CATEGORY", 25), 100))
     # Public/admin stats + categories are served from a short in-memory
     # TTL cache so page loads never wait on a burst of Turso queries.
-    stats_cache_seconds: int = max(0, min(_int("STATS_CACHE_SECONDS", 60), 300))
+    stats_cache_seconds: int = max(0, min(_int("STATS_CACHE_SECONDS", 3600), 86400))
     # "Posts indexed" is NOT the active account's count: a background
     # thread sums SELECT COUNT(*) FROM posts across ALL Turso accounts
     # (primary + secondaries when TURSO_ROLLOVER=1, primary only
@@ -225,7 +225,8 @@ class Config:
     # stats/admin/homepage serve the cached total. 0 disables the
     # background thread (count then refreshes on first stats call).
     posts_count_refresh_seconds: float = max(
-        0.0, min(_float("POSTS_COUNT_REFRESH_SECONDS", 15.0), 3600.0))
+        0.0, min(_float("POSTS_COUNT_REFRESH_SECONDS", 0.0), 86400.0))
+    posts_count_baseline: int = max(0, _int("POSTS_COUNT_BASELINE", 0))
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()

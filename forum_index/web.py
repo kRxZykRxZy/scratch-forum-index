@@ -1116,6 +1116,17 @@ def make_handler(app: App):
                             {"flushed": False, "error": str(exc),
                              "db_buffer": app.db.buffer_stats()},
                             status=502)
+                if path == "/api/admin/recount":
+                    # Manual only: real COUNT(*) across accounts.
+                    # Zero cost when unused; never periodic (it
+                    # burns Turso rows-read quota).
+                    try:
+                        return self.send_json(
+                            {"posts_count":
+                             app.db.refresh_posts_count()})
+                    except Exception as exc:
+                        return self.send_json(
+                            {"error": str(exc)}, status=502)
                 if path == "/api/admin/cache/refresh":
                     return self.send_json({"cached_posts": app.refresh_cache()})
                 return self.send_json({"error": "not found"}, status=404)

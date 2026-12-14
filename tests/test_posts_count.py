@@ -1,5 +1,5 @@
 """Posts indexed = sum across ALL Turso accounts, refreshed in the
-background every 15s (POSTS_COUNT_REFRESH_SECONDS)."""
+real COUNT hourly, live total incremental (POSTS_COUNT_REFRESH_SECONDS)."""
 import os
 import sys
 import tempfile
@@ -67,16 +67,16 @@ def make_db(tmp, fakes, rollover=True, refresh_seconds=0):
 
 
 class PostsCountTests(unittest.TestCase):
-    def test_default_refresh_15_everywhere(self):
-        self.assertEqual(CONFIG.posts_count_refresh_seconds, 15)
+    def test_no_periodic_count_everywhere(self):
+        self.assertEqual(CONFIG.posts_count_refresh_seconds, 0)
         root = os.path.join(os.path.dirname(__file__), "..")
         for name in (".env", ".env.example"):
             with open(os.path.join(root, name)) as fh:
-                self.assertIn("POSTS_COUNT_REFRESH_SECONDS=15",
+                self.assertIn("POSTS_COUNT_REFRESH_SECONDS=0",
                               fh.read(), name)
         with open(os.path.join(root, "render.yaml")) as fh:
             self.assertIn('key: POSTS_COUNT_REFRESH_SECONDS\n'
-                          '        value: "15"', fh.read())
+                          '        value: "0"', fh.read())
 
     def test_sum_across_all_accounts_rollover_on(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,24 +165,20 @@ class PostsCountTests(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_background_refresh_repeats(self):
+    def test_no_periodic_count_category_counter(self):
         with tempfile.TemporaryDirectory() as tmp:
             primary = FakeAccount("primary", 5)
             db = make_db(tmp, [primary], refresh_seconds=0)
             try:
-                db.posts_count_refresh_seconds = 0.05
                 db._start_posts_count_refresher()
-                deadline = time.monotonic() + 5
-                while primary.count_attempts < 3 \
-                        and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertGreaterEqual(primary.count_attempts, 3)
-                primary.count = 9
-                deadline = time.monotonic() + 5
-                while db.posts_count_status()["total"] != 9 \
-                        and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertEqual(db.posts_count_status()["total"], 9)
+                time.sleep(0.3)
+                # Worker never COUNT(*)s (quota); per-category
+                # incremental counter only.
+                self.assertEqual(primary.count_attempts, 0)
+                status = db.posts_count_status()
+                self.assertEqual(status["estimate_method"],
+                                 "per_category_incremental")
+                self.assertIn("by_category", status)
             finally:
                 db.close()
 

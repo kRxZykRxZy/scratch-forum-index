@@ -12,7 +12,7 @@ services:
       - key: TURSO_AUTH_TOKEN
         sync: false        # set in Render dashboard (secret)
       - key: TURSO_ROLLOVER
-        value: "0"         # 1 = roll over to secondary Turso accounts on quota/limit errors
+        value: "1"         # 1 = roll over to secondary Turso accounts on quota/limit errors
       - key: SECONDARY_TURSO_ACCOUNTS
         sync: false        # turso://host;token;turso://host2;token2 (secret, only used when TURSO_ROLLOVER=1)
       - key: SCRAPE_ON_START
@@ -54,6 +54,8 @@ services:
       - key: ADMIN_PASSWORD
         sync: false        # set in Render dashboard (secret, never commit)
       - key: POSTS_COUNT_REFRESH_SECONDS
-        value: "15"  # posts indexed summed across all Turso accounts, background refresh
+        value: "0"  # NO periodic COUNT(*) (burns Turso row reads); incremental counter only, admin manual recount
+      - key: POSTS_COUNT_BASELINE
+        value: "957931"  # last known total seed for incremental counter
       - key: CACHE_MB
         value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)

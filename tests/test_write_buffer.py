@@ -310,7 +310,8 @@ class AdminBufferTests(unittest.TestCase):
         self.assertTrue(wait_until(
             lambda: raw_count(self.db, "posts") == 2))
         self.assertTrue(wait_until(
-            lambda: self.db.buffer_stats()["buffered_total"] == 0))
+            lambda: self.db.buffer_stats()["buffered_total"] == 0
+            and self.db.buffer_stats()["last_flush_reason"] == "admin"))
         self.assertEqual(self.db.buffer_stats()["last_flush_reason"],
                          "admin")
 

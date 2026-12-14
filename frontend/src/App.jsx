@@ -747,6 +747,12 @@ function AdminPage() {
               </Chip>}
               {s.posts_count?.error && <Chip size="sm" color="danger" variant="flat">
                 posts count error: {s.posts_count.error}</Chip>}
+              {Object.entries(s.posts_count?.by_category || {}).sort((a,b)=>b[1]-a[1]).map(([cat,n]) => (
+                <Chip key={cat} size="sm" variant="flat">
+                  category {cat}: {fmt(n)} posts{cat === 'uncategorised' && s.posts_count?.seeded ? ' (seeded)' : ''}
+                </Chip>))}
+              {s.posts_count?.seeded && <Chip size="sm" color="warning" variant="flat">
+                counter seeded from last known total</Chip>}
             </div>
             {s.db_buffer?.flushing && (
               <div className="mt-3 h-2 w-full overflow-hidden rounded bg-slate-800" role="progressbar"
@@ -757,6 +763,8 @@ function AdminPage() {
               <Button color="primary" variant="flat" startContent={<Database size={15} />} isLoading={busy === 'flush'}
                 isDisabled={!s.db_buffer?.buffered_total}
                 onPress={() => act('flush', () => adminApi('/api/admin/flush', token, {}))}>Flush now</Button>
+              <Button color="default" variant="flat" className="ml-2"
+                onPress={() => act('recount', () => adminApi('/api/admin/recount', token, {}))}>Recount (COUNT)</Button>
             </div>
           </Card>
           <Card className="p-6">

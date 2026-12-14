@@ -433,13 +433,21 @@ class Database:
         try:
             self.posts_count_refresh_seconds = max(
                 0.0, min(float(getattr(
-                    config, "posts_count_refresh_seconds", 15.0) or 0),
-                    3600.0))
+                    config, "posts_count_refresh_seconds", 3600.0) or 0),
+                    86400.0))
         except (TypeError, ValueError):
-            self.posts_count_refresh_seconds = 15.0
+            self.posts_count_refresh_seconds = 3600.0
         self._posts_count_lock = threading.Lock()
         self._posts_count_refresh_lock = threading.Lock()
-        self._posts_count_total: int | None = None
+        baseline = int(getattr(config, "posts_count_baseline", 0) or 0)
+        self._posts_count_total: int | None = baseline or None
+        # Per-category incremental counter; total = sum. Seed
+        # (last known total, distribution unknown) sits in
+        # "uncategorised" and is labelled seeded.
+        self._posts_by_category: dict[str, int] = (
+            {"uncategorised": baseline} if baseline else {})
+        self._posts_count_seeded = bool(baseline)
+        self._counted_post_ids: set = set()
         self._posts_count_per_account: list[dict] = []
         self._posts_count_updated_at = ""
         self._posts_count_updated_monotonic = 0.0
@@ -623,7 +631,7 @@ class Database:
     # count and mark the total stale.
 
     def _start_posts_count_refresher(self) -> None:
-        if self.posts_count_refresh_seconds <= 0 or self._closed:
+        if self._closed:
             return
         thread = self._posts_count_thread
         if thread is not None and thread.is_alive():
@@ -634,14 +642,115 @@ class Database:
             name="posts-count-refresher", daemon=True)
         self._posts_count_thread.start()
 
+    def _posts_count_state_file(self) -> str:
+        base = str(getattr(self.config, "database_path", "")
+                   or "data/forum-index.db")
+        return base + ".posts-count.json"
+
+    def _load_posts_count_state(self) -> None:
+        """Seed the incremental counter from the last real COUNT
+        (persisted), so a restart shows the last known total
+        instead of 0 while the primary is quota-blocked."""
+        try:
+            with open(self._posts_count_state_file(),
+                      encoding="utf-8") as handle:
+                state = json.load(handle)
+            total = int(state["total"])
+            per_account = state.get("per_account") or []
+        except Exception:
+            return
+        with self._posts_count_lock:
+            if self._posts_count_total is None:
+                self._posts_count_total = total
+                self._posts_count_per_account = per_account
+                self._posts_count_updated_at = str(
+                    state.get("updated_at", ""))
+                by_cat = state.get("by_category") or {}
+                if by_cat:
+                    self._posts_by_category = {
+                        str(k): int(v) for k, v in by_cat.items()}
+                    self._posts_count_seeded = bool(
+                        state.get("seeded"))
+                self._live_posts_high_water = total
+
+    def _persist_posts_count_state(self) -> None:
+        with self._posts_count_lock:
+            state = {"total": self._posts_count_total,
+                     "per_account": self._posts_count_per_account,
+                     "by_category": dict(self._posts_by_category),
+                     "seeded": self._posts_count_seeded,
+                     "updated_at": self._posts_count_updated_at}
+        if state["total"] is None:
+            return
+        try:
+            path = self._posts_count_state_file()
+            os.makedirs(os.path.dirname(os.path.abspath(path)),
+                        exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+
+    def _increment_posts_counter(self, posts) -> None:
+        """Count committed posts per category. Verified existing
+        (re-scrapes) and already-counted IDs don't count."""
+        rows = [(p["id"], p.get("category_id") or 0)
+                if isinstance(p, dict) else (p, 0) for p in posts]
+        ids = {pid for pid, _cat in rows}
+        with self._buffer_lock:
+            existing = set(self._buffered_existing_post_ids)
+            self._buffered_existing_post_ids -= ids
+            self._buffered_unverified_post_ids -= ids
+        new = [(pid, cat) for pid, cat in rows
+               if pid not in existing
+               and pid not in self._counted_post_ids]
+        if not new:
+            return
+        self._counted_post_ids |= {pid for pid, _c in new}
+        with self._posts_count_lock:
+            for _pid, cat in new:
+                key = str(cat) if cat else "uncategorised"
+                self._posts_by_category[key] = \
+                    self._posts_by_category.get(key, 0) + 1
+            self._posts_count_total = sum(
+                self._posts_by_category.values())
+            for entry in self._posts_count_per_account:
+                if entry.get("active"):
+                    entry["posts"] = int(entry.get("posts") or 0) \
+                        + len(new)
+                    break
+            self._posts_count_updated_at = utcnow()
+            self._posts_count_updated_monotonic = time.monotonic()
+        self._persist_posts_count_state()
+
+    def _sample_live_posts(self) -> None:
+        """Record live total (last real COUNT + buffered new)
+        for posts/sec. Pure in-memory: NO Turso reads. A real
+        COUNT(*) over ~1M posts every 15s burned the free
+        500M rows-read/month quota in about a day."""
+        with self._posts_count_lock:
+            total = self._posts_count_total
+        if total is None:
+            return
+        live, _new, _buf = self._live_posts_total(total)
+        if live is None:
+            return
+        with self._posts_count_lock:
+            self._record_posts_count_sample(time.monotonic(), live)
+
     def _posts_count_worker(self) -> None:
+        # NO periodic COUNT(*)/MAX(id) reads at all (Turso quota).
+        # Per-category incremental counter only: seeded baseline +
+        # new posts counted as they flush, sampled in-memory every
+        # 15s for posts/sec. Real COUNT only on admin recount.
+        self._load_posts_count_state()
         while not self._posts_count_stop.is_set():
             try:
-                self.refresh_posts_count()
+                self._sample_live_posts()
             except Exception:
-                pass  # refresh records stale/error itself
-            if self._posts_count_stop.wait(
-                    self.posts_count_refresh_seconds):
+                pass
+            if self._posts_count_stop.wait(15.0):
                 break
 
     @staticmethod
@@ -814,6 +923,8 @@ class Database:
                         self._record_posts_count_sample(
                             self._posts_count_updated_monotonic,
                             live_total)
+            if any_success and not errors:
+                self._persist_posts_count_state()
         return self.posts_count_status()
 
     # Rolling window for the indexed posts/sec rate.
@@ -897,9 +1008,7 @@ class Database:
         cached value yet) refreshes synchronously."""
         with self._posts_count_lock:
             missing = self._posts_count_total is None
-        if missing and refresh_if_missing and not self._closed:
-            self.refresh_posts_count()
-        elif not self._closed:
+        if not self._closed:
             self._start_posts_count_refresher()
         with self._posts_count_lock:
             total = self._posts_count_total
@@ -932,6 +1041,10 @@ class Database:
             "stale": stale,
             "error": error,
             "refresh_seconds": self.posts_count_refresh_seconds,
+            "approximate": self._posts_count_seeded,
+            "seeded": self._posts_count_seeded,
+            "estimate_method": "per_category_incremental",
+            "by_category": dict(self._posts_by_category),
             "posts_per_second": self.posts_per_second(),
         }
 
@@ -1196,9 +1309,12 @@ class Database:
         if not rows:
             return 0
         if not self.buffering_enabled:
-            return {"categories": self._write_categories,
-                    "topics": self._write_topics,
-                    "posts": self._write_posts}[table](rows)
+            result = {"categories": self._write_categories,
+                      "topics": self._write_topics,
+                      "posts": self._write_posts}[table](rows)
+            if table == "posts":
+                self._increment_posts_counter(rows)
+            return result
         accepted: set = set()
         with self._buffer_lock:
             buffer = self._buffer_table(table)
@@ -1394,6 +1510,11 @@ class Database:
             self._flushing = True
         attempted = (sum(len(snap) for snap in snapshot.values())
                      + len(states))
+        if attempted == 0:
+            with self._buffer_lock:
+                self._inflight_post_ids = set()
+                self._flushing = False
+            return self.buffer_stats()
         self._flush_progress_started = time.monotonic()
         self._flush_progress_update(
             active=True, reason=reason, started_at=utcnow(),
@@ -1444,6 +1565,15 @@ class Database:
             except BaseException as exc:
                 failures.append(("states", states, exc))
                 committed -= len(self._failed_keys(exc, states))
+        # Incremental counter: committed posts move from buffered
+        # into the baseline (failed keys stay buffered, uncounted).
+        failed_post_keys = set()
+        for table, snap, exc in failures:
+            if table == "posts":
+                failed_post_keys |= set(self._failed_keys(exc, snap))
+        self._increment_posts_counter(
+            [row for key, row in snapshot["posts"].items()
+             if key not in failed_post_keys])
         held_states = states if failures else {}
         if held_states:
             # Held, not failed: checkpoints must not persist ahead
@@ -2720,14 +2850,9 @@ class Database:
                 ("""SELECT
                     (SELECT COUNT(*) FROM categories) AS categories,
                     (SELECT COUNT(*) FROM topics) AS topics,
-                    (SELECT COUNT(*) FROM posts) AS posts,
-                    (SELECT COUNT(*) FROM posts
-                     WHERE body_bbcode<>'') AS posts_with_bbcode,
-                    (SELECT COUNT(DISTINCT author) FROM posts
-                     WHERE author<>'') AS authors,
-                    (SELECT MAX(created_at) FROM posts) AS newest_post_at,
-                    (SELECT MIN(created_at) FROM posts
-                     WHERE created_at<>'') AS oldest_post_at""", []),
+                    0 AS posts, 0 AS posts_with_bbcode,
+                    0 AS authors, '' AS newest_post_at,
+                    '' AS oldest_post_at""", []),
                 ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1", []),
             ])
         except Exception as exc:

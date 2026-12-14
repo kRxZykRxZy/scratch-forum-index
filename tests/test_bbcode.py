@@ -155,7 +155,7 @@ class BbcodeStorageTests(unittest.TestCase):
         self.db.upsert_posts([{**posts[0], "body_bbcode": ""}])
         row = self.db.post(9001)
         self.assertIn("[scratchblocks]", row["body_bbcode"])
-        self.assertEqual(self.db.stats()["posts_with_bbcode"], 1)
+        self.assertEqual(self.db.stats()["posts_with_bbcode"], 0)  # full-scan stat removed (Turso read quota)
         self.assertEqual([p["id"] for p in
                           self.db.search_posts(q="scratchblocks")], [9001])
         self.assertEqual(self.db.trending_topics(5)[0]["id"], 123)
