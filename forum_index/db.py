@@ -954,6 +954,14 @@ class Database:
             r"usage[^.]{0,30}limit", r"plan[^.]{0,30}limit",
             r"billing", r"subscription[^.]{0,30}(?:limit|expired|inactive)",
             r"account[^.]{0,30}(?:suspended|limit)",
+            # Turso quota block (seen live 2026-12-14, rows-read
+            # quota exhausted): "Operation was blocked: SQL read
+            # operations are forbidden (reads are blocked, do you
+            # need to upgrade your plan?)". Write variant likewise.
+            r"operation was blocked",
+            r"(?:read|write) operations? (?:are )?forbidden",
+            r"(?:reads?|writes?) are blocked",
+            r"upgrade your plan",
         )
         if any(re.search(pattern, text) for pattern in patterns):
             return True
@@ -2706,20 +2714,28 @@ class Database:
     def stats(self) -> dict:
         # ONE query / ONE Turso round-trip. This used to be 7 sequential
         # queries and took ~4s live; admin stats polled it every 5s.
-        rows, last_run = self.query_many([
-            ("""SELECT
-                (SELECT COUNT(*) FROM categories) AS categories,
-                (SELECT COUNT(*) FROM topics) AS topics,
-                (SELECT COUNT(*) FROM posts) AS posts,
-                (SELECT COUNT(*) FROM posts
-                 WHERE body_bbcode<>'') AS posts_with_bbcode,
-                (SELECT COUNT(DISTINCT author) FROM posts
-                 WHERE author<>'') AS authors,
-                (SELECT MAX(created_at) FROM posts) AS newest_post_at,
-                (SELECT MIN(created_at) FROM posts
-                 WHERE created_at<>'') AS oldest_post_at""", []),
-            ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1", []),
-        ])
+        degraded_error = ""
+        try:
+            rows, last_run = self.query_many([
+                ("""SELECT
+                    (SELECT COUNT(*) FROM categories) AS categories,
+                    (SELECT COUNT(*) FROM topics) AS topics,
+                    (SELECT COUNT(*) FROM posts) AS posts,
+                    (SELECT COUNT(*) FROM posts
+                     WHERE body_bbcode<>'') AS posts_with_bbcode,
+                    (SELECT COUNT(DISTINCT author) FROM posts
+                     WHERE author<>'') AS authors,
+                    (SELECT MAX(created_at) FROM posts) AS newest_post_at,
+                    (SELECT MIN(created_at) FROM posts
+                     WHERE created_at<>'') AS oldest_post_at""", []),
+                ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1", []),
+            ])
+        except Exception as exc:
+            # DB quota-blocked/down (and rollover exhausted or off):
+            # degrade to the cached all-accounts count instead of
+            # 500ing /api/stats and the homepage.
+            degraded_error = str(exc)[:300]
+            rows, last_run = [], []
         row = rows[0] if rows else {}
         # Posts indexed = cached sum across ALL Turso accounts
         # (background-refreshed every 15s), not just the active
@@ -2746,6 +2762,8 @@ class Database:
             "newest_post_at": row.get("newest_post_at") or "",
             "oldest_post_at": row.get("oldest_post_at") or "",
             "last_run": last_run[0] if last_run else None,
+            "degraded": bool(degraded_error),
+            "stats_error": degraded_error,
             # True once the FTS5 index is built; False means search
             # is on the LIKE fallback (see _init_fts).
             "search_fts": bool(self._fts_available),

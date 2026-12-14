@@ -255,7 +255,12 @@ class App:
         oldest post, which cannot be displaced by older cache rows.
         """
         need = limit + offset
-        db_posts = self.db.search_posts(q, author, category_id, need, 0)
+        try:
+            db_posts = self.db.search_posts(q, author, category_id, need, 0)
+        except Exception:
+            # DB quota-blocked/down: serve cache+buffer only
+            # instead of 500ing search.
+            db_posts = []
         cutoff = None
         if need > 0 and len(db_posts) >= need:
             oldest = db_posts[-1]
@@ -928,7 +933,10 @@ def make_handler(app: App):
                     offset = max(0, self.int_param(query, "offset", 0))
                     posts = app.search_posts(q, author, category_id,
                                              limit, offset)
-                    topics = app.db.search_topics(q, 20) if q and offset == 0 else []
+                    try:
+                        topics = app.db.search_topics(q, 20) if q and offset == 0 else []
+                    except Exception:
+                        topics = []
                     return self.send_json({"posts": posts, "topics": topics, "query": q})
                 if path == "/api/trending":
                     limit = min(50, max(1, self.int_param(query, "limit", 15)))

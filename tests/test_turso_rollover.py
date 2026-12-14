@@ -132,7 +132,14 @@ class LimitDetectionTests(unittest.TestCase):
                 "rows written limit reached",
                 "monthly request limit exceeded",
                 "database is full",
-                "Turso HTTP 403: plan limit for rows read"):
+                "Turso HTTP 403: plan limit for rows read",
+                # Live quota block 2026-12-14 (rows-read exhausted):
+                "Turso SQL error: Operation was blocked: SQL read "
+                "operations are forbidden (reads are blocked, do "
+                "you need to upgrade your plan?)",
+                "Turso SQL error: Operation was blocked: SQL write "
+                "operations are forbidden (writes are blocked, do "
+                "you need to upgrade your plan?)"):
             self.assertTrue(
                 Database._is_turso_limit_error(RuntimeError(message)),
                 message)
