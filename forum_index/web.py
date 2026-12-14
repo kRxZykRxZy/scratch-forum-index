@@ -142,7 +142,7 @@ class App:
                           "backfill": None, "last_error": "",
                           "cycles": 0, "retry_attempt": 0,
                           "cpu_fraction": getattr(
-                              CONFIG, "scrape_cpu_fraction", 1.0),
+                              CONFIG, "scrape_cpu_fraction", 0.7),
                           "cpu_mode": "backfill"}
         self._lifecycle_stop = threading.Event()
         self._lifecycle_thread = None
@@ -155,6 +155,18 @@ class App:
         self.lifecycle_retry_delays = (5, 10, 20, 30, 60)
         self._watchdog_stop = threading.Event()
         self._watchdog_thread = None
+        # Priority plain-text endpoints: immutable in-memory snapshot
+        # (count_bytes, pps_bytes), refreshed by ONE background
+        # thread. Request path reads this tuple reference only --
+        # no DB, no locks, no computation -- so phone-widget polls
+        # stay fast even when the scraper saturates the 0.15 CPU
+        # and other routes queue (the 503/HTML-in-notification bug).
+        self._priority_snapshot = (b"0", b"0")
+        self._priority_thread = None
+        self._priority_stop = threading.Event()
+        # Shed non-priority web work beyond this concurrency so
+        # search/stats bursts cannot starve the priority routes.
+        self._web_slots = threading.BoundedSemaphore(16)
 
     def set_rps(self, rps: float) -> dict:
         """Apply + persist the admin req/s setting.
@@ -212,6 +224,49 @@ class App:
                 per_page = getattr(scraper, "posts_per_page", 20) or 20
                 return float(measured) * float(per_page)
         return float(rate or 0.0)
+
+    def refresh_priority_snapshot(self) -> tuple:
+        """Recompute count/pps bytes (background thread only)."""
+        total = 0
+        rate = None
+        try:
+            if hasattr(self.db, "posts_count_status"):
+                status = self.db.posts_count_status() or {}
+                total = int(status.get("total") or 0)
+                rate = status.get("posts_per_second")
+        except Exception:
+            pass
+        if not rate:
+            try:
+                rate = self.posts_per_second()
+            except Exception:
+                rate = 0.0
+        text = f"{float(rate or 0.0):.2f}".rstrip("0").rstrip(".")
+        self._priority_snapshot = (
+            str(total).encode(), (text or "0").encode())
+        return self._priority_snapshot
+
+    def priority_snapshot(self) -> tuple:
+        """Lock-free read: atomic tuple reference swap."""
+        return self._priority_snapshot
+
+    def start_priority_snapshot(self) -> None:
+        if self._priority_thread is not None:
+            return
+        self.refresh_priority_snapshot()
+        def _loop():
+            try:
+                os.nice(-5)  # best effort; unprivileged may refuse
+            except Exception:
+                pass
+            while not self._priority_stop.wait(0.5):
+                try:
+                    self.refresh_priority_snapshot()
+                except Exception:
+                    pass
+        self._priority_thread = threading.Thread(
+            target=_loop, daemon=True, name="priority-endpoints")
+        self._priority_thread.start()
 
     def rps_status(self) -> dict:
         limiter = (self.current_scraper.fetcher.limiter
@@ -386,13 +441,13 @@ class App:
             pass
 
     def _cpu_fraction_for_mode(self, mode: str) -> float:
-        """100% of cores until backfill finishes, 70% after.
+        """70% of cores (30% reserved for web) in every phase.
 
         SCRAPE_CPU_FRACTION is the backfill fraction (default 1.0);
         SCRAPE_CPU_FRACTION_AFTER_BACKFILL (default 0.7) applies to
         reindex/latest/sample. 0 disables the pool in every phase
         (Render free / small CPU)."""
-        backfill = getattr(CONFIG, "scrape_cpu_fraction", 1.0)
+        backfill = getattr(CONFIG, "scrape_cpu_fraction", 0.7)
         if backfill <= 0:
             return 0.0
         if mode == "backfill":
@@ -520,7 +575,7 @@ class App:
 
         A failed phase (Turso/VPN write timeout, fetch outage) NEVER
         ends this loop: it backs off and resumes from checkpoints.
-        Backfill runs at 100% CPU; reindex drops to 70% (see
+        Scraper capped at 70% CPU, web reserved (see
         _cpu_fraction_for_mode)."""
         interval = getattr(self, "reindex_interval_seconds", None) or max(60, getattr(CONFIG, "reindex_interval_minutes", 30) * 60)
         try:
@@ -695,7 +750,7 @@ class App:
                          self.scraper_mode or "backfill"),
                      "cpu_mode": self.scraper_mode or "backfill",
                      "cpu_fraction_backfill": getattr(
-                         CONFIG, "scrape_cpu_fraction", 1.0),
+                         CONFIG, "scrape_cpu_fraction", 0.7),
                      "cpu_fraction_after_backfill": getattr(
                          CONFIG,
                          "scrape_cpu_fraction_after_backfill", 0.7)}),
@@ -906,6 +961,38 @@ def make_handler(app: App):
 
         # -- routes --------------------------------------------------------
         def do_GET(self):
+            # PRIORITY fast path first: no urlparse/DB/locks/gzip.
+            raw = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if raw in ("/api/posts-count", "/api/posts",
+                       "/api/posts-per-second"):
+                count_b, pps_b = (app.priority_snapshot()
+                                  if hasattr(app, "priority_snapshot")
+                                  else (b"0", b"0"))
+                body = pps_b if raw.endswith("per-second") else count_b
+                try:
+                    self._response_started = True
+                    self.send_response(200)
+                    self.send_header("Content-Type",
+                                     "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except CLIENT_DISCONNECT_ERRORS:
+                    self.close_connection = True
+                return
+            slots = getattr(app, "_web_slots", None)
+            if slots is not None and not slots.acquire(timeout=5):
+                return self.send_json(
+                    {"error": "busy"}, status=503)
+            try:
+                return self._do_GET_inner()
+            finally:
+                if slots is not None:
+                    slots.release()
+
+        def _do_GET_inner(self):
             parsed = urlparse(self.path)
             path, query = parsed.path.rstrip("/") or "/", parse_qs(parsed.query)
             try:
@@ -1331,7 +1418,15 @@ def make_handler(app: App):
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128  # absorb poll bursts, no refused conns
+    allow_reuse_address = True
+
+
 def serve(app: App, host: str, port: int) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(app))
-    server.daemon_threads = True
-    return server
+    import sys
+    sys.setswitchinterval(0.001)  # web threads preempt scraper sooner
+    if hasattr(app, "start_priority_snapshot"):
+        app.start_priority_snapshot()
+    return _Server((host, port), make_handler(app))

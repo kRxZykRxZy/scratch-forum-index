@@ -205,3 +205,39 @@ class NeverZeroWhileScrapingTests(unittest.TestCase):
         self.db._posts_count_samples = []
         self.db._posts_count_total = None
         self.assertEqual(app.posts_per_second(), 30.0)
+
+
+class PrioritySnapshotTests(unittest.TestCase):
+    """Priority routes serve lock-free in-memory snapshot bytes."""
+
+    def test_snapshot_served_without_db_on_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Config(database_path=os.path.join(tmp, "t.db"),
+                                 turso_url="", turso_token=""))
+            db.init_schema()
+            app = App(db, LatestPostsCache(100_000_000))
+            app._priority_snapshot = (b"929349", b"160")
+            # Any DB/compute call on request path would raise here.
+            app.posts_per_second = lambda: (_ for _ in ()).throw(
+                AssertionError("compute on request path"))
+            server = serve(app, "127.0.0.1", 0)
+            # serve() refreshed snapshot; restore known values.
+            app._priority_snapshot = (b"929349", b"160")
+            threading.Thread(target=server.serve_forever,
+                             daemon=True).start()
+            try:
+                port = server.server_address[1]
+                for route, want in (
+                        ("/api/posts-count", "929349"),
+                        ("/api/posts", "929349"),
+                        ("/api/posts-per-second", "160")):
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}{route}",
+                            timeout=5) as resp:
+                        self.assertEqual(resp.read().decode(), want)
+                        self.assertIn("text/plain",
+                                      resp.headers["Content-Type"])
+            finally:
+                app._priority_stop.set()
+                server.shutdown()
+                db.close()

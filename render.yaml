@@ -30,9 +30,9 @@ services:
       - key: SCRAPE_WORKERS
         value: "32"  # mostly network-waiting threads feeding 50 req/s
       - key: SCRAPE_CPU_FRACTION
-        value: "0"  # Render free 0.1 CPU: single-process fallback (local backfill default 1.0)
+        value: "0.7"  # scraper capped 70% CPU, reserve for web/priority endpoints (SCRAPE_PROCESSES=1 keeps single-process)
       - key: SCRAPE_CPU_FRACTION_AFTER_BACKFILL
-        value: "0"  # same fallback after backfill (local default 0.7)
+        value: "0.7"
       - key: SCRAPE_PROCESSES
         value: "1"
       - key: WRITE_CONCURRENCY

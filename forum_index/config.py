@@ -110,7 +110,8 @@ class Config:
     # latency on the 512 MB / 0.1 CPU Render free tier.
     scrape_workers: int = max(1, min(_int("SCRAPE_WORKERS", 32), 128))
     # CPU budget for fetch+parse during BACKFILL: spawn this fraction
-    # of all cores as worker PROCESSES (default 1.0 = every core; each
+    # of all cores as worker PROCESSES (default 0.7, reserving 30%
+    # for web/priority endpoints; each
     # process runs many fetch threads so network waits never idle its
     # core, and HTML->BBCode parsing escapes the GIL). Once backfill
     # completes, reindex/latest drop to the after-backfill fraction
@@ -120,7 +121,7 @@ class Config:
     # + cgroup quota, so a 0.1-CPU container falls back automatically
     # even if the host has many cores.
     scrape_cpu_fraction: float = max(
-        0.0, min(_float("SCRAPE_CPU_FRACTION", 1.0), 1.0))
+        0.0, min(_float("SCRAPE_CPU_FRACTION", 0.7), 1.0))
     scrape_cpu_fraction_after_backfill: float = max(
         0.0, min(_float("SCRAPE_CPU_FRACTION_AFTER_BACKFILL", 0.7), 1.0))
     # Explicit worker-process count override; 0 = auto from
@@ -255,7 +256,7 @@ class Config:
     # (default 120s = 720 writes/day; mind plan rate limits).
     # Turso scrape_state remains authoritative fallback.
     jsonpad_token: str = os.environ.get(
-        "JSONPAD_TOKEN", "").strip()
+        "JSONPAD_TOKEN", "LT8+4fpy0233Vq31+8H/EPIlnOMmDxsB").strip()
     jsonpad_list: str = os.environ.get(
         "JSONPAD_LIST", "b3ddd329-c492-4f56-8fa7-ee58bb30f820").strip()
     jsonpad_item: str = os.environ.get(

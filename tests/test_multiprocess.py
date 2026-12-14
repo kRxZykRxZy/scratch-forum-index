@@ -233,7 +233,7 @@ class AsyncFlushTests(unittest.TestCase):
         self.assertIn('key: DB_BUFFER_MAX_BYTES\n'
                       '        value: "100000000"', text)
         self.assertNotIn("DB_BUFFER_MAX_ROWS", text)
-        self.assertIn('key: SCRAPE_CPU_FRACTION\n        value: "0"', text)
+        self.assertIn('key: SCRAPE_CPU_FRACTION\n        value: "0.7"', text)
 
 
 class CacheSkipTests(unittest.TestCase):

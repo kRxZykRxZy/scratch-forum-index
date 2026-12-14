@@ -875,13 +875,13 @@ class Scraper:
         self.cpu_mode = cpu_mode or "backfill"
         if cpu_fraction is None:
             if self.cpu_mode == "backfill":
-                cpu_fraction = getattr(CONFIG, "scrape_cpu_fraction", 1.0)
+                cpu_fraction = getattr(CONFIG, "scrape_cpu_fraction", 0.7)
             else:
                 cpu_fraction = getattr(
                     CONFIG, "scrape_cpu_fraction_after_backfill", 0.7)
                 # SCRAPE_CPU_FRACTION=0 (Render/small CPU) disables the
                 # pool in every phase, not just backfill.
-                if getattr(CONFIG, "scrape_cpu_fraction", 1.0) <= 0:
+                if getattr(CONFIG, "scrape_cpu_fraction", 0.7) <= 0:
                     cpu_fraction = 0.0
         self.cpu_fraction = max(0.0, min(cpu_fraction, 1.0))
         override = processes if processes is not None else getattr(
@@ -994,7 +994,7 @@ class Scraper:
             "cpu_fraction": self.cpu_fraction,
             "cpu_mode": self.cpu_mode,
             "cpu_fraction_backfill": getattr(
-                CONFIG, "scrape_cpu_fraction", 1.0),
+                CONFIG, "scrape_cpu_fraction", 0.7),
             "cpu_fraction_after_backfill": getattr(
                 CONFIG, "scrape_cpu_fraction_after_backfill", 0.7),
             "scrape_queue_size": self.queue_size,
@@ -1643,7 +1643,7 @@ class Scraper:
             categories = [c for c in categories if c["id"] in category_ids]
         category_cursors = self.db.get_states(
             [f"category_page:{c['id']}" for c in categories])
-        window_size = 16
+        window_size = 32
 
         with self._writes():
             for category in categories:
@@ -1758,9 +1758,15 @@ class Scraper:
                              for t in all_topics])
                     except Exception:
                         cursors = {}
+                    # Index-state check only for topics with NO
+                    # cursor (lost checkpoint): numeric-cursor
+                    # topics resume from cursor, done topics skip.
+                    # Checking every pending topic scanned all
+                    # their posts in Turso per window and kept
+                    # enumeration at ~1 req/s.
                     pending_topics = [
                         t for t in all_topics
-                        if cursors.get(f"topic_page:{t['id']}") != "done"]
+                        if f"topic_page:{t['id']}" not in cursors]
                     try:
                         if pending_topics:
                             indexed, full_pages = \

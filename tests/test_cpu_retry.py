@@ -42,13 +42,13 @@ class CpuBudgetTests(unittest.TestCase):
         self.assertEqual(cpu_worker_count(1.0, cores=4), 4)
         self.assertEqual(cpu_worker_count(1.0, cores=8), 8)
         self.assertEqual(cpu_worker_count(0.7, cores=4), 3)
-        self.assertEqual(CONFIG.scrape_cpu_fraction, 1.0)
+        self.assertEqual(CONFIG.scrape_cpu_fraction, 0.7)
         self.assertEqual(CONFIG.scrape_cpu_fraction_after_backfill, 0.7)
         root = os.path.join(os.path.dirname(__file__), "..")
         for name in (".env", ".env.example"):
             with open(os.path.join(root, name)) as fh:
                 text = fh.read()
-            self.assertIn("SCRAPE_CPU_FRACTION=1.0", text, name)
+            self.assertIn("SCRAPE_CPU_FRACTION=0.7", text, name)
             self.assertIn("SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0.7",
                           text, name)
 
@@ -168,7 +168,7 @@ class RetryResumeTests(unittest.TestCase):
         # Backfill timeout -> resume at 100%; reindex timeout ->
         # resume at 70%. Lifecycle never died.
         self.assertEqual(fractions[:2],
-                         [("backfill", 1.0), ("backfill", 1.0)])
+                         [("backfill", 0.7), ("backfill", 0.7)])
         self.assertIn(("reindex", 0.7), fractions)
         self.assertTrue(self.app.lifecycle["running"])
         self.assertEqual(self.app.lifecycle["last_error"], "")
