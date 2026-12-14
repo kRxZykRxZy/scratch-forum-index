@@ -264,7 +264,7 @@ class Config:
     counterapi_sync_seconds: float = max(
         10.0, min(_float("COUNTERAPI_SYNC_SECONDS", 120.0), 86400.0))
     counterapi_token: str = os.environ.get(
-        "COUNTERAPI_TOKEN", "ut_9GCVHMbAzbwJB6hrjpi1un16x1DvgeGCbJNQyiwR").strip()
+        "COUNTERAPI_TOKEN", "ut_hEagoSSg2lq46disFIIUZqbjRCJk9g8mUCscNCje").strip()
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()

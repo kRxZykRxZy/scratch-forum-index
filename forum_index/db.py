@@ -360,7 +360,7 @@ class TursoClient:
         self.token = token
         self.timeout = 30.0  # Database sets WRITE_PIPELINE_TIMEOUT_SECONDS
 
-    def pipeline(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[list[dict]]:
+    def pipeline(self, statements: Sequence[tuple[str, Sequence[Any]]], timeout: float | None = None) -> list[list[dict]]:
         """Run statements in one pipeline; return rows (list of dicts) per statement."""
         requests = [
             {
@@ -381,7 +381,7 @@ class TursoClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 payload = json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:500]
@@ -489,6 +489,9 @@ class Database:
         self._recent_accepted_post_events: collections.deque = \
             collections.deque()
         self._last_post_activity_at = 0.0
+        self._recent_topic_events: collections.deque = \
+            collections.deque()
+        self._last_topic_activity_at = 0.0
         self._activity_lock = threading.Lock()
         # Live total = DB total + buffered posts not already in DB.
         # With a 10-minute flush the DB count alone sits frozen
@@ -719,16 +722,22 @@ class Database:
                 return candidate
         return home
 
-    def _query_shard(self, index: int, sql: str, args=()):
+    def _query_shard(self, index: int, sql: str, args=(),
+                     timeout: float | None = None):
         try:
-            return self._turso_clients[index].pipeline(
-                [(sql, list(args))])[0]
+            try:
+                return self._turso_clients[index].pipeline(
+                    [(sql, list(args))], timeout=timeout)[0]
+            except TypeError:
+                # Test doubles / older clients without timeout kw.
+                return self._turso_clients[index].pipeline(
+                    [(sql, list(args))])[0]
         except Exception as exc:
             if self._is_turso_limit_error(exc):
                 self._mark_shard_limited(index, exc)
             raise
 
-    def _query_all_shards(self, sql: str, args=()):
+    def _query_all_shards(self, sql: str, args=(), timeout: float | None = None):
         """[(index, rows)] from every available secondary in
         parallel. A failed/limited shard is skipped when at least
         one succeeds (partial merge beats no results); all failing
@@ -739,7 +748,7 @@ class Database:
 
         def run(index):
             try:
-                results[index] = self._query_shard(index, sql, args)
+                results[index] = self._query_shard(index, sql, args, timeout=timeout)
             except Exception as exc:  # noqa: BLE001 - merged below
                 errors[index] = exc
 
@@ -1160,6 +1169,34 @@ class Database:
                 while events and events[0][0] < cutoff:
                     events.popleft()
 
+    def note_topic_activity(self, count: int) -> None:
+        """Enumeration activity (topics seen on list pages).
+        PPS fallback while enumerating already-indexed regions:
+        topics/s activity instead of a frozen 0."""
+        if not count:
+            return
+        at = time.monotonic()
+        with self._activity_lock:
+            self._recent_topic_events.append((at, int(count)))
+            self._last_topic_activity_at = at
+            cutoff = at - 180.0
+            while self._recent_topic_events and \
+                    self._recent_topic_events[0][0] < cutoff:
+                self._recent_topic_events.popleft()
+
+    def _topic_activity_per_second(self, now: float) -> float:
+        with self._activity_lock:
+            if not self._last_topic_activity_at \
+                    or now - self._last_topic_activity_at > 30.0:
+                return 0.0
+            window = [(t, n) for t, n in self._recent_topic_events
+                      if t > now - 30.0]
+            if not window:
+                return 0.0
+            total = sum(n for _t, n in window)
+            span = min(30.0, max(5.0, now - window[0][0]))
+            return total / span
+
     def _activity_posts_per_second(
             self, now: float) -> float:
         """Recent new-post arrival rate (accepted-post rate as a
@@ -1214,9 +1251,16 @@ class Database:
         # 2s for posts/sec (pure in-memory, no Turso reads). Real
         # COUNT only on admin recount.
         self._load_posts_count_state()
+        ticks = 0
         while not self._posts_count_stop.is_set():
             try:
                 self._sample_live_posts()
+                ticks += 1
+                if ticks % 15 == 0 and self.buffering_enabled:
+                    # Keep live total exact: buffered duplicates
+                    # verified out within ~30s, so /api/posts-count
+                    # matches admin total incl. pending/buffered.
+                    self._verify_buffered_posts()
             except Exception:
                 pass
             if self._posts_count_stop.wait(2.0):
@@ -1481,7 +1525,8 @@ class Database:
                          if live_total >= samples[-1][1] - max(
                              1000, samples[-1][1] // 20)
                          else live_total))
-        activity = self._activity_posts_per_second(now)
+        activity = max(self._activity_posts_per_second(now),
+                       self._topic_activity_per_second(now))
         if len(samples) < 2:
             return activity if activity > 0 else None
         latest_at, latest_total = samples[-1]
@@ -1563,7 +1608,10 @@ class Database:
             "approximate": self._posts_count_seeded,
             "seeded": self._posts_count_seeded,
             "estimate_method": "per_category_incremental",
-            "by_category": dict(self._posts_by_category),
+            "by_category": {
+                **dict(self._posts_by_category),
+                **({"buffered": buffered_new}
+                   if buffered_new else {})},
             "counterapi": self._counterapi_status(),
             "posts_per_second": self.posts_per_second(),
         }
@@ -1919,6 +1967,8 @@ class Database:
             self._note_post_activity(len(new_candidates),
                                      len(accepted))
             self._maybe_sample_live_posts()
+        elif table == "topics":
+            self.note_topic_activity(len(accepted))
         return len(accepted)
 
     def _buffer_add_states(self, states: dict[str, str]) -> None:
@@ -3150,7 +3200,8 @@ class Database:
                    f"WHERE key IN ({marks})")
             if self._parallel_secondaries:
                 shard_rows = [row for _idx, rows in
-                              self._query_all_shards(sql, chunk)
+                              self._query_all_shards(
+                                  sql, chunk, timeout=5.0)
                               for row in rows]
             else:
                 shard_rows = self.query(sql, chunk)
@@ -3331,27 +3382,28 @@ class Database:
         if not ids:
             return counts, full
         if self._parallel_secondaries:
-            seen: dict[int, set] = {}
-            page_seen: dict[tuple[int, int], set] = {}
+            # Aggregate in SQL per shard: fetching every post id
+            # of 400 window topics from every shard was the
+            # enumeration bottleneck. COUNT(DISTINCT id) per
+            # shard/page; a redistributed duplicate on two shards
+            # can only inflate a count after a limit event, and
+            # the skip it enables is rechecked by reindex.
             for i in range(0, len(ids), 200):
                 chunk = ids[i:i + 200]
                 marks = ",".join("?" * len(chunk))
                 for _idx, rows in self._query_all_shards(
-                        f"SELECT topic_id, id, position FROM posts "
-                        f"WHERE topic_id IN ({marks})", chunk):
+                        f"SELECT topic_id, CASE WHEN position > 0 "
+                        f"THEN (position - 1) / {per_page} ELSE -1 END "
+                        f"AS pg, COUNT(DISTINCT id) AS n FROM posts "
+                        f"WHERE topic_id IN ({marks}) "
+                        f"GROUP BY topic_id, pg", chunk, timeout=5.0):
                     for row in rows:
                         tid = int(row["topic_id"])
-                        pid = int(row["id"])
-                        seen.setdefault(tid, set()).add(pid)
-                        pos = int(row.get("position") or 0)
-                        if pos > 0:
-                            page_seen.setdefault(
-                                (tid, (pos - 1) // per_page),
-                                set()).add(pid)
-            counts = {tid: len(pids) for tid, pids in seen.items()}
-            for (tid, page), pids in page_seen.items():
-                if len(pids) >= per_page:
-                    full.setdefault(tid, set()).add(page + 1)
+                        counts[tid] = counts.get(tid, 0) + int(row["n"])
+                        if int(row["pg"]) >= 0 and \
+                                int(row["n"]) >= per_page:
+                            full.setdefault(tid, set()).add(
+                                int(row["pg"]) + 1)
         else:
             for i in range(0, len(ids), 200):
                 chunk = ids[i:i + 200]

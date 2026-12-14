@@ -414,7 +414,7 @@ class Fetcher:
     # -- pool ---------------------------------------------------------
     def _checkout(self, key, force_new: bool = False):
         """Return (connection, reused). Waits when the pool is full."""
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 15
         with self._pool_cond:
             while True:
                 now = time.monotonic()
@@ -444,9 +444,9 @@ class Fetcher:
                         pass
                     self._ssl_context = context
                 conn = http.client.HTTPSConnection(
-                    host, port, timeout=20, context=self._ssl_context)
+                    host, port, timeout=8, context=self._ssl_context)
             else:
-                conn = http.client.HTTPConnection(host, port, timeout=20)
+                conn = http.client.HTTPConnection(host, port, timeout=8)
             # Connect now (TLS handshake once per pooled connection)
             # and disable Nagle: small GET + delayed ACK otherwise
             # adds ~40ms to every reused-connection request.
@@ -1623,11 +1623,17 @@ class Scraper:
                      category_ids: list[int] | None = None) -> ScrapeStats:
         """Full crawl, resumable via scrape_state cursors.
 
-        Cursor per category: next topic-list page to process. All
-        topics on a list page are scraped in parallel (every post
-        page); the category cursor advances only after every topic
-        write succeeded, so an interrupted/failed page is retried on
-        the next run and per-topic cursors skip finished pages.
+        Category list pages are fetched in parallel windows
+        (16 pages at once through the shared rate limiter), the
+        window's topics are checked against cursors/index state
+        in ONE bulk query each, and their posts are scraped
+        immediately after each window -- post fetching interleaves
+        with enumeration instead of waiting for a whole category
+        (cat 7 enumeration at ~0.3 pages/s with 0 posts/s was the
+        stall: one list page + two Turso round-trips at a time).
+        The category cursor advances over contiguous complete
+        pages only; an incomplete page holds the cursor there for
+        retry while later topics keep their own done cursors.
         """
         self._active_mode = "backfill"
         started = utcnow()
@@ -1637,6 +1643,7 @@ class Scraper:
             categories = [c for c in categories if c["id"] in category_ids]
         category_cursors = self.db.get_states(
             [f"category_page:{c['id']}" for c in categories])
+        window_size = 16
 
         with self._writes():
             for category in categories:
@@ -1651,75 +1658,108 @@ class Scraper:
                 except ValueError:
                     page = 1
                 pages_done = 0
-                # Next list page prefetched in the background while
-                # this page's topics scrape, so workers never idle
-                # at list-page boundaries. Still rate-limited.
-                prefetched: dict = {}
-
-                def start_prefetch(next_page: int) -> None:
-                    def fetch() -> None:
-                        try:
-                            prefetched["html"] = self.fetcher.get(
-                                f"/discuss/{category['id']}/"
-                                f"?page={next_page}")
-                            self.stats.inc(pages=1)
-                        except BaseException as exc:
-                            prefetched["error"] = exc
-                    prefetched.clear()
-                    prefetched["page"] = next_page
-                    thread = threading.Thread(
-                        target=fetch, name="scrape-list-prefetch",
-                        daemon=True)
-                    prefetched["thread"] = thread
-                    thread.start()
+                known_max: int | None = None
 
                 while not self._stop.is_set():
                     if max_category_pages is not None \
                             and pages_done >= max_category_pages:
                         break
-                    try:
-                        if prefetched.get("page") == page:
-                            prefetched["thread"].join()
-                            if "error" in prefetched:
-                                raise prefetched["error"]
-                            html = prefetched["html"]
-                            prefetched.clear()
-                        else:
-                            html = self.fetcher.get(
-                                f"/discuss/{category['id']}/?page={page}")
-                            self.stats.inc(pages=1)
-                    except urllib.error.HTTPError as exc:
-                        if exc.code == 404:
-                            self.db.set_state(key, "done")
-                            break
-                        raise
-                    topics = parser.parse_topic_list(html, category["id"])
-                    if not topics:
+                    span = window_size
+                    if max_category_pages is not None:
+                        span = min(span,
+                                   max_category_pages - pages_done)
+                    if known_max is not None:
+                        span = min(span, known_max - page + 1)
+                    if span <= 0:
                         self.db.set_state(key, "done")
                         break
-                    # Dedupe topics repeated on one list page.
-                    topics = parser.dedupe_rows(topics)
+                    window_pages = list(range(page, page + span))
+
+                    def fetch_list(p: int):
+                        try:
+                            html = self.fetcher.get(
+                                f"/discuss/{category['id']}/?page={p}")
+                            self.stats.inc(pages=1)
+                            return p, html, None
+                        except BaseException as exc:  # noqa: BLE001
+                            return p, None, exc
+
+                    if len(window_pages) == 1:
+                        results = [fetch_list(window_pages[0])]
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(
+                                max_workers=min(
+                                    len(window_pages),
+                                    max(4, self.workers)),
+                                thread_name_prefix="list-window") as pool:
+                            results = list(pool.map(
+                                fetch_list, window_pages))
+                    results.sort(key=lambda r: r[0])
+
+                    # Truncate at end-of-category / first fetch error;
+                    # pages before it still scrape (interleaved).
+                    page_topics: list[tuple[int, list[dict]]] = []
+                    reached_end = False
+                    fetch_error = None
+                    for p, html, exc in results:
+                        if exc is not None:
+                            if isinstance(exc, urllib.error.HTTPError) \
+                                    and exc.code == 404:
+                                reached_end = True
+                            else:
+                                fetch_error = exc
+                            break
+                        max_page = parser.max_page(html)
+                        if max_page:
+                            known_max = max_page
+                            if p > max_page:
+                                reached_end = True
+                                break
+                        topics = parser.dedupe_rows(
+                            parser.parse_topic_list(
+                                html, category["id"]))
+                        if not topics:
+                            reached_end = True
+                            break
+                        page_topics.append((p, topics))
+                        if known_max is not None and p >= known_max:
+                            reached_end = True
+                            break
+                    if not page_topics:
+                        if reached_end:
+                            self.db.set_state(key, "done")
+                        elif fetch_error is not None:
+                            self.stats.inc(errors=1)
+                            self.log(
+                                f"backfill category {category['id']} "
+                                f"page {page} fetch error, cursor held: "
+                                f"{fetch_error}")
+                        break
+
+                    all_topics: list[dict] = []
+                    seen_topic_ids: set = set()
+                    topic_pages: dict[int, list[int]] = {}
+                    for p, topics in page_topics:
+                        for topic in topics:
+                            topic_pages.setdefault(
+                                topic["id"], []).append(p)
+                            if topic["id"] not in seen_topic_ids:
+                                seen_topic_ids.add(topic["id"])
+                                all_topics.append(topic)
+                    if hasattr(self.db, "note_topic_activity"):
+                        self.db.note_topic_activity(len(all_topics))
                     topic_write = self._submit_write(
-                        lambda topics=topics: (
+                        lambda topics=all_topics: (
                             self.db.upsert_topics(topics),
                             self.stats.inc(topics=len(topics))))
-
-                    cursors = self.db.get_states(
-                        [f"topic_page:{t['id']}" for t in topics])
-                    # Skip topics already fully indexed even if their
-                    # cursor was lost (restart before checkpoints
-                    # persisted): re-scraping them re-upserts only
-                    # duplicates and the posts count stays frozen
-                    # for the whole redo. New replies after this
-                    # list fetch are caught by reindex/latest.
-                    # Only topics without a done cursor need the
-                    # DB post-state check. Querying counts/full
-                    # pages for every topic on every list page made
-                    # already-indexed regions enumerate at ~0.3
-                    # pages/s (Turso round-trips, not Scratch fetch,
-                    # were the bottleneck; posts count looked stuck).
+                    try:
+                        cursors = self.db.get_states(
+                            [f"topic_page:{t['id']}"
+                             for t in all_topics])
+                    except Exception:
+                        cursors = {}
                     pending_topics = [
-                        t for t in topics
+                        t for t in all_topics
                         if cursors.get(f"topic_page:{t['id']}") != "done"]
                     try:
                         if pending_topics:
@@ -1733,16 +1773,19 @@ class Scraper:
                         indexed = {}
                         full_pages = {}
                     states = []
-                    for topic in topics:
+                    skipped_done: set = set()
+                    for topic in all_topics:
                         raw_cursor = cursors.get(
                             f"topic_page:{topic['id']}", "1")
                         if raw_cursor == "done":
+                            skipped_done.add(topic["id"])
                             continue
                         expected = int(topic.get("replies", 0)) + 1
                         if expected > 1 and indexed.get(
                                 topic["id"], 0) >= expected:
                             self.db.set_state(
                                 f"topic_page:{topic['id']}", "done")
+                            skipped_done.add(topic["id"])
                             continue
                         try:
                             start = max(1, int(raw_cursor or 1))
@@ -1757,37 +1800,52 @@ class Scraper:
                             "skip_pages": full_pages.get(
                                 topic["id"], set()),
                         })
-                    if page < parser.max_page(html) \
-                            and not self._stop.is_set() and (
-                                max_category_pages is None
-                                or pages_done + 1 < max_category_pages):
-                        start_prefetch(page + 1)
+                    # Interleave: scrape this window's posts now,
+                    # before enumerating the next window/category.
                     self._scrape_topics_parallel(states)
-                    topic_write.result()  # topics stored before advancing
+                    topic_write.result()
 
-                    incomplete = [s for s in states if not s["done"]]
-                    page += 1
-                    pages_done += 1
-                    if incomplete and not self._stop.is_set():
-                        # Do not advance: retry this list page next run;
-                        # topic cursors skip the pages already stored.
+                    done_topic_ids = skipped_done | {
+                        s["topic"]["id"] for s in states if s["done"]}
+                    first_incomplete = None
+                    for p, topics in page_topics:
+                        if any(t["id"] not in done_topic_ids
+                               for t in topics):
+                            first_incomplete = p
+                            break
+                    pages_done += len(page_topics)
+                    last_page = page_topics[-1][0]
+                    if first_incomplete is not None:
+                        self.db.set_state(key, str(first_incomplete))
                         self.log(
                             f"backfill category {category['id']} "
-                            f"({category['name']}) page {page - 1}: "
-                            f"{len(incomplete)} topic(s) incomplete, "
-                            f"cursor held for retry; posts so far "
+                            f"({category['name']}) pages "
+                            f"{page}-{last_page}: incomplete at page "
+                            f"{first_incomplete}, cursor held there; "
+                            f"posts so far {self.stats.posts}")
+                        break
+                    if fetch_error is not None:
+                        self.db.set_state(key, str(last_page + 1))
+                        self.stats.inc(errors=1)
+                        self.log(
+                            f"backfill category {category['id']} "
+                            f"page {last_page + 1} fetch error, "
+                            f"cursor held: {fetch_error}")
+                        break
+                    if reached_end:
+                        self.db.set_state(key, "done")
+                        self.log(
+                            f"backfill category {category['id']} "
+                            f"({category['name']}) done at page "
+                            f"{last_page}; posts so far "
                             f"{self.stats.posts}")
                         break
-                    if self._stop.is_set():
-                        break
-                    # Checkpoint only after the whole page is stored.
+                    page = last_page + 1
                     self.db.set_state(key, str(page))
-                    self.log(f"backfill category {category['id']} "
-                             f"({category['name']}) page {page - 1} done; "
-                             f"posts so far {self.stats.posts}")
-                    if page > parser.max_page(html):
-                        self.db.set_state(key, "done")
-                        break
+                    self.log(
+                        f"backfill category {category['id']} "
+                        f"({category['name']}) pages done to "
+                        f"{last_page}; posts so far {self.stats.posts}")
         self._record_run("backfill", started)
         if not self._stop.is_set() and self.backfill_status()["complete"]:
             self.db.set_state("backfill_complete_at", utcnow())
