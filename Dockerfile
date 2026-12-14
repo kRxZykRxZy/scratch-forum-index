@@ -1,15 +1,7 @@
-FROM node:20-slim AS frontend
-WORKDIR /app/frontend
-COPY frontend/package*.json ./
-RUN npm install
-COPY frontend/ ./
-RUN npm run build
 FROM python:3.12-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends g++ && rm -rf /var/lib/apt/lists/*
-COPY . .
-COPY --from=frontend /app/frontend/dist ./frontend/dist
-RUN python3 cpp/build.py || true
-ENV SITE_ONLY=1 SCRAPE_MODE=off SCRAPE_ON_START=0 SCRAPE_LIFECYCLE=0 CACHE_MB=100 PORT=8000
-EXPOSE 8000
-CMD ["python3", "app.py"]
+COPY scraper.py scraper_ui.py ./
+ENV DB_ROOT=/db UI_HOST=0.0.0.0 UI_PORT=8010 SCRAPE_RPS=10 SCRAPE_WORKERS=0 SCRAPE_CPU_FRACTION=0.5 SCRAPE_QUEUE_SIZE=5000
+VOLUME ["/db"]
+EXPOSE 8010
+CMD ["python", "scraper_ui.py"]

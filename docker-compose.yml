@@ -1,13 +1,13 @@
 services:
-  site:
-    build: .
-    ports: ["8000:8000"]
-    env_file: [.env]
-    environment: {SITE_ONLY: "1", SCRAPE_MODE: "off", SCRAPE_ON_START: "0", SCRAPE_LIFECYCLE: "0", CACHE_MB: "100"}
-    restart: unless-stopped
   scraper:
-    build: {context: ., dockerfile: Dockerfile.scraper}
-    ports: ["8010:8010"]
-    env_file: [.env]
-    environment: {SITE_ONLY: "0", PUBLIC_PROXIES: "1", SCRAPE_CPU_FRACTION: "1.0", SCRAPE_CPU_FRACTION_AFTER_BACKFILL: "1.0"}
-    restart: unless-stopped
+    build: .
+    ports:
+      - "8010:8010"
+    environment:
+      SCRAPE_RPS: "10"
+      SCRAPE_WORKERS: "0"
+      SCRAPE_CPU_FRACTION: "0.5"
+      SCRAPE_QUEUE_SIZE: "5000"
+    volumes:
+      # Windows: C:/db on the host. Change the left side if needed.
+      - C:/db:/db

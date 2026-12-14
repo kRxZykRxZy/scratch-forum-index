@@ -1,667 +1,234 @@
-#!/usr/bin/env python3
-"""Local scraper web UI with site-admin parity + live controls.
-
-  python3 scraper_ui.py  -> http://localhost:8010
-
-The scraper runs IN-PROCESS (thread + worker processes) sharing one
-Database + latest-posts cache with this UI, so buffer/flush/cache/
-proxy/http stats are the real live values (the old subprocess design
-showed a second process's empty buffer) and controls apply live:
-req/s (shared limiter), workers, flush timing/slices, proxies,
-start/stop/restart per mode, flush now, recount, cache refresh,
-reset cursors. Processes/CPU fraction apply on restart (reported as
-pending). No auth: local only, do not expose publicly.
-"""
+"""Clean dark app-like UI for the filesystem scraper (stdlib only)."""
 from __future__ import annotations
 
-import collections
+import argparse
 import json
 import os
-import threading
-import time
-from datetime import datetime, timezone
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-os.environ["SITE_ONLY"] = "0"
-os.environ.setdefault("PUBLIC_PROXIES", "1")
+from scraper import Config, Scraper, default_db_root
 
-from forum_index.cache import LatestPostsCache
-from forum_index.config import CONFIG
-from forum_index.db import Database, utcnow
-from forum_index.scraper import (ProxyPool, Scraper,
-                                 handle_multiprocessing_helper,
-                                 prepare_multiprocessing)
-
-MODES = ("lifecycle", "backfill", "latest", "reindex", "sample")
-
-# Editable config: name -> (default-from, min, max, kind)
-def _defaults() -> dict:
-    return {
-        "rps": CONFIG.scrape_rps,
-        "workers": CONFIG.scrape_workers,
-        "processes": CONFIG.scrape_processes,  # 0 = auto from CPU %
-        "cpu_fraction": max(CONFIG.scrape_cpu_fraction, 1.0)
-        if os.environ.get("SCRAPE_CPU_FRACTION") else 1.0,
-        "cpu_fraction_after_backfill": 1.0,
-        "threads_per_process": CONFIG.scrape_threads_per_process,
-        "write_concurrency": CONFIG.write_concurrency,
-        "queue_size": CONFIG.scrape_queue_size,
-        "http_connections": CONFIG.scrape_http_connections,
-        "prefetch_pages": CONFIG.scrape_prefetch_pages,
-        "flush_seconds": CONFIG.db_flush_seconds,
-        "flush_slice_rows": CONFIG.db_flush_slice_rows,
-        "buffer_max_mb": round(CONFIG.db_buffer_max_bytes / 1e6, 1),
-        "reindex_interval_minutes": CONFIG.reindex_interval_minutes,
-        "public_proxies": os.environ.get(
-            "PUBLIC_PROXIES", "1").lower() in ("1", "true", "yes"),
-        "proxy_urls": os.environ.get("PROXY_URLS", ""),
-    }
-
-
-RANGES = {  # name: (min, max)
-    "rps": (0.2, 100.0), "workers": (1, 128), "processes": (0, 64),
-    "cpu_fraction": (0.0, 1.0), "cpu_fraction_after_backfill": (0.0, 1.0),
-    "threads_per_process": (0, 64), "write_concurrency": (1, 32),
-    "queue_size": (4, 1024), "http_connections": (1, 512),
-    "prefetch_pages": (0, 4096), "flush_seconds": (0, 3600),
-    "flush_slice_rows": (50, 20000), "buffer_max_mb": (1, 512),
-    "reindex_interval_minutes": (1, 1440),
-}
-
-
-class Controller:
-    def __init__(self, db=None, cache=None, scraper_factory=None):
-        self.logs = collections.deque(maxlen=1000)
-        self.db = db if db is not None else Database(CONFIG)
-        self.cache = cache if cache is not None else LatestPostsCache(
-            CONFIG.cache_max_bytes, CONFIG.cache_body_chars)
-        self._factory = scraper_factory or (
-            lambda **kw: Scraper(self.db, self.cache, log=self.log, **kw))
-        self.config = _defaults()
-        self.db_error = ""
-        try:
-            self.db.init_schema()
-        except Exception as exc:  # bad Turso pair: stay up, show error
-            self.db_error = str(exc)
-            self.log(f"Turso init failed, scraper not started: {exc}")
-        # Admin-persisted req/s (same keys as site admin).
-        try:
-            if self.db.get_state("admin_rps_version", "") == "3":
-                saved = self.db.get_state("admin_rps", "")
-                if saved:
-                    self.config["rps"] = max(0.2, min(float(saved), 100.0))
-        except Exception:
-            pass
-        self.proxies = ProxyPool(self.config["proxy_urls"],
-                                 self.config["public_proxies"])
-        self.scraper = None
-        self.thread = None
-        self.mode = ""
-        self.phase = "idle"
-        self.started_at = ""
-        self.last_error = ""
-        self.cycles = 0
-        self.retry_attempt = 0
-        self.next_run_at = ""
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._stats_cache = (0.0, None)
-
-    def log(self, message) -> None:
-        line = f"{datetime.now(timezone.utc):%H:%M:%S} {message}"
-        self.logs.append(line)
-        print(line, flush=True)
-
-    @property
-    def running(self) -> bool:
-        return bool(self.thread and self.thread.is_alive())
-
-    # -- lifecycle ----------------------------------------------------
-    def _make_scraper(self, mode: str):
-        cfg = self.config
-        fraction = (cfg["cpu_fraction"] if mode in ("backfill", "lifecycle")
-                    else cfg["cpu_fraction_after_backfill"])
-        return self._factory(
-            rps=cfg["rps"], workers=cfg["workers"],
-            write_concurrency=cfg["write_concurrency"],
-            queue_size=cfg["queue_size"], cpu_fraction=fraction,
-            cpu_mode="backfill" if mode in ("backfill", "lifecycle")
-            else mode,
-            processes=cfg["processes"] or None,
-            threads_per_process=cfg["threads_per_process"] or None)
-
-    def start(self, mode: str = "lifecycle") -> dict:
-        if mode not in MODES:
-            return {"ok": False, "error": f"unknown mode {mode!r}"}
-        with self._lock:
-            if self.running:
-                return {"ok": False, "error": f"already running {self.mode}"}
-            if self.db_error:
-                # Retry init: user may have fixed .env pairs.
-                try:
-                    self.db.init_schema()
-                    self.db_error = ""
-                except Exception as exc:
-                    self.db_error = str(exc)
-                    return {"ok": False, "error": self.db_error}
-            self._stop.clear()
-            self.mode = mode
-            self.phase = mode
-            self.started_at = utcnow()
-            self.last_error = ""
-            self.thread = threading.Thread(
-                target=self._run, args=(mode,), daemon=True,
-                name=f"scraper-{mode}")
-            self.thread.start()
-        self.log(f"started {mode}")
-        return {"ok": True, "mode": mode}
-
-    def _run(self, mode: str) -> None:
-        try:
-            if mode == "lifecycle":
-                self._lifecycle()
-            else:
-                self.scraper = self._make_scraper(mode)
-                self._apply_live(self.scraper)
-                fn = getattr(self.scraper, f"run_{mode}")
-                stats = fn()
-                self.log(f"{mode} done: pages={stats.pages} "
-                         f"topics={stats.topics} posts={stats.posts} "
-                         f"errors={stats.errors}")
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.log(f"{mode} failed: {exc}")
-        finally:
-            if self.scraper is not None:
-                try:
-                    self.scraper.close()
-                except Exception:
-                    pass
-            self.phase = "idle"
-            self.next_run_at = ""
-            try:
-                self.db.request_flush_async(reason="scraper-stop")
-            except Exception:
-                pass
-
-    def _lifecycle(self) -> None:
-        attempt = 0
-        while not self._stop.is_set():
-            self.phase = "backfill"
-            self.scraper = self._make_scraper("backfill")
-            self._apply_live(self.scraper)
-            try:
-                self.scraper.run_backfill()
-                if self.scraper.backfill_status()["complete"]:
-                    break
-                if self._stop.is_set():
-                    return
-                raise RuntimeError("backfill incomplete, resuming")
-            except Exception as exc:
-                if self._stop.is_set():
-                    return
-                self.last_error = str(exc)
-                self.retry_attempt = attempt + 1
-                self.log(f"backfill failed, will resume: {exc}")
-                self.scraper.close()
-                if self._stop.wait(min(60, 5 * (attempt + 1))):
-                    return
-                attempt += 1
-        self.scraper.close()
-        while not self._stop.is_set():
-            wait = self.config["reindex_interval_minutes"] * 60
-            self.phase = "waiting"
-            self.next_run_at = datetime.fromtimestamp(
-                time.time() + wait, timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S")
-            if self._stop.wait(wait):
-                return
-            self.phase = "reindex"
-            self.next_run_at = ""
-            self.scraper = self._make_scraper("reindex")
-            self._apply_live(self.scraper)
-            try:
-                stats = self.scraper.run_reindex()
-                self.cycles += 1
-                self.log(f"reindex done: posts={stats.posts} "
-                         f"errors={stats.errors}")
-            except Exception as exc:
-                self.last_error = str(exc)
-                self.log(f"reindex failed: {exc}")
-            finally:
-                self.scraper.close()
-
-    def _apply_live(self, scraper) -> None:
-        cfg = self.config
-        scraper.apply_config({
-            "rps": cfg["rps"], "workers": cfg["workers"],
-            "threads_per_process": cfg["threads_per_process"] or None,
-            "queue_size": cfg["queue_size"],
-            "write_concurrency": cfg["write_concurrency"],
-            "http_connections": cfg["http_connections"],
-            "prefetch_pages": cfg["prefetch_pages"],
-            "proxy_urls": cfg["proxy_urls"],
-            "public_proxies": cfg["public_proxies"]})
-        self.proxies = scraper.fetcher.proxies
-
-    def stop(self) -> dict:
-        self._stop.set()
-        if self.scraper is not None:
-            self.scraper.stop()
-        self.log("stop requested (in-flight pages drain, then flush)")
-        return {"ok": True, "running": self.running}
-
-    def restart(self, mode: str = "") -> dict:
-        mode = mode or self.mode or "lifecycle"
-
-        def _again():
-            self.stop()
-            if self.thread:
-                self.thread.join(timeout=120)
-            self.start(mode)
-        threading.Thread(target=_again, daemon=True).start()
-        return {"ok": True, "restarting": mode}
-
-    # -- controls -------------------------------------------------------
-    def control(self, body: dict) -> dict:
-        action = str(body.get("action", ""))
-        try:
-            if action == "start":
-                return self.start(str(body.get("mode", "lifecycle")))
-            if action == "stop" or action == "pause":
-                return self.stop()
-            if action == "restart":
-                return self.restart(str(body.get("mode", "")))
-            if action == "flush":
-                return {"ok": True, "db_buffer":
-                        self.db.request_flush_async(reason="scraper-ui")}
-            if action == "recount":
-                return {"ok": True,
-                        "posts_count": self.db.refresh_posts_count()}
-            if action == "cache_refresh":
-                return {"ok": True, "cached_posts": self.refresh_cache()}
-            if action == "reset_cursors":
-                if body.get("confirm") is not True:
-                    return {"ok": False,
-                            "error": "reset needs confirm=true"}
-                if self.running:
-                    return {"ok": False,
-                            "error": "stop the scraper before reset"}
-                self.db.flush_buffer(reason="reset-cursors")
-                Scraper(self.db, cpu_fraction=0, processes=1,
-                        log=self.log).reset_cursors()
-                self._stats_cache = (0.0, None)
-                self.log("backfill cursors cleared")
-                return {"ok": True}
-            return {"ok": False, "error": f"unknown action {action!r}"}
-        except Exception as exc:
-            self.last_error = str(exc)
-            return {"ok": False, "error": str(exc)}
-
-    def refresh_cache(self) -> int:
-        try:
-            self.db.request_flush_async(reason="cache_refresh")
-        except Exception:
-            pass
-        fresh = LatestPostsCache(self.cache.max_bytes,
-                                 self.cache.body_chars)
-        offset = 0
-        while True:
-            posts = self.db.latest_posts_page(limit=5000, offset=offset)
-            if not posts:
-                break
-            retained = fresh.add(posts)
-            offset += len(posts)
-            if retained == 0 or len(posts) < 5000:
-                break
-        fresh_ids = {int(p["id"]) for p in fresh.snapshot()}
-        missing = [p for p in self.cache.snapshot()
-                   if int(p["id"]) not in fresh_ids]
-        if missing:
-            fresh.add(missing)
-        return self.cache.adopt(fresh, refreshed_at=utcnow())
-
-    def apply_config(self, body: dict) -> dict:
-        applied, pending, errors = {}, {}, {}
-        for key, value in body.items():
-            if key in RANGES:
-                try:
-                    num = float(value)
-                except (TypeError, ValueError):
-                    errors[key] = "not a number"
-                    continue
-                lo, hi = RANGES[key]
-                num = max(lo, min(num, hi))
-                self.config[key] = (num if key in (
-                    "rps", "cpu_fraction", "cpu_fraction_after_backfill",
-                    "flush_seconds", "buffer_max_mb") else int(num))
-            elif key == "public_proxies":
-                self.config[key] = bool(value)
-            elif key == "proxy_urls":
-                self.config[key] = str(value or "")
-            else:
-                errors[key] = "unknown setting"
-        cfg = self.config
-        # DB flush knobs: live on the shared Database.
-        self.db.flush_seconds = float(cfg["flush_seconds"])
-        self.db.flush_slice_rows = int(cfg["flush_slice_rows"])
-        self.db.buffer_max_bytes = int(cfg["buffer_max_mb"] * 1e6)
-        self.db.write_concurrency = int(cfg["write_concurrency"])
-        try:
-            self.db._flush_deadline = time.monotonic() + max(
-                1.0, self.db.flush_seconds)
-            self.db._flush_wake.set()
-        except Exception:
-            pass
-        applied.update({k: cfg[k] for k in (
-            "flush_seconds", "flush_slice_rows", "buffer_max_mb",
-            "reindex_interval_minutes")})
-        # Proxies: live pool (also the running scraper's, same object
-        # after _apply_live; mp workers restart to pick them up).
-        stats = self.proxies.reconfigure(cfg["proxy_urls"],
-                                         cfg["public_proxies"])
-        applied["proxies"] = {"configured": stats["configured"],
-                              "public_enabled": stats["public_enabled"]}
-        if self.scraper is not None and self.running:
-            result = self.scraper.apply_config(cfg)
-            applied.update(result["applied"])
-            pending.update(result["pending_restart"])
-        else:
-            applied.update({k: cfg[k] for k in (
-                "rps", "workers", "threads_per_process", "queue_size",
-                "write_concurrency", "http_connections",
-                "prefetch_pages")})
-            pending.update({k: cfg[k] for k in (
-                "processes", "cpu_fraction",
-                "cpu_fraction_after_backfill")})
-        if "rps" in body:  # persist like site admin
-            try:
-                self.db.set_state("admin_rps", str(cfg["rps"]),
-                                  immediate=True)
-                self.db.set_state("admin_rps_version", "3",
-                                  immediate=True)
-                applied["rps_persisted"] = True
-            except Exception as exc:
-                errors["rps_persist"] = str(exc)
-        self.log(f"config applied {applied} pending {pending}")
-        return {"ok": not errors, "applied": applied,
-                "pending_restart": pending, "errors": errors,
-                "config": self.public_config()}
-
-    def public_config(self) -> dict:
-        cfg = dict(self.config)
-        urls = [u for u in cfg.pop("proxy_urls").replace(
-            ";", ",").replace("\n", ",").split(",") if u.strip()]
-        cfg["proxy_urls_count"] = len(urls)  # never echo credentials
-        return cfg
-
-    # -- stats (admin parity) ------------------------------------------
-    def _db_snapshot(self) -> dict:
-        now = time.monotonic()
-        at, value = self._stats_cache
-        if value is not None and now - at < 5:
-            return value
-        snap = {"stats": {}, "categories": [], "checkpoints": {},
-                "recent_runs": [], "state": {}, "error": ""}
-        try:
-            snap["stats"] = self.db.stats()
-        except Exception as exc:
-            snap["error"] = str(exc)
-        try:
-            cats = self.db.categories()
-            cursors = self.db.get_states(
-                [f"category_page:{c['id']}" for c in cats])
-            by_cat = (snap["stats"].get("posts_count") or {}).get(
-                "by_category") or {}
-            snap["categories"] = [{
-                "id": c["id"], "name": c.get("name"),
-                "group": c.get("group_name"),
-                "checkpoint": cursors.get(f"category_page:{c['id']}", ""),
-                "posts": by_cat.get(str(c["id"])),
-            } for c in cats]
-            done = sum(1 for c in snap["categories"]
-                       if c["checkpoint"] == "done")
-            snap["checkpoints"] = {
-                "categories_total": len(cats), "categories_done": done,
-                "percent": round(100 * done / len(cats), 1) if cats else 0,
-                "cursors": cursors}
-        except Exception as exc:
-            snap["error"] = snap["error"] or str(exc)
-        try:
-            runs, state = self.db.query_many([
-                ("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 10", []),
-                ("SELECT key, value FROM scrape_state "
-                 "WHERE key NOT LIKE 'topic_page:%' LIMIT 100", [])])
-            snap["recent_runs"] = runs
-            snap["state"] = {r["key"]: r["value"] for r in state}
-            snap["state"].update(self.db.buffered_states())
-        except Exception:
-            pass
-        try:
-            rows = self.db.query(
-                "SELECT COUNT(*) AS n FROM scrape_state "
-                "WHERE key LIKE 'topic_page:%'")
-            snap["checkpoints"]["topic_cursors"] = int(rows[0]["n"])
-        except Exception:
-            snap["checkpoints"]["topic_cursors"] = None
-        self._stats_cache = (now, snap)
-        return snap
-
-    def api(self) -> dict:
-        snap = self._db_snapshot()
-        stats = snap["stats"]
-        try:
-            buffer = self.db.buffer_stats()
-        except Exception as exc:
-            buffer = {"error": str(exc)}
-        try:
-            pps = self.db.posts_per_second() or 0
-        except Exception:
-            pps = 0
-        scraper_status = (self.scraper.status()
-                          if self.scraper is not None else None)
-        proxies = (scraper_status["proxies"] if scraper_status
-                   else self.proxies.stats())
-        errors = [e for e in (self.db_error, self.last_error,
-                              snap["error"], stats.get("stats_error"),
-                              buffer.get("last_flush_error"),
-                              (stats.get("posts_count") or {}).get("error"))
-                  if e]
-        return {
-            "ok": True, "running": self.running, "mode": self.mode,
-            "phase": self.phase, "started_at": self.started_at,
-            "next_run_at": self.next_run_at, "cycles": self.cycles,
-            "retry_attempt": self.retry_attempt,
-            "db_error": self.db_error, "last_error": self.last_error,
-            "errors": errors,
-            "posts": stats.get("posts"), "pps": round(float(pps), 2),
-            "buffered": buffer.get("buffered_total"),
-            "stats": stats, "categories": snap["categories"],
-            "checkpoints": snap["checkpoints"],
-            "recent_runs": snap["recent_runs"], "state": snap["state"],
-            "db_buffer": buffer,
-            "cache": self.cache.stats(),
-            "proxies": proxies,
-            "scraper": scraper_status,
-            "turso_rollover": (self.db.rollover_stats()
-                               if hasattr(self.db, "rollover_stats")
-                               else {}),
-            "config": self.public_config(),
-            "logs": list(self.logs)[-200:],
-        }
-
-
-PAGE = """<!doctype html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Scratch Forum Scraper</title><style>
-body{font-family:system-ui;background:#0b0e1a;color:#eee;margin:0;padding:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.card{background:#151a2e;border:1px solid #26304f;border-radius:12px;padding:12px;margin:10px 0}
-.big{font-size:26px;font-weight:800}.muted{color:#9aa7c7;font-size:12px}
-button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 12px;margin:2px;cursor:pointer}
-button.alt{background:#334155}button.danger{background:#b91c1c}button.warn{background:#b45309}
-input,select,textarea{background:#0b0e1a;color:#eee;border:1px solid #334155;border-radius:6px;padding:6px;width:110px}
-label{display:inline-block;margin:4px 8px 4px 0;font-size:13px;color:#cbd5e1}
-table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:4px 8px;border-bottom:1px solid #26304f;text-align:left}
-pre{white-space:pre-wrap;max-height:300px;overflow:auto;font-size:12px}
-.err{color:#f87171}.ok{color:#4ade80}details{margin:8px 0}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,Segoe UI,sans-serif;
+background:#0b0e14;color:#e6e9f0}header{position:sticky;top:0;z-index:2;
+display:flex;gap:12px;align-items:center;padding:14px 20px;
+background:rgba(11,14,20,.92);backdrop-filter:blur(8px);
+border-bottom:1px solid #1e2534}h1{font-size:17px;margin:0}
+.dot{width:10px;height:10px;border-radius:50%;background:#5b6474}
+.dot.on{background:#34d399;box-shadow:0 0 10px #34d39988}
+main{max-width:1180px;margin:auto;padding:18px;display:grid;gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px}
+.card{background:#121722;border:1px solid #1e2534;border-radius:14px;padding:16px}
+.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;
+color:#8b94a7;margin:0 0 10px}.big{font-size:28px;font-weight:700}
+.sub{color:#8b94a7;font-size:12px;margin-top:4px;word-break:break-all}
+button{background:#2563eb;color:#fff;border:0;border-radius:9px;
+padding:9px 16px;font-weight:600;cursor:pointer}button:hover{background:#1d4ed8}
+button.ghost{background:#1c2333;color:#e6e9f0}button.danger{background:#b91c1c}
+.row{display:flex;gap:9px;flex-wrap:wrap;align-items:end}
+label{display:grid;gap:4px;color:#8b94a7;font-size:12px}
+input,select{background:#0b0e14;color:#e6e9f0;border:1px solid #2a3348;
+border-radius:8px;padding:8px 10px;min-width:90px}input.wide{min-width:230px}
+table{width:100%;border-collapse:collapse}td,th{padding:6px 8px;text-align:left;
+border-bottom:1px solid #1e2534}th{color:#8b94a7;font-size:12px}
+pre{margin:0;max-height:240px;overflow:auto;white-space:pre-wrap;
+font:12px ui-monospace,Consolas,monospace;color:#aeb8cc}
+.warn{border-color:#7c2d12;background:#1c120c;color:#fdba74}
+canvas{width:100%;height:110px;display:block}
+.bar{height:8px;background:#1c2333;border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:#34d399;width:0;transition:width .4s}
 </style></head><body>
-<h1>Scratch Forum Scraper</h1><div id=err class=err></div>
-<div class=grid id=cards></div>
-<div class=card><h3>Controls</h3>
-<select id=mode><option>lifecycle</option><option>backfill</option>
-<option>latest</option><option>reindex</option><option>sample</option></select>
-<button onclick="ctl('start')">Start</button>
-<button class=warn onclick="ctl('stop')">Stop / pause</button>
-<button class=alt onclick="ctl('restart')">Restart</button>
-<button class=alt onclick="ctl('flush')">Flush now</button>
-<button class=alt onclick="ctl('recount')">Recount</button>
-<button class=alt onclick="ctl('cache_refresh')">Refresh cache</button>
-<button class=danger onclick="resetCursors()">Reset cursors</button>
-<span id=notice class=ok></span></div>
-<div class=card><h3>Live config</h3><div id=cfg></div>
-<label>proxy URLs (comma/line, credentials never shown back)<br>
-<textarea id=proxy_urls rows=3 style="width:90%"></textarea></label>
-<label><input type=checkbox id=public_proxies style="width:auto"> public proxies</label>
-<button onclick="applyCfg()">Apply live</button>
-<span class=muted>req/s, workers, flush, proxies apply now;
-processes/CPU apply on restart.</span></div>
-<div class=card><h3>Buffer / flush</h3><div id=buffer></div></div>
-<div class=card><h3>Cache / proxies / HTTP / CPU</h3><div id=detail></div></div>
-<div class=card><h3>Categories + checkpoints</h3><div id=cats></div></div>
-<div class=card><h3>Recent runs</h3><div id=runs></div></div>
-<div class=card><h3>Errors</h3><div id=errors class=err></div></div>
-<div class=card><h3>Logs</h3><pre id=logs></pre></div>
-<details><summary>Raw JSON</summary><pre id=raw></pre></details>
-<script>
-const FIELDS=[["rps","req/s"],["workers","workers"],["processes","processes (0=auto)"],
-["cpu_fraction","CPU fraction"],["cpu_fraction_after_backfill","CPU after backfill"],
-["threads_per_process","threads/process"],["write_concurrency","write concurrency"],
-["queue_size","queue size"],["http_connections","HTTP connections"],
-["prefetch_pages","prefetch pages"],["flush_seconds","flush seconds"],
-["flush_slice_rows","flush slice rows"],["buffer_max_mb","buffer cap MB"],
-["reindex_interval_minutes","reindex interval min"]];
-cfg.innerHTML=FIELDS.map(([k,l])=>`<label>${l}<br><input id=c_${k} type=number step=any></label>`).join('');
-let cfgLoaded=false;
-const fmt=n=>n==null?'—':Number(n).toLocaleString();
-async function post(path,body){let r=await fetch(path,{method:'POST',
- headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- let d=await r.json(); notice.textContent=JSON.stringify(d).slice(0,300); refresh(); return d}
-const ctl=a=>post('/api/control',{action:a,mode:mode.value});
-const resetCursors=()=>{if(confirm('Clear all backfill cursors?'))
- post('/api/control',{action:'reset_cursors',confirm:true})};
-function applyCfg(){let b={public_proxies:public_proxies.checked};
- for(let[k]of FIELDS)b[k]=Number(document.getElementById('c_'+k).value);
- if(proxy_urls.value.trim())b.proxy_urls=proxy_urls.value;
- post('/api/config',b)}
-async function refresh(){try{let d=await(await fetch('/api')).json();
- err.textContent=d.db_error?('DB ERROR: '+d.db_error):'';
- let s=d.stats||{},b=d.db_buffer||{},c=d.cache||{},p=d.proxies||{},sc=d.scraper||{};
- cards.innerHTML=[["Posts",fmt(d.posts)],["Posts/s",d.pps],
-  ["Status",(d.running?d.mode+' / '+d.phase:'idle')],
-  ["Topics / categories",fmt(s.topics)+' / '+fmt(s.categories)],
-  ["Buffered",fmt(b.buffered_total)],["Cache",fmt(c.cached_posts)+' posts'],
-  ["Req/s",sc.rps??d.config.rps],["Measured req/s",sc.rps_measured??'—'],
-  ["Backfill",(d.checkpoints.categories_done??'—')+'/'+
-   (d.checkpoints.categories_total??'—')+' cats'],
-  ["Proxies",p.healthy+'/'+p.configured+' healthy']]
-  .map(([k,v])=>`<div class=card><div class=muted>${k}</div><div class=big>${v}</div></div>`).join('');
- buffer.innerHTML=`${fmt(b.buffered_posts)} posts · ${fmt(b.buffered_topics)} topics · `+
-  `${fmt(b.buffered_categories)} categories · ${fmt(b.buffered_states)} checkpoints · `+
-  `~${((b.buffer_approx_bytes||0)/1e6).toFixed(1)}/${fmt((b.buffer_max_bytes||0)/1e6)} MB<br>`+
-  `flushing=${b.flushing} progress=${JSON.stringify(b.flush_progress||{})}<br>`+
-  `last flush ${b.last_flush_at||'—'} (${b.last_flush_reason||''}, ${fmt(b.last_flush_rows)} rows) · `+
-  `next ${b.next_flush_at||'—'} (in ${b.seconds_until_flush??'—'}s) · `+
-  `${fmt(b.flush_count)} flushes · ${fmt(b.flushed_rows_total)} rows written · `+
-  `queued ${b.flush_queued_requests??0} · slice ${fmt(b.flush_slice_rows)} · `+
-  `write concurrency ${b.write_concurrency}`;
- detail.innerHTML=`cache ~${(c.cache_mb??0).toFixed(1)}/${c.cache_budget_mb} MB · `+
-  `${c.cache_index} · refreshed ${c.cache_refreshed_at||'—'}<br>`+
-  `proxies ok=${p.ok} fail=${p.fail} public=${p.public_enabled} `+
-  (p.proxies||[]).map(x=>`${x.host||'?'}:${x.port||''} ok=${x.ok} fail=${x.fail} backoff=${x.backoff_s}s`).join(' · ')+
-  `<br>CPU ${sc.cpu_fraction??'—'} of ${sc.cpu_cores??'—'} cores · `+
-  `${sc.scrape_processes??'—'} processes x ${sc.scrape_threads_per_process??'—'} threads · `+
-  `multiprocess=${sc.scrape_multiprocess} pool=${JSON.stringify(sc.pool)}<br>`+
-  `run ${JSON.stringify(sc.run_stats||{})} queue depth ${sc.write_queue_depth??'—'}<br>`+
-  `HTTP ${JSON.stringify((sc.http||{}))}<br>Turso ${JSON.stringify(d.turso_rollover)}`;
- cats.innerHTML='<table><tr><th>ID</th><th>Category</th><th>Group</th>'+
-  '<th>Checkpoint</th><th>Posts</th></tr>'+(d.categories||[]).map(x=>
-  `<tr><td>${x.id}</td><td>${x.name||''}</td><td>${x.group||''}</td>`+
-  `<td>${x.checkpoint||'—'}</td><td>${fmt(x.posts)}</td></tr>`).join('')+
-  `</table><div class=muted>topic cursors ${fmt(d.checkpoints.topic_cursors)} · `+
-  `state ${JSON.stringify(d.state)}</div>`;
- runs.innerHTML=(d.recent_runs||[]).map(r=>`<div>${r.mode} · ${r.finished_at||'running'} · `+
-  `${fmt(r.pages)} pages · ${fmt(r.topics)} topics · ${fmt(r.posts)} posts · ${fmt(r.errors)} errors</div>`).join('')||'none';
- errors.textContent=(d.errors||[]).join('\\n')||'none';
- logs.textContent=(d.logs||[]).join('\\n');
- raw.textContent=JSON.stringify(d,null,1).slice(0,20000);
- if(!cfgLoaded){cfgLoaded=true;for(let[k]of FIELDS)
-   document.getElementById('c_'+k).value=d.config[k];
-   public_proxies.checked=!!d.config.public_proxies}
-}catch(e){err.textContent=String(e)}}
-refresh();setInterval(refresh,2000);
+<header><span class="dot" id="dot"></span><h1>Scratch Forum Scraper</h1>
+<span class="sub" id="phase">idle</span><span style="flex:1"></span>
+<button id="start">Start</button><button class="danger" id="stop">Stop</button>
+</header><main>
+<div class="card warn"><b>Filesystem only.</b> One file per post:
+<code id="layout"></code>. Millions of files will be slow to list, back up
+and scan — use an SSD and exclude the folder from antivirus real-time scans.
+Resume is by existing files; nothing is stored in a database.
+Live total is in <code>counter.txt</code> in the DB root.</div>
+<section class="grid" id="stats"></section>
+<section class="card"><h2>Posts / second (new files) &amp; requests / second</h2>
+<canvas id="chart" width="1000" height="220"></canvas>
+<div class="sub"><span style="color:#34d399">— posts/s</span>
+<span style="color:#60a5fa">— req/s</span></div></section>
+<section class="card"><h2>Controls</h2><div class="row">
+<label>Req/s (live)<input id="rps" type="number" step="0.5" min="0.1"></label>
+<label>Workers (0 = auto)<input id="workers" type="number" min="0" max="256"></label>
+<label>CPU %<input id="cpu" type="number" min="5" max="100"></label>
+<label>Queue<input id="queue" type="number" min="8"></label>
+<label>Mode<select id="mode"><option>backfill</option><option>latest</option>
+</select></label>
+<label>Categories (blank = all)<input id="categories" placeholder="5,6,7"></label>
+<label>Max topics (0 = ∞)<input id="max_topics" type="number" min="0"></label>
+<label>DB root<input id="db_root" class="wide"></label>
+<label>Proxies (one per line)<input id="proxies" class="wide"
+placeholder="http://host:port"></label>
+<button id="apply">Apply</button>
+<button class="ghost" id="count">Count files on disk (slow)</button>
+</div><div class="sub">Req/s applies instantly. Workers / DB root / mode /
+categories apply on next Start. Proxy credentials are never shown back.</div>
+</section>
+<section class="card"><h2>Progress</h2>
+<div class="bar"><i id="catbar"></i></div><div class="sub" id="cattext"></div>
+<table><thead><tr><th>Category</th><th>Name</th><th>Topics seen</th>
+<th>Forum posts</th><th>Done</th></tr></thead><tbody id="cats"></tbody></table>
+</section>
+<section class="card"><h2>Logs</h2><pre id="logs"></pre></section>
+<section class="card"><h2>Errors</h2><pre id="errors"></pre></section>
+</main><script>
+const $=id=>document.getElementById(id), hist=[];
+const fmt=n=>(n??0).toLocaleString();
+async function post(path,body){await fetch(path,{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});tick()}
+$('start').onclick=()=>post('/api/control',{action:'start'});
+$('stop').onclick=()=>post('/api/control',{action:'stop'});
+$('count').onclick=()=>post('/api/control',{action:'count'});
+$('apply').onclick=()=>post('/api/config',{rps:+$('rps').value,
+workers:+$('workers').value,cpu_fraction:+$('cpu').value/100,
+queue_size:+$('queue').value,mode:$('mode').value,
+categories:$('categories').value,max_topics:+$('max_topics').value,
+db_root:$('db_root').value,proxies:$('proxies').value});
+let filled=false;
+function card(t,v,s){return `<div class="card"><h2>${t}</h2>
+<div class="big">${v}</div><div class="sub">${s||''}</div></div>`}
+function draw(){const c=$('chart'),x=c.getContext('2d');
+x.clearRect(0,0,c.width,c.height);if(hist.length<2)return;
+const max=Math.max(1,...hist.flatMap(h=>[h[0],h[1]]));
+[['#34d399',0],['#60a5fa',1]].forEach(([col,i])=>{x.strokeStyle=col;
+x.lineWidth=3;x.beginPath();hist.forEach((h,j)=>{
+const px=j/(119)*c.width,py=c.height-8-(h[i]/max)*(c.height-20);
+j?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
+async function tick(){try{const s=await(await fetch('/api')).json();
+$('dot').className='dot'+(s.running?' on':'');
+$('phase').textContent=s.phase+(s.current_category?
+` · category ${s.current_category}`:'')+(s.current_topic?
+` · topic ${s.current_topic}`:'');
+$('layout').textContent=s.config.db_root+'/<category>/<topic>/<post>.jsonl';
+if(!filled){filled=true;$('rps').value=s.config.rps;
+$('workers').value=s.config.workers;$('cpu').value=Math.round(s.config.cpu_fraction*100);$('queue').value=s.config.queue_size;$('mode').value=s.config.mode;
+$('categories').value=(s.config.categories||[]).join(',');
+$('max_topics').value=s.config.max_topics;$('db_root').value=s.config.db_root}
+hist.push([s.posts_per_second,s.measured_rps]);if(hist.length>120)hist.shift();
+draw();
+const disk=s.disk_count?fmt(s.disk_count.posts)+' files on disk':'not counted';
+$('stats').innerHTML=[
+card('Total posts',fmt(s.counter_total),s.counter_path+' · live counter'),
+card('Posts written',fmt(s.posts_written),'this run · '+disk),
+card('Posts / second',s.posts_per_second,'new files only'),
+card('Requests / second',s.measured_rps,fmt(s.requests)+' total'),
+card('Skipped existing',fmt(s.posts_skipped_existing),'resume by files'),
+card('Topics done',fmt(s.topics_done),fmt(s.topics_seen)+' seen · '+
+fmt(s.topics_skipped_complete)+' already complete'),
+card('Categories',fmt(s.categories_done)+' / '+fmt(s.categories_total),''),
+card('Errors',fmt(s.request_errors),(s.blocked_for_seconds?('blocked '+s.blocked_for_seconds+'s · streak '+s.block_streak+' · '):'')+(s.last_error||'')),
+card('Queue',fmt(s.queue_depth),'max '+fmt(s.config.queue_size)+' · '+s.config.effective_workers+' workers · '+Math.round(s.config.cpu_fraction*100)+'% CPU'),
+card('DB root',s.config.db_root,'<category>/<topic>/<post>.jsonl')
+].join('');
+const pct=s.categories_total?100*s.categories_done/s.categories_total:0;
+$('catbar').style.width=pct+'%';
+$('cattext').textContent=fmt(s.categories_done)+' of '+
+fmt(s.categories_total)+' categories';
+$('cats').innerHTML=(s.categories||[]).map(c=>`<tr><td>${c.id}</td>
+<td>${c.name}</td><td>${fmt(c.topics_seen)}</td><td>${fmt(c.post_count)}</td>
+<td>${c.done?'✓':''}</td></tr>`).join('');
+$('logs').textContent=(s.logs||[]).join('\n');
+$('errors').textContent=(s.errors||[]).join('\n')||'none';
+}catch(e){$('phase').textContent='UI disconnected'}}
+tick();setInterval(tick,1000);
 </script></body></html>"""
 
 
-def make_handler(controller: Controller):
+def make_handler(scraper):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def _send(self, body: bytes, content_type: str):
-            self.send_response(200)
+        def _send(self, body, content_type="application/json", status=200):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body)
+            raw = body.encode() if isinstance(body, str) else body
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path.split("?")[0] == "/api":
-                self._send(json.dumps(controller.api(),
-                                      default=str).encode(),
-                           "application/json")
+            if self.path in ("/", "/index.html"):
+                self._send(PAGE, "text/html; charset=utf-8")
+            elif self.path == "/api":
+                self._send(scraper.snapshot())
+            elif self.path == "/health":
+                s = scraper.snapshot()
+                self._send({"ok": True, "running": s["running"],
+                            "counter_total": s["counter_total"],
+                            "counter_path": s["counter_path"],
+                            "posts_written": s["posts_written"],
+                            "posts_per_second": s["posts_per_second"]})
             else:
-                self._send(PAGE.encode(), "text/html")
+                self._send({"error": "not found"}, status=404)
 
         def do_POST(self):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
+                data = json.loads(self.rfile.read(length) or b"{}")
             except Exception:
-                body = {}
-            path = self.path.split("?")[0]
-            if path == "/api/config":
-                result = controller.apply_config(body)
-            elif path == "/api/control":
-                result = controller.control(body)
-            elif path == "/start":  # backwards compat
-                result = controller.start(
-                    str(body.get("mode", "lifecycle")))
-            elif path == "/stop":
-                result = controller.stop()
+                data = {}
+            if self.path == "/api/control":
+                action = data.get("action")
+                if action == "start":
+                    scraper.start()
+                elif action == "stop":
+                    scraper.stop()
+                elif action == "count":
+                    scraper.count_disk()
+                else:
+                    return self._send({"error": "unknown action"}, status=400)
+                self._send({"ok": True})
+            elif self.path == "/api/config":
+                self._send({"ok": True, "config": scraper.update_config(data)})
             else:
-                result = {"ok": False, "error": "unknown path"}
-            self._send(json.dumps(result, default=str).encode(),
-                       "application/json")
+                self._send({"error": "not found"}, status=404)
 
     return Handler
 
 
-def main() -> None:
-    if handle_multiprocessing_helper():
-        return
-    prepare_multiprocessing()
-    controller = Controller()
-    port = int(os.environ.get("SCRAPER_UI_PORT", "8010"))
-    print(f"scraper UI http://localhost:{port}", flush=True)
-    if os.environ.get("SCRAPER_AUTOSTART", "1") == "1" \
-            and not controller.db_error:
-        controller.start(os.environ.get("SCRAPE_MODE", "lifecycle")
-                         if os.environ.get("SCRAPE_MODE") in MODES
-                         else "lifecycle")
-    ThreadingHTTPServer(("0.0.0.0", port),
-                        make_handler(controller)).serve_forever()
+def serve(scraper, host="127.0.0.1", port=8010, autostart=True):
+    if autostart:
+        scraper.start()
+    server = ThreadingHTTPServer((host, port), make_handler(scraper))
+    print(f"Scraper UI http://{host}:{port}  db root {scraper.config.db_root}",
+          flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        scraper.stop()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Scratch forum scraper UI")
+    p.add_argument("--db-root", default=default_db_root())
+    p.add_argument("--rps", type=float,
+                   default=float(os.environ.get("SCRAPE_RPS", 10)))
+    p.add_argument("--workers", type=int,
+                   default=int(os.environ.get("SCRAPE_WORKERS", 0)))
+    p.add_argument("--host", default=os.environ.get("UI_HOST", "127.0.0.1"))
+    p.add_argument("--port", type=int,
+                   default=int(os.environ.get("UI_PORT", 8010)))
+    p.add_argument("--no-autostart", action="store_true")
+    a = p.parse_args(argv)
+    cfg = Config.from_env()
+    cfg.db_root, cfg.rps, cfg.workers = a.db_root, a.rps, a.workers
+    serve(Scraper(cfg), host=a.host, port=a.port,
+          autostart=not a.no_autostart)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    if any("multiprocessing" in x or "tracker_fd" in x for x in sys.argv):
+        sys.exit(0)
+    raise SystemExit(main())
