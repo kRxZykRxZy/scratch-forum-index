@@ -191,7 +191,7 @@ struct Config {
     // cannot silently re-enable proxy routes.
     bool geonix = envl("PROXIES", 0) != 0;
     long geonix_limit = envl("GEONIX_LIMIT", 200);
-    long hedge_ms = envl("HEDGE_MS", 2500);  // hedge slow fetches
+    long hedge_ms = envl("HEDGE_MS", 3000);  // hedge slow fetches
     // Cloudflare WARP (unauthenticated wgcf registration) via userspace
     // wireproxy SOCKS5; direct is the fallback route.
     bool warp = envl("WARP", 1) != 0;
@@ -271,13 +271,13 @@ struct Stats {
 struct Limiter {
     std::mutex mu;
     double tokens = 4;
-    double cur = 25;
+    double cur = 18;
     Clock::time_point last = Clock::now();
     double rate() { std::lock_guard<std::mutex> lk(mu); return cur; }
     void feedback(bool good, bool bad) {
         std::lock_guard<std::mutex> lk(mu);
         if (good) cur = std::min<double>(CFG.rps, cur + 0.4);
-        else if (bad) cur = std::max(10.0, cur * 0.97);
+        else if (bad) cur = std::max(8.0, cur * 0.96);
     }
     void wait() {
         for (;;) {
@@ -657,7 +657,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             std::thread([shared, url, route] {
                 // Cap concurrent fetches: detached hedge/retry threads
                 // otherwise pile past the worker count and thrash TLS.
-                while (g_inflight.load() >= 28)
+                while (g_inflight.load() >= 24)
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(50));
                 g_inflight++;
@@ -1251,6 +1251,9 @@ static CatDb* open_cat(int cat) {
         return nullptr;
     }
     sqlite3_busy_timeout(c->db, 30000);
+    sqlite3_exec(c->db,
+        "ALTER TABLE topics ADD COLUMN pages INTEGER DEFAULT 0",
+        nullptr, nullptr, nullptr);  // error if exists: fine
     exec_sql(c->db,
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
         "PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;"
@@ -1370,6 +1373,33 @@ static long long topic_page_count(int cat, long long topic, int page) {
     sqlite3_finalize(st);
     return n;
 }
+
+static int topic_known_pages(int cat, long long topic) {
+    CatDb* c = open_cat(cat);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db, "SELECT pages FROM topics WHERE id=?",
+                       -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, topic);
+    int n = (st && sqlite3_step(st) == SQLITE_ROW)
+                ? sqlite3_column_int(st, 0) : 0;
+    sqlite3_finalize(st);
+    return n;
+}
+static void topic_set_pages(int cat, long long topic, int pages) {
+    CatDb* c = open_cat(cat);
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->mu);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(c->db, "UPDATE topics SET pages=? WHERE id=?",
+                       -1, &st, nullptr);
+    sqlite3_bind_int(st, 1, pages);
+    sqlite3_bind_int64(st, 2, topic);
+    if (st) sqlite3_step(st);
+    sqlite3_finalize(st);
+    c->dirty = true;
+}
 static std::string meta_get(int cat, const std::string& key) {
     CatDb* c = open_cat(cat);
     if (!c) return "";
@@ -1482,7 +1512,7 @@ static std::vector<long long> pending_topics(int cat, int limit) {
     std::lock_guard<std::mutex> lk(c->mu);
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(c->db,
-        "SELECT id FROM topics WHERE done=0 ORDER BY rowid LIMIT ?",
+        "SELECT id FROM topics WHERE done=0 ORDER BY id DESC LIMIT ?",
         -1, &st, nullptr);
     sqlite3_bind_int(st, 1, limit);
     while (st && sqlite3_step(st) == SQLITE_ROW)
@@ -2035,6 +2065,20 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
     if (!force && topic_is_done(cat, topic)) return true;
     std::string url = std::string(BASE) + "/discuss/topic/" +
                       std::to_string(topic) + "/";
+    int known = force ? 0 : topic_known_pages(cat, topic);
+    if (known > 0 && topic_page_count(cat, topic, 1) >= 20) {
+        bool complete = true;
+        for (int page = 2; page <= known; ++page) {
+            if (topic_page_count(cat, topic, page) >= 20) continue;
+            Response r = fetch(url + "?page=" + std::to_string(page));
+            if (r.status != 200) { complete = false; continue; }
+            batch_posts(cat, parse_posts(r.body, topic, cat, page,
+                                         parse_title(r.body)));
+        }
+        flush_batch();
+        if (complete) { mark_topic_done(cat, topic); STATS.topics_done++; }
+        return complete;
+    }
     Response first = fetch(url);
     if (first.status == 404) {  // deleted topic: never retry
         mark_topic_done(cat, topic);
@@ -2043,6 +2087,7 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
     if (first.status != 200) return false;
     std::string title = parse_title(first.body);
     int pages = max_page(first.body);
+    topic_set_pages(cat, topic, pages);
     long long have = topic_post_count(cat, topic);
     std::vector<Post> first_posts =
         parse_posts(first.body, topic, cat, 1, title);
@@ -2345,7 +2390,7 @@ static void producer_loop() {
     // them. Each thread stays in backfill for its categories until
     // enumeration is complete and no pending topics remain; only
     // then does it reindex. Failed categories retry in backfill.
-    const int P = 6;
+    const int P = 4;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
@@ -2463,7 +2508,7 @@ int main() {
     }
     // Cap workers: 96 threads + hedge threads on Render free
     // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 20);
+    int workers = std::min(CFG.workers, 16);
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
