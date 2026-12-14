@@ -16,7 +16,7 @@ from forum_index import cpp_hot
 from forum_index.cache import LatestPostsCache
 from forum_index.config import CONFIG
 from forum_index.db import Database
-from forum_index.scraper import Scraper
+from forum_index.scraper import Scraper, prepare_multiprocessing
 from forum_index.web import App, serve
 
 
@@ -91,4 +91,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    prepare_multiprocessing()
     main()

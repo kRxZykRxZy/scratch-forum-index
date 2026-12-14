@@ -73,6 +73,8 @@ import socket
 import ssl
 import zlib
 import random
+import re
+import sys
 import threading
 import time
 import http.client
@@ -85,7 +87,79 @@ from . import parser
 from .config import CONFIG
 from .db import Database, utcnow
 
+
 BASE = "https://scratch.mit.edu"
+
+
+def multiprocessing_helper_action(argv=None):
+    """Detect spawn/resource-tracker re-exec of a frozen binary.
+
+    PyInstaller onefile + spawn re-runs the exe with helper argv
+    (``--multiprocessing-fork tracker_fd=14 ...`` or
+    ``-c "from multiprocessing.resource_tracker import main;main(3)"``).
+    Without interception argparse sees those as the mode positional
+    ("invalid choice: 'from multiprocessing.resource_tracker...'")
+    and every worker dies. Returns ("fork", None),
+    ("resource_tracker", fd) or None for a normal invocation.
+    """
+    args = [str(a) for a in (sys.argv[1:] if argv is None else argv)]
+    joined = " ".join(args)
+    if "--multiprocessing-fork" in args:
+        return ("fork", None)
+    if "multiprocessing.resource_tracker" in joined:
+        match = re.search(r"main\(\s*(\d+)\s*\)", joined)
+        return ("resource_tracker", int(match.group(1)) if match else None)
+    if any(a.startswith("tracker_fd=") for a in args):
+        return ("fork", None)
+    return None
+
+
+def handle_multiprocessing_helper(argv=None) -> bool:
+    """Run a spawn/resource-tracker helper invocation; True if handled.
+
+    Call FIRST in every entry point, before argparse. freeze_support()
+    runs the fork child / tracker for --multiprocessing-fork; the
+    bare ``-c ...resource_tracker...`` form (tracker_fd=...) is run
+    directly because freeze_support only recognises the fork flag.
+    """
+    action = multiprocessing_helper_action(argv)
+    if action is None:
+        return False
+    kind, fd = action
+    if kind == "resource_tracker" and fd is not None:
+        from multiprocessing import resource_tracker
+        resource_tracker.main(fd)
+        return True
+    multiprocessing.freeze_support()
+    return True
+
+
+def prepare_multiprocessing() -> None:
+    """freeze_support + spawn start method, safe to call repeatedly."""
+    handle_multiprocessing_helper()
+    try:
+        multiprocessing.set_start_method("spawn")
+    except (RuntimeError, ValueError):
+        pass  # already set / platform default; get_context("spawn") used
+
+
+def default_process_workers(fraction, cores, override=0, *,
+                            frozen=None, platform=None) -> int:
+    """Worker processes, with single-process fallback on frozen Windows.
+
+    A frozen Windows exe re-executes itself per spawn child; until
+    SCRAPE_PROCESSES is set explicitly (>1) it runs single-process
+    threads instead -- reliable, still parallel fetch, no tracker
+    crash loop. Docker/Linux frozen and explicit overrides keep mp.
+    """
+    if override and int(override) > 0:
+        return max(1, int(override))
+    frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    platform = os.name if platform is None else platform
+    if frozen and platform == "nt":
+        return 1
+    return cpu_worker_count(fraction, cores=cores, override=0)
+
 
 
 def _clamp_rps(rps: float) -> float:
@@ -389,22 +463,39 @@ class ProxyPool:
     request, per-proxy health + exponential backoff on failure.
     Format: comma/semicolon/newline separated
     http://[user:pass@]host:port entries. Empty = direct."""
-    def __init__(self, raw: str | None = None):
-        raw = os.environ.get("PROXY_URLS", "") if raw is None else raw
-        self.proxies = [x.strip() for x in
-                        raw.replace(";", ",").replace("\n", ",").split(",")
-                        if x.strip()]
-        # Keyless public proxies + direct, rotated with PROXY_URLS.
-        # PUBLIC_PROXIES=1 (local scraper default via scraper.py/.env).
-        if os.environ.get("PUBLIC_PROXIES", "").lower() in ("1", "true", "yes"):
-            self.proxies = ["direct",
-                "prefix:https://api.allorigins.win/raw?url={url}",
-                "prefix:https://api.codetabs.com/v1/proxy?quest={url}",
-                "prefix:https://api.cors.lol/?url={url}",
-                "prefix:https://proxy.cors.dev/{url}"] + self.proxies
-        self._i = 0; self._lock = threading.Lock()
-        self._health = {p: {"ok": 0, "fail": 0, "backoff_until": 0.0,
-                            "fails_streak": 0} for p in self.proxies}
+    PUBLIC = ["direct",
+        "prefix:https://api.allorigins.win/raw?url={url}",
+        "prefix:https://api.codetabs.com/v1/proxy?quest={url}",
+        "prefix:https://api.cors.lol/?url={url}",
+        "prefix:https://proxy.cors.dev/{url}"]
+
+    def __init__(self, raw: str | None = None, public: bool | None = None):
+        self._i = 0; self._lock = threading.Lock(); self._health = {}
+        self.reconfigure(raw, public)
+
+    def reconfigure(self, raw: str | None = None,
+                    public: bool | None = None) -> dict:
+        """Live-edit rotation (scraper UI): new PROXY_URLS + public
+        on/off apply to the next request; health of kept proxies is
+        preserved. Returns masked stats (never credentials)."""
+        if raw is None:
+            raw = os.environ.get("PROXY_URLS", "")
+        if public is None:
+            public = os.environ.get(
+                "PUBLIC_PROXIES", "").lower() in ("1", "true", "yes")
+        self.public_enabled = bool(public)
+        self.configured_urls = [x.strip() for x in
+            str(raw).replace(";", ",").replace("\n", ",").split(",")
+            if x.strip()]
+        proxies = (list(self.PUBLIC) if public else []) \
+            + self.configured_urls
+        with self._lock:
+            self.proxies = proxies
+            self._health = {p: self._health.get(p, {
+                "ok": 0, "fail": 0, "backoff_until": 0.0,
+                "fails_streak": 0}) for p in proxies}
+            self._i = 0
+        return self.stats()
     def next(self):
         if not self.proxies: return None  # direct
         now = time.monotonic()
@@ -425,6 +516,8 @@ class ProxyPool:
         now = time.monotonic()
         with self._lock:
             return {"configured": len(self.proxies),
+                    "configured_urls": len(self.configured_urls),
+                    "public_enabled": self.public_enabled,
                     "healthy": sum(1 for h in self._health.values() if h["backoff_until"] <= now),
                     "ok": sum(h["ok"] for h in self._health.values()),
                     "fail": sum(h["fail"] for h in self._health.values()),
@@ -432,7 +525,7 @@ class ProxyPool:
                                  "port": urllib.parse.urlsplit(p).port,
                                  **{k: h[k] for k in ("ok", "fail")},
                                  "backoff_s": max(0, round(h["backoff_until"] - now, 1))}
-                                for p, h in list(self._health.items())[:20]]}
+                                for p, h in list(self._health.items())[:200]]}
 
 class Fetcher:
     """Thread-safe fetcher; every attempt passes the shared limiter.
@@ -463,6 +556,9 @@ class Fetcher:
                        "connections_discarded": 0, "redirects": 0,
                        "compressed_bytes": 0, "decoded_bytes": 0}
         self._encodings: dict[str, int] = {}
+
+    def set_proxies(self, raw=None, public=None) -> dict:
+        return self.proxies.reconfigure(raw, public)
 
     # -- pool ---------------------------------------------------------
     def _checkout(self, key, force_new: bool = False):
@@ -861,6 +957,7 @@ class _MpFetchPool:
         self._result_queue = None
         self._workers: list = []
         self._respawns = 0
+        self.deaths = 0
         self._closed = False
 
     @property
@@ -900,6 +997,7 @@ class _MpFetchPool:
                 alive.append(proc)
             else:
                 proc.join(timeout=0)
+                self.deaths += 1
                 self.log(f"scrape worker exited ({proc.exitcode})")
         self._workers = alive
         while len(self._workers) < self.processes and not self._closed \
@@ -908,6 +1006,20 @@ class _MpFetchPool:
             self.log(f"respawning scrape worker ({self._respawns})")
             self._spawn()
         return sum(1 for proc in self._workers if proc.is_alive())
+
+    def alive_count(self) -> int:
+        return sum(1 for p in self._workers if p.is_alive())
+
+    def wait_healthy(self, timeout: float = 1.0) -> bool:
+        """Preflight: frozen-binary workers that crash on helper argv
+        die within milliseconds. Wait briefly; healthy = all alive
+        at the end (normal workers just idle on the job queue)."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            if self.alive_count() < self.processes:
+                return False
+            time.sleep(0.05)
+        return self.alive_count() >= self.processes
 
     def submit(self, job_id: int, kind: str, payload: dict) -> None:
         self._job_queue.put((job_id, kind, payload))
@@ -977,8 +1089,8 @@ class Scraper:
         self.cpu_fraction = max(0.0, min(cpu_fraction, 1.0))
         override = processes if processes is not None else getattr(
             CONFIG, "scrape_processes", 0)
-        self.process_workers = cpu_worker_count(
-            self.cpu_fraction, cores=self.cpu_cores, override=override)
+        self.process_workers = default_process_workers(
+            self.cpu_fraction, self.cpu_cores, override=override)
         self.multiprocess = self.process_workers > 1
         initial_rps = rps if rps is not None else CONFIG.scrape_rps
         wanted_threads = threads_per_process \
@@ -1103,6 +1215,79 @@ class Scraper:
             "include_bbcode": self._active_mode != "backfill",
             "http": self.fetcher.stats(),
         }
+
+    def status(self) -> dict:
+        """Full live status for the scraper UI (admin parity)."""
+        return {
+            **self.cpu_status(),
+            "mode": self._active_mode,
+            "stopped": self._stop.is_set(),
+            "run_stats": {"pages": self.stats.pages,
+                          "topics": self.stats.topics,
+                          "posts": self.stats.posts,
+                          "errors": self.stats.errors,
+                          "notes": list(self.stats.notes)[-20:]},
+            "write_queue_depth": self.write_queue_depth,
+            "workers": self.workers,
+            "pool": ({"alive": self._pool.alive_count(),
+                      "processes": self._pool.processes,
+                      "respawns": self._pool._respawns,
+                      "deaths": self._pool.deaths}
+                     if self._pool is not None else None),
+            "proxies": self.fetcher.proxies.stats(),
+            "rps": self.fetcher.limiter.rps,
+            "rps_measured": self.fetcher.limiter.measured_rps(10.0),
+            "rps_measured_60s": self.fetcher.limiter.measured_rps(60.0),
+            "rps_total_requests": self.fetcher.limiter.total_grants,
+        }
+
+    def apply_config(self, cfg: dict) -> dict:
+        """Live-edit what can change mid-run; report the rest pending.
+
+        Live: rps (shared limiter, wakes all processes), workers,
+        threads/process capacity, queue size, proxies (main process;
+        mp workers pick proxies up on restart), write concurrency
+        (next pipeline). Pending restart: processes / cpu_fraction.
+        """
+        applied, pending = {}, {}
+        if cfg.get("rps") is not None:
+            applied["rps"] = self.fetcher.limiter.set_rps(
+                float(cfg["rps"]))
+        if cfg.get("workers") is not None:
+            self.workers = max(1, min(int(cfg["workers"]), 128))
+            applied["workers"] = self.workers
+        if cfg.get("threads_per_process") is not None:
+            self.threads_per_process = max(
+                1, min(int(cfg["threads_per_process"]), 64))
+            applied["threads_per_process"] = self.threads_per_process
+        if cfg.get("queue_size") is not None:
+            self.queue_size = max(1, min(int(cfg["queue_size"]), 1024))
+            applied["queue_size"] = self.queue_size
+        if cfg.get("write_concurrency") is not None:
+            self.write_concurrency = max(
+                1, min(int(cfg["write_concurrency"]), 32))
+            applied["write_concurrency"] = self.write_concurrency
+        if cfg.get("http_connections") is not None:
+            self.http_connections = max(
+                1, min(int(cfg["http_connections"]), 512))
+            self.fetcher.max_connections = self.http_connections
+            applied["http_connections"] = self.http_connections
+        if cfg.get("prefetch_pages") is not None:
+            self.prefetch_pages = max(0, int(cfg["prefetch_pages"]))
+            applied["prefetch_pages"] = self.prefetch_pages
+        if "proxy_urls" in cfg or "public_proxies" in cfg:
+            stats = self.fetcher.set_proxies(
+                cfg.get("proxy_urls"), cfg.get("public_proxies"))
+            applied["proxies"] = {
+                "configured": stats["configured"],
+                "public_enabled": stats["public_enabled"]}
+            if self.multiprocess:
+                pending["proxies_mp_workers"] = "restart to apply in workers"
+        for key in ("processes", "cpu_fraction",
+                    "cpu_fraction_after_backfill"):
+            if cfg.get(key) is not None:
+                pending[key] = cfg[key]
+        return {"applied": applied, "pending_restart": pending}
 
     @property
     def write_queue_depth(self) -> int:
@@ -1282,11 +1467,33 @@ class Scraper:
 
     def _parallel_mp(self, items, kind: str, payload_fn):
         if self._pool is None:
+            prepare_multiprocessing()
             self._pool = _MpFetchPool(
                 self.process_workers, self.threads_per_process,
                 self._limiter_state, CONFIG.user_agent, log=self.log,
                 http_connections=self.http_connections)
-            self._pool.start()
+            try:
+                self._pool.start()
+                healthy = self._pool.wait_healthy(
+                    float(os.environ.get("SCRAPE_MP_PREFLIGHT_SECONDS",
+                                         "1.0") or 0))
+            except Exception as exc:
+                healthy = False
+                self.log(f"worker processes failed to start: {exc}")
+            if not healthy:
+                # Single-process thread fallback instead of a crash /
+                # respawn loop (frozen binary helper-argv deaths).
+                self.log("worker processes unavailable, falling back "
+                         "to single-process fetch threads")
+                try:
+                    self._pool.close()
+                except Exception:
+                    pass
+                self._pool = None
+                self.multiprocess = False
+                self.process_workers = 1
+                yield from self._parallel_threads(items, kind, payload_fn)
+                return
         pool = self._pool
         iterator = iter(items)
         inflight: dict[int, tuple[object, float]] = {}
@@ -1311,10 +1518,20 @@ class Scraper:
             if not inflight:
                 break
             if pool.ensure_alive() == 0:
-                for job_id, (item, _sent) in list(inflight.items()):
-                    inflight.pop(job_id)
-                    yield item, None, RuntimeError(
-                        "scrape worker processes unavailable")
+                self.log("all worker processes died, falling back to "
+                         "single-process fetch threads")
+                remaining = [item for item, _sent in inflight.values()]
+                inflight.clear()
+                self.multiprocess = False
+                self.process_workers = 1
+                self._pool = None
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+                import itertools as _it
+                yield from self._parallel_threads(
+                    _it.chain(remaining, iterator), kind, payload_fn)
                 break
             message = pool.get_result(timeout=0.5)
             if message is None:

@@ -173,6 +173,22 @@ Single binary, .env embedded as defaults, no external files:
     ./dist/scratch-forum-scraper
 
 Real environment variables override embedded defaults.
+Frozen entry points call `multiprocessing.freeze_support()` and
+intercept spawn/resource-tracker helper argv before argparse
+(`--multiprocessing-fork tracker_fd=...`); if worker processes die
+on startup the scraper falls back to single-process fetch threads
+instead of crash-looping. Frozen Windows defaults to that
+single-process fallback unless `SCRAPE_PROCESSES` > 1 is set.
+
+Scraper UI (`python3 scraper_ui.py`, localhost:8010, no auth --
+local only): runs the scraper in-process with site-admin parity
+(posts/pps, categories + checkpoints, buffer/flush progress, cache,
+proxies, HTTP/CPU, Turso rollover, recent runs, state, errors,
+logs) and live controls: start/stop/restart per mode, flush now,
+recount, cache refresh, reset cursors (confirm), and live edit of
+req/s, workers, threads/process, queue, write concurrency, HTTP
+connections, prefetch, flush seconds/slice/buffer cap, reindex
+interval and proxies. Processes/CPU fraction apply on restart.
 
 Proxies: set `PROXY_URLS=http://user:pass@host:port,...` (~100
 entries, comma/semicolon separated) in .env; keyless public proxies (allorigins raw, codetabs quest, cors.lol, proxy.cors.dev) + direct rotate by default locally (`PUBLIC_PROXIES=1`, set 0 to disable) before building the

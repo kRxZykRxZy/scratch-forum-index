@@ -33,10 +33,17 @@ os.environ.setdefault("SCRAPE_CPU_FRACTION_AFTER_BACKFILL", "1.0")
 from forum_index.cache import LatestPostsCache
 from forum_index.config import CONFIG
 from forum_index.db import Database
-from forum_index.scraper import Scraper, stats_json
+from forum_index.scraper import (Scraper, handle_multiprocessing_helper,
+                                 prepare_multiprocessing, stats_json)
 
 
 def main() -> None:
+    # Frozen binary: spawn/resource-tracker children re-exec this
+    # exe with helper argv -- intercept before argparse sees it as
+    # the mode ("invalid choice: 'from multiprocessing...'").
+    if handle_multiprocessing_helper():
+        return
+    prepare_multiprocessing()
     ap = argparse.ArgumentParser(description="Scratch forum scraper")
     ap.add_argument("mode", nargs="?", default="lifecycle", choices=["sample", "latest", "backfill", "reindex", "lifecycle",
                                      "reset-cursors", "stats"])
