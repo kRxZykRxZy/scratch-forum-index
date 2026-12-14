@@ -10,9 +10,24 @@ Runs on Render (Docker), scrapes the Scratch forums at up to
 back on startup so a fresh Render instance resumes.
 
 Speed: `-O3 -march=x86-64-v3 -flto`, AVX2 substring scan in the parser,
-thread-local libcurl handles (keepalive, gzip, HTTP/2), 96 workers,
-16 parallel category producers,
-token-bucket rate limiter, batched SQLite transactions (WAL).
+thread-local libcurl handles (keepalive, gzip, HTTP/1.1), 16 workers
+(capped for Render's 0.1 CPU), 4 parallel category producers, adaptive
+rate limiter (`SCRAPE_RPS` is the ceiling; it starts at 12/s, grows on
+success and backs off on timeouts/blocks — blasting 100/s from one IP
+got ~95% timeouts), batched SQLite transactions (WAL).
+
+Scratch fetches go through **Cloudflare WARP** by default (`WARP=1`):
+`wgcf` registers a free, unauthenticated device in-container and
+generates a WireGuard profile, `wireproxy` (userspace WireGuard — no
+TUN/root/`NET_ADMIN`) exposes it as SOCKS5 on `127.0.0.1:1080`, and the
+tunnel is verified with `cdn-cgi/trace` (`warp=on`) before use. Direct
+is the fallback route (hedge/retry, and while WARP rotates). On
+recurring timeouts/limits (`WARP_ROTATE_FAILS`, default 12 consecutive
+failures) the manager disconnects, deletes the registration,
+re-registers a fresh device and reconnects on a **new egress IP**,
+spacing registrations by `WARP_MIN_ROTATE_S` (default 60s) so the reg
+API is not hammered. `/health` exposes `warp`, `warp_ip`,
+`warp_rotations`, `warp_fail_streak`, `warp_ok/fail`, `rps_effective`.
 
 Proxies are health-ranked by live latency (EWMA): candidates from
 ProxyScrape, Proxifly, Proxmint, maximilianfeix, Geonode, monosans and
@@ -46,14 +61,15 @@ cache, admin, scrape lifecycle, etc.). Keep/set only:
 | Key | Value |
 |---|---|
 | `SCRAPE_RPS` | `100` |
-| `WORKERS` | `96` |
+| `WORKERS` | `16` (capped in code; dashboard value cannot raise it) |
 | `DB_DIR` | `/tmp/db` |
 | `B2_BUCKET` | `scratch-indexer` |
 | `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` (scheme optional — a bare host is normalized to `https://<host>`) |
 | `B2_REGION` | `us-east-005` |
 | `B2_SYNC_SECONDS` | `60` |
 | `B2_RETRIES` | `4` (transient B2 failures: no response / 429 / 5xx, re-signed each attempt) |
-| `GEONIX_PROXIES` | `1` |
+| `WARP` | `1` (unauthenticated WARP WireGuard route; direct fallback) |
+| `PROXIES` | `0` (free-proxy pool off) |
 | `GEONIX_LIMIT` | `200` |
 | `B2_KEY_ID` | *(secret, dashboard only)* |
 | `B2_APPLICATION_KEY` | *(secret, dashboard only)* |

@@ -2,8 +2,11 @@
 // Render: serves /health, /api/posts-count, /api/posts-per-second while
 // scraping Scratch forums at up to SCRAPE_RPS (default 100) req/s into
 // one SQLite file per category, periodically pushed to Backblaze B2
-// (S3-compatible, SigV4). Proxies: Geonix auto-fetch + cors.lol (env key)
-// + manual PROXY_URLS, rotated with per-proxy cooldown; direct fallback.
+// (S3-compatible, SigV4). Scratch fetches go through an unauthenticated
+// Cloudflare WARP WireGuard tunnel (wgcf registration + userspace
+// wireproxy SOCKS5 on localhost, no TUN/root needed) with direct as
+// fallback; recurring WARP timeouts/limits trigger disconnect + fresh
+// registration (new IP). Free-proxy pool stays off unless PROXIES=1.
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -32,7 +35,11 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -184,7 +191,13 @@ struct Config {
     // cannot silently re-enable proxy routes.
     bool geonix = envl("PROXIES", 0) != 0;
     long geonix_limit = envl("GEONIX_LIMIT", 200);
-    long hedge_ms = envl("HEDGE_MS", 4000);  // hedge slow fetches
+    long hedge_ms = envl("HEDGE_MS", 6000);  // hedge slow fetches
+    // Cloudflare WARP (unauthenticated wgcf registration) via userspace
+    // wireproxy SOCKS5; direct is the fallback route.
+    bool warp = envl("WARP", 1) != 0;
+    long warp_port = envl("WARP_PORT", 1080);
+    long warp_rotate_fails = envl("WARP_ROTATE_FAILS", 12);
+    long warp_min_rotate_s = envl("WARP_MIN_ROTATE_S", 60);
     std::string proxy_urls = envs("PROXY_URLS");
     bool scrape = envl("SCRAPE", 1) != 0;
 } CFG;
@@ -196,6 +209,17 @@ struct Stats {
     std::atomic<int> queue_depth{0}, category{0}, page{0};
     std::atomic<long long> pending_topics{0};
     std::atomic<bool> running{false};
+    std::atomic<bool> warp_up{false};
+    std::atomic<long long> warp_rotations{0}, warp_fail_streak{0};
+    std::atomic<long long> warp_ok{0}, warp_fail{0};
+    std::mutex warp_mu;
+    std::string warp_ip;
+    void set_warp_ip(const std::string& ip) {
+        std::lock_guard<std::mutex> lk(warp_mu); warp_ip = ip;
+    }
+    std::string get_warp_ip() {
+        std::lock_guard<std::mutex> lk(warp_mu); return warp_ip;
+    }
     std::string phase = "starting";
     std::mutex phase_mu;
     Clock::time_point started = Clock::now();
@@ -233,10 +257,21 @@ struct Stats {
 } STATS;
 
 // ------------------------------------------------------------------ limiter
+// Adaptive limiter: SCRAPE_RPS is the ceiling, not the starting rate.
+// Blasting 100 req/s from one Render IP got ~95% timeouts (Scratch
+// throttling + 0.1 CPU TLS thrash). Start at 12/s, grow on success,
+// back off hard on timeouts/blocks, so pps stays sustained > 0.
 struct Limiter {
     std::mutex mu;
-    double tokens = 100;
+    double tokens = 4;
+    double cur = 12;
     Clock::time_point last = Clock::now();
+    double rate() { std::lock_guard<std::mutex> lk(mu); return cur; }
+    void feedback(bool good, bool bad) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (good) cur = std::min<double>(CFG.rps, cur + 0.25);
+        else if (bad) cur = std::max(2.0, cur * 0.85);
+    }
     void wait() {
         for (;;) {
             std::chrono::milliseconds sleep_for;
@@ -245,15 +280,17 @@ struct Limiter {
                 auto now = Clock::now();
                 double dt = std::chrono::duration<double>(now - last).count();
                 last = now;
-                tokens = std::min<double>(CFG.rps, tokens + dt * CFG.rps);
+                tokens = std::min<double>(std::max(4.0, cur / 2),
+                                           tokens + dt * cur);
                 if (tokens >= 1) { tokens -= 1; return; }
                 sleep_for = std::chrono::milliseconds(
-                    std::max(1, int((1 - tokens) / CFG.rps * 1000)));
+                    std::max(1, int((1 - tokens) / cur * 1000)));
             }
             std::this_thread::sleep_for(sleep_for);
         }
     }
 } LIMITER;
+static std::atomic<bool> g_warp_rotate{false};
 
 // ------------------------------------------------------------------ proxies
 struct Proxy {
@@ -333,6 +370,9 @@ struct ProxyPool {
             else avail.push_back(&p);
         }
         size_t turn = rr.fetch_add(1);
+        // WARP is the primary Scratch route; direct is fallback only
+        // (hedge/retry when WARP fails, or while it rotates).
+        for (auto* p : avail) if (p->kind == "warp") return *p;
         if (!avail.empty() && !(direct && direct->ok > 0 && turn % 50 == 0)) {
             std::sort(avail.begin(), avail.end(),
                       [](const Proxy* a, const Proxy* b) {
@@ -355,6 +395,22 @@ struct ProxyPool {
     }
     void report(const std::string& url, bool good, long status = 0,
                 double elapsed_ms = 0) {
+        // WARP rotation trigger: recurring timeouts/limits on the
+        // tunnel mean this egress IP is throttled/blocked. After
+        // WARP_ROTATE_FAILS consecutive failures, ask the manager to
+        // disconnect, re-register (new device) and reconnect (new IP).
+        if (url == warp_url()) {
+            if (good) {
+                STATS.warp_ok++; STATS.warp_fail_streak = 0;
+            } else if (status != 404) {
+                STATS.warp_fail++;
+                long long streak = ++STATS.warp_fail_streak;
+                if (streak >= CFG.warp_rotate_fails &&
+                    !g_warp_rotate.exchange(true))
+                    LOG("warp: %lld consecutive failures (last %ld), "
+                        "rotating registration/IP", streak, status);
+            }
+        }
         std::lock_guard<std::mutex> lk(mu);
         for (size_t i = 0; i < pool.size(); ++i) {
             Proxy& p = pool[i];
@@ -380,6 +436,7 @@ struct ProxyPool {
                                status == 407 || status == 429 ||
                                (status >= 520 && status <= 524);
                 int secs = p.kind == "direct" ? (blocked ? 90 : 10)
+                           : p.kind == "warp" ? (blocked ? 15 : 3)
                                               : (blocked ? 300 : 45);
                 p.cooldown_until = Clock::now() +
                                    std::chrono::seconds(secs);
@@ -389,7 +446,8 @@ struct ProxyPool {
                 // Drop dead free proxies outright; refresh re-adds
                 // anything that comes back to life.
                 if (p.kind != "direct" && p.kind != "manual" &&
-                    p.kind != "corslol" && p.ok == 0 && p.fail >= 2) {
+                    p.kind != "corslol" && p.kind != "warp" &&
+                    p.ok == 0 && p.fail >= 2) {
                     pool.erase(pool.begin() + long(i));
                 }
             }
@@ -413,6 +471,24 @@ struct ProxyPool {
         return n;
     }
     size_t size() { std::lock_guard<std::mutex> lk(mu); return pool.size(); }
+    std::string warp_url() {
+        return "socks5h://127.0.0.1:" + std::to_string(CFG.warp_port);
+    }
+    void ensure_warp() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& p : pool) if (p.kind == "warp") return;
+        Proxy np; np.url = warp_url(); np.kind = "warp";
+        np.cooldown_until = Clock::now() + std::chrono::hours(1);
+        pool.push_back(np);
+    }
+    void set_warp_up(bool up) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& p : pool) if (p.kind == "warp") {
+            p.cooldown_until = up ? Clock::time_point{}
+                : Clock::now() + std::chrono::hours(1);
+            if (up) { p.ok = std::max<long>(p.ok, 1); p.fail = 0; }
+        }
+    }
 } PROXIES;
 
 // ------------------------------------------------------------------ fetcher
@@ -435,9 +511,8 @@ static CURL* get_curl() {
         tl_curl = curl_easy_init();
         curl_easy_setopt(tl_curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_MAXREDIRS, 5L);
-        curl_easy_setopt(tl_curl, CURLOPT_ACCEPT_ENCODING, "br, zstd, gzip, deflate");
+        curl_easy_setopt(tl_curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
         curl_easy_setopt(tl_curl, CURLOPT_DNS_CACHE_TIMEOUT, 3600L);
-        curl_easy_setopt(tl_curl, CURLOPT_PIPEWAIT, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_MAXCONNECTS, 4L);
         curl_easy_setopt(tl_curl, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -445,14 +520,13 @@ static CURL* get_curl() {
         curl_easy_setopt(tl_curl, CURLOPT_TIMEOUT, 25L);
         curl_easy_setopt(tl_curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-#if LIBCURL_VERSION_NUM >= 0x072100
+        // HTTP/1.1 keepalive: HTTP/2 + many easy handles on 0.1 CPU
+        // thrashed and timed out; 1.1 reuses warm TLS per worker.
         curl_easy_setopt(tl_curl, CURLOPT_HTTP_VERSION,
-                         CURL_HTTP_VERSION_2TLS);
-#endif
+                         CURL_HTTP_VERSION_1_1);
         curl_easy_setopt(tl_curl, CURLOPT_USERAGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 "
-            "ScratchForumIndex/2.0");
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     }
     return tl_curl;
 }
@@ -484,14 +558,18 @@ static Response fetch_route(const std::string& url,
     // Explicit-timeout calls are proxy health checks / source lists:
     // free proxies are slow (median ~2s just to answer), so give them
     // a real connect window and no low-speed abort, or 0/700 pass.
+    bool via_warp = proxy_url == PROXIES.warp_url();
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT,
                      timeout_s ? (via_proxy ? 5L : 3L)
-                               : (via_proxy ? 2L : 3L));
+                               : (via_warp ? 5L : via_proxy ? 2L : 5L));
+    // 8s total was too short under Render CPU load (Scratch TTFB ~1s
+    // idle, far slower queued): direct/WARP get 20s, dead free
+    // proxies still fail fast.
     curl_easy_setopt(c, CURLOPT_TIMEOUT,
-                     timeout_s ? timeout_s : (via_proxy ? 7L : 8L));
-    // Abort transfers that crawl: <2KB/s for 4s is a dead route.
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 2048L);
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 4L);
+                     timeout_s ? timeout_s
+                               : (via_warp || !via_proxy ? 20L : 7L));
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 512L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 10L);
     if (proxy_url.rfind("https://", 0) == 0) {
         // TLS to the proxy itself: its cert is meaningless (free proxy),
         // the CONNECT tunnel to Scratch is still end-to-end verified.
@@ -545,6 +623,7 @@ static bool blocked_status(long s) {
 // slow proxies get dropped by the pool. Never the same route twice.
 static thread_local std::string tl_sticky;
 static thread_local int tl_sticky_left = 0;
+static std::atomic<int> g_inflight{0};
 static Response fetch(const std::string& url, int retries = 2) {
     struct Shared {
         std::mutex mu;
@@ -554,16 +633,30 @@ static Response fetch(const std::string& url, int retries = 2) {
     std::unordered_set<std::string> tried;
     Response last;
     for (int attempt = 0; attempt < retries; ++attempt) {
+        if (attempt > 0)  // retry spacing, not an instant re-blast
+            std::this_thread::sleep_for(std::chrono::milliseconds(
+                800 * attempt +
+                int(std::hash<std::thread::id>{}(
+                        std::this_thread::get_id()) % 700)));
         auto shared = std::make_shared<Shared>();
         int launched = 0;
         auto launch = [&](const std::string& route) {
             launched++;
             tried.insert(route);
             std::thread([shared, url, route] {
+                // Cap concurrent fetches: detached hedge/retry threads
+                // otherwise pile past the worker count and thrash TLS.
+                while (g_inflight.load() >= 20)
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(50));
+                g_inflight++;
+                struct Guard { ~Guard() { g_inflight--; } } guard;
                 LIMITER.wait();
                 STATS.requests++; STATS.bump(false);
                 Response r = fetch_route(url, route);
                 bool good = r.status == 200;
+                LIMITER.feedback(good, r.status == 0 ||
+                                       blocked_status(r.status));
                 PROXIES.report(route, good, r.status, r.elapsed_ms);
                 if (!good) {
                     STATS.errors++;
@@ -617,6 +710,7 @@ static Response fetch(const std::string& url, int retries = 2) {
             if (r.status == 200) {
                 // Sticky fastest: keep this route while it stays fast.
                 if (!r.route.empty() && r.route != "corslol" &&
+                    r.route != PROXIES.warp_url() &&
                     r.elapsed_ms < 6000) {
                     tl_sticky = r.route;
                     tl_sticky_left = 24;
@@ -639,6 +733,216 @@ static Response fetch(const std::string& url, int retries = 2) {
         }
     }
     return last;
+}
+
+// ------------------------------------------------------------------ WARP
+// Unauthenticated Cloudflare WARP: wgcf registers a free device (no
+// account/credentials), generates a WireGuard profile, and wireproxy
+// (userspace WireGuard, no TUN/root/NET_ADMIN) exposes it as a local
+// SOCKS5 route. Scratch fetches prefer WARP; direct is fallback.
+// Recurring timeouts/limits (see ProxyPool::report) set g_warp_rotate:
+// the manager disconnects, deletes the registration, re-registers a
+// fresh device and reconnects, which lands on a new WARP egress IP.
+static std::string warp_dir() { return envs("WARP_DIR", "/tmp/warp"); }
+static std::string warp_bin(const char* env_key, const char* name) {
+    std::string v = envs(env_key);
+    if (!v.empty()) return v;
+    std::string app = std::string("/app/") + name;
+    if (::access(app.c_str(), X_OK) == 0) return app;
+    return name;  // PATH lookup
+}
+static pid_t g_warp_pid = -1;
+// Run a command in dir, output discarded (wgcf prints device details),
+// kill after timeout_s. Returns exit code, -1 on spawn/timeout failure.
+static int run_cmd(const std::vector<std::string>& argv,
+                   const std::string& dir, int timeout_s) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (!dir.empty() && chdir(dir.c_str()) != 0) _exit(127);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); }
+        std::vector<char*> a;
+        for (auto& s : argv) a.push_back(const_cast<char*>(s.c_str()));
+        a.push_back(nullptr);
+        execvp(a[0], a.data());
+        _exit(127);
+    }
+    auto deadline = Clock::now() + std::chrono::seconds(timeout_s);
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (Clock::now() > deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            return -1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+static void warp_stop() {
+    STATS.warp_up = false;
+    PROXIES.set_warp_up(false);
+    if (g_warp_pid > 0) {
+        kill(g_warp_pid, SIGTERM);
+        auto deadline = Clock::now() + std::chrono::seconds(5);
+        int st = 0;
+        while (Clock::now() < deadline) {
+            if (waitpid(g_warp_pid, &st, WNOHANG) == g_warp_pid) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        kill(g_warp_pid, SIGKILL);
+        waitpid(g_warp_pid, &st, WNOHANG);
+        g_warp_pid = -1;
+    }
+}
+// Trace through the tunnel: true only when Cloudflare confirms
+// warp=on/plus; records the egress IP for /health.
+static bool warp_trace() {
+    Response r = fetch_route("https://www.cloudflare.com/cdn-cgi/trace",
+                             PROXIES.warp_url(), "", "", nullptr, 10);
+    if (r.status != 200) return false;
+    bool on = r.body.find("warp=on") != std::string::npos ||
+              r.body.find("warp=plus") != std::string::npos;
+    size_t ip = r.body.find("\nip=");
+    if (ip != std::string::npos) {
+        size_t e = r.body.find('\n', ip + 4);
+        STATS.set_warp_ip(trim(r.body.substr(ip + 4, e - ip - 4)));
+    }
+    return on;
+}
+static bool warp_start() {
+    std::string dir = warp_dir();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    // Fresh registration every (re)connect: new device, new keys,
+    // new egress IP. Nothing is persisted across rotations/restarts.
+    for (const char* f : {"wgcf-account.toml", "wgcf-profile.conf",
+                          "wireproxy.conf"})
+        fs::remove(fs::path(dir) / f, ec);
+    std::string wgcf = warp_bin("WGCF_BIN", "wgcf");
+    std::string wireproxy = warp_bin("WIREPROXY_BIN", "wireproxy");
+    int rc = run_cmd({wgcf, "register", "--accept-tos"}, dir, 60);
+    if (rc != 0) { LOG("warp: wgcf register failed rc=%d", rc); return false; }
+    rc = run_cmd({wgcf, "generate", "--keepalive=25"}, dir, 30);
+    if (rc != 0) { LOG("warp: wgcf generate failed rc=%d", rc); return false; }
+    std::ifstream in(fs::path(dir) / "wgcf-profile.conf");
+    std::string profile((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    if (profile.find("[Peer]") == std::string::npos) {
+        LOG("warp: generated profile invalid");
+        return false;
+    }
+    // Rotate the WireGuard endpoint port across reconnects: some
+    // networks block UDP 2408 but pass 500/4500/8443 etc.
+    static std::atomic<int> warp_attempt{0};
+    static const int kPorts[] = {2408, 500, 1701, 4500, 4443, 8443, 8095};
+    int port = kPorts[warp_attempt++ % 7];
+    size_t ep = profile.find("Endpoint = ");
+    if (ep != std::string::npos) {
+        size_t eol = profile.find('\n', ep);
+        size_t colon = profile.rfind(':', eol);
+        if (colon != std::string::npos && colon > ep)
+            profile.replace(colon + 1, eol - colon - 1,
+                            std::to_string(port));
+    }
+    LOG("warp: connecting via engage.cloudflareclient.com:%d", port);
+    profile += "\n[Socks5]\nBindAddress = 127.0.0.1:" +
+               std::to_string(CFG.warp_port) + "\n";
+    {
+        std::ofstream out(fs::path(dir) / "wireproxy.conf",
+                          std::ios::trunc);
+        out << profile;
+    }
+    ::chmod((fs::path(dir) / "wireproxy.conf").c_str(), 0600);
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); }
+        std::string conf = (fs::path(dir) / "wireproxy.conf").string();
+        execlp(wireproxy.c_str(), wireproxy.c_str(), "-s", "-c",
+               conf.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    g_warp_pid = pid;
+    // WireGuard handshake + first trace can take a few seconds.
+    for (int i = 0; i < 15; ++i) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        int st = 0;
+        if (waitpid(g_warp_pid, &st, WNOHANG) == g_warp_pid) {
+            LOG("warp: wireproxy exited early");
+            g_warp_pid = -1;
+            return false;
+        }
+        if (warp_trace()) {
+            STATS.warp_up = true;
+            STATS.warp_fail_streak = 0;
+            PROXIES.set_warp_up(true);
+            LOG("warp: up, egress %s (rotation %lld)",
+                STATS.get_warp_ip().c_str(),
+                STATS.warp_rotations.load());
+            return true;
+        }
+    }
+    LOG("warp: tunnel did not verify (warp=on) in 30s");
+    warp_stop();
+    return false;
+}
+static void warp_manager_loop() {
+    if (!CFG.warp) { LOG("warp: disabled (WARP=0), direct only"); return; }
+    PROXIES.ensure_warp();
+    long backoff_s = 5;
+    auto last_register = Clock::time_point{};
+    for (;;) {
+        // Space registrations out: hammering the reg API gets the
+        // Render IP rate-limited, which looks exactly like the
+        // timeouts we are rotating away from.
+        if (last_register != Clock::time_point{}) {
+            auto since = std::chrono::duration_cast<std::chrono::seconds>(
+                             Clock::now() - last_register).count();
+            if (since < CFG.warp_min_rotate_s)
+                std::this_thread::sleep_for(std::chrono::seconds(
+                    CFG.warp_min_rotate_s - since));
+        }
+        last_register = Clock::now();
+        if (!warp_start()) {
+            LOG("warp: start failed, direct fallback, retry in %lds",
+                backoff_s);
+            std::this_thread::sleep_for(std::chrono::seconds(backoff_s));
+            backoff_s = std::min<long>(120, backoff_s * 2);
+            continue;
+        }
+        backoff_s = 5;
+        // Stay connected until failure streak requests rotation, the
+        // tunnel process dies, or periodic trace checks fail twice.
+        int trace_fails = 0;
+        auto next_trace = Clock::now() + std::chrono::seconds(60);
+        while (!g_warp_rotate.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            int st = 0;
+            if (g_warp_pid > 0 &&
+                waitpid(g_warp_pid, &st, WNOHANG) == g_warp_pid) {
+                LOG("warp: wireproxy died, reconnecting");
+                g_warp_pid = -1;
+                break;
+            }
+            if (Clock::now() >= next_trace) {
+                next_trace = Clock::now() + std::chrono::seconds(60);
+                if (warp_trace()) trace_fails = 0;
+                else if (++trace_fails >= 2) {
+                    LOG("warp: trace check failed twice, rotating");
+                    break;
+                }
+            }
+        }
+        bool rotate = g_warp_rotate.exchange(false);
+        STATS.warp_rotations++;
+        LOG("warp: disconnecting (%s), new registration/IP next",
+            rotate ? "recurring timeouts/limits" : "tunnel lost");
+        warp_stop();
+    }
 }
 
 // ------------------------------------------------------------------ proxies
@@ -1745,7 +2049,7 @@ static void worker_loop() {
 
 // ------------------------------------------------------------------ HTTP API
 static std::string health_json() {
-    char buf[3072];
+    char buf[4096];
     long long up = std::chrono::duration_cast<std::chrono::seconds>(
                        Clock::now() - STATS.started).count();
     std::string b2_err;
@@ -1769,7 +2073,10 @@ static std::string health_json() {
         "\"rps_cap\":%ld,\"uptime_s\":%lld,"
         "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
         "\"proxies_good\":%lld,\"proxies_fast\":%lld,"
-        "\"pending_topics\":%lld}",
+        "\"pending_topics\":%lld,\"rps_effective\":%.2f,"
+        "\"warp\":%s,\"warp_ip\":\"%s\",\"warp_rotations\":%lld,"
+        "\"warp_fail_streak\":%lld,\"warp_ok\":%lld,"
+        "\"warp_fail\":%lld}",
         STATS.total.load(), STATS.rate(true), STATS.rate(false),
         STATS.requests.load(), STATS.errors.load(),
         STATS.topics_done.load(), STATS.queue_depth.load(),
@@ -1781,7 +2088,11 @@ static std::string health_json() {
         CFG.rps, up,
         STATS.err_blocked.load(), STATS.err_timeout.load(),
         STATS.err_other.load(), PROXIES.good_count(),
-        PROXIES.fast_count(), STATS.pending_topics.load());
+        PROXIES.fast_count(), STATS.pending_topics.load(),
+        LIMITER.rate(), STATS.warp_up.load() ? "true" : "false",
+        STATS.get_warp_ip().c_str(), STATS.warp_rotations.load(),
+        STATS.warp_fail_streak.load(), STATS.warp_ok.load(),
+        STATS.warp_fail.load());
     return buf;
 }
 static void handle_client(int fd) {
@@ -1999,11 +2310,11 @@ static void producer_loop() {
     LOG("resumed with %lld posts across %zu categories", total, cats.size());
     STATS.set_phase("backfilling");
     refresh_phase(cats);
-    // Parallel categories: 8 producer threads, cats striped across
+    // Parallel categories: 4 producer threads, cats striped across
     // them. Each thread stays in backfill for its categories until
     // enumeration is complete and no pending topics remain; only
     // then does it reindex. Failed categories retry in backfill.
-    const int P = 8;
+    const int P = 4;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
@@ -2071,10 +2382,20 @@ int main() {
     }
     if (CFG.geonix && !CFG.cors_lol_key.empty())
         PROXIES.add("corslol", "corslol");
-    if (!CFG.geonix) LOG("proxies off: direct only (set PROXIES=1 to enable)");
+    if (!CFG.geonix) LOG("free proxies off (PROXIES=1 to enable); WARP %s, direct fallback", CFG.warp ? "on" : "off");
 
     std::thread(server_loop).detach();
     b2_pull();
+    if (CFG.warp) {
+        PROXIES.ensure_warp();
+        std::thread(warp_manager_loop).detach();
+        // Give WARP first claim so workers do not start by blasting
+        // the (throttled) direct route; direct covers if it is slow.
+        for (int i = 0; i < 50 && !STATS.warp_up.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        LOG("warp %s before workers start",
+            STATS.warp_up.load() ? "up" : "not up yet (direct fallback)");
+    }
     if (CFG.geonix) {
         // Async: health-checking hundreds of free proxies must not
         // block workers/producer from resuming backfill. Direct
@@ -2111,7 +2432,7 @@ int main() {
     }
     // Cap workers: 96 threads + hedge threads on Render free
     // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 32);
+    int workers = std::min(CFG.workers, 16);
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
