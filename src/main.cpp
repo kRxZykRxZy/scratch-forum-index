@@ -21,6 +21,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -139,7 +140,7 @@ struct Config {
     std::string db_dir = envs("DB_DIR", "/tmp/db");
     long rps = envl("SCRAPE_RPS", 100);
     int workers = (int)envl("WORKERS", 48);
-    long b2_sync_seconds = envl("B2_SYNC_SECONDS", 300);
+    long b2_sync_seconds = envl("B2_SYNC_SECONDS", 60);
     std::string b2_bucket = envs("B2_BUCKET", "scratch-indexer");
     std::string b2_endpoint =
         envs("B2_ENDPOINT", "https://s3.us-east-005.backblazeb2.com");
@@ -148,7 +149,7 @@ struct Config {
     std::string b2_secret =
         envs("B2_APPLICATION_KEY", envs("AWS_SECRET_ACCESS_KEY"));
     std::string cors_lol_key = envs("CORS_LOL_API_KEY");
-    bool geonix = envl("GEONIX_PROXIES", 1) != 0;
+    bool geonix = envl("GEONIX_PROXIES", 0) != 0;
     long geonix_limit = envl("GEONIX_LIMIT", 100);
     std::string proxy_urls = envs("PROXY_URLS");
     bool scrape = envl("SCRAPE", 1) != 0;
@@ -157,6 +158,7 @@ struct Config {
 // ------------------------------------------------------------------ stats
 struct Stats {
     std::atomic<long long> total{0}, requests{0}, errors{0}, topics_done{0};
+    std::atomic<long long> err_blocked{0}, err_timeout{0}, err_other{0};
     std::atomic<int> queue_depth{0}, category{0}, page{0};
     std::atomic<bool> running{false};
     std::string phase = "starting";
@@ -198,41 +200,24 @@ struct Stats {
 // ------------------------------------------------------------------ limiter
 struct Limiter {
     std::mutex mu;
-    double tokens = 0;
-    Clock::time_point last = Clock::now(), cooldown_until{};
-    int cooldown_streak = 0;
+    double tokens = 100;
+    Clock::time_point last = Clock::now();
     void wait() {
         for (;;) {
             std::chrono::milliseconds sleep_for;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 auto now = Clock::now();
-                if (now < cooldown_until) {
-                    sleep_for = std::chrono::duration_cast<
-                        std::chrono::milliseconds>(cooldown_until - now);
-                } else {
-                    double dt = std::chrono::duration<double>(now - last).count();
-                    last = now;
-                    tokens = std::min<double>(CFG.rps, tokens + dt * CFG.rps);
-                    if (tokens >= 1) { tokens -= 1; return; }
-                    sleep_for = std::chrono::milliseconds(
-                        std::max(1, int((1 - tokens) / CFG.rps * 1000)));
-                }
+                double dt = std::chrono::duration<double>(now - last).count();
+                last = now;
+                tokens = std::min<double>(CFG.rps, tokens + dt * CFG.rps);
+                if (tokens >= 1) { tokens -= 1; return; }
+                sleep_for = std::chrono::milliseconds(
+                    std::max(1, int((1 - tokens) / CFG.rps * 1000)));
             }
-            std::this_thread::sleep_for(
-                std::min(sleep_for, std::chrono::milliseconds(250)));
+            std::this_thread::sleep_for(sleep_for);
         }
     }
-    void blocked() {  // direct route 401/403/429/521: global backoff
-        std::lock_guard<std::mutex> lk(mu);
-        auto now = Clock::now();
-        if (now < cooldown_until) return;  // one extension per episode
-        int secs = std::min(300, 30 << std::min(cooldown_streak, 3));
-        cooldown_streak++;
-        cooldown_until = now + std::chrono::seconds(secs);
-        LOG("blocked (401/403/429/521): global cooldown %ds", secs);
-    }
-    void ok() { std::lock_guard<std::mutex> lk(mu); cooldown_streak = 0; }
 } LIMITER;
 
 // ------------------------------------------------------------------ proxies
@@ -259,32 +244,62 @@ struct ProxyPool {
                    pool.end());
         for (auto& u : urls) pool.push_back({u, kind, {}, 0, 0});
     }
-    // Next usable proxy not in `exclude` (indices into snapshot by url).
+    // Prefer proxies 4/5 of picks (Render direct IP gets 401/521-blocked
+    // by Scratch); direct still sampled so it rejoins when unblocked.
+    // A blocked route cools down alone, never the whole pool.
     Proxy pick(const std::unordered_set<std::string>& exclude) {
         std::lock_guard<std::mutex> lk(mu);
         auto now = Clock::now();
+        bool has_proxy = false;
+        for (auto& p : pool)
+            if (!p.url.empty() && now >= p.cooldown_until &&
+                !exclude.count(p.url))
+                has_proxy = true;
+        bool want_proxy = has_proxy && (rr.load() % 5 != 0);
         for (size_t n = 0; n < pool.size(); ++n) {
             Proxy& p = pool[rr.fetch_add(1) % pool.size()];
             if (now < p.cooldown_until) continue;
             if (exclude.count(p.url)) continue;
+            if (want_proxy && p.url.empty()) continue;
+            if (!want_proxy && has_proxy && !p.url.empty() &&
+                exclude.count("") == 0 && pool.size() > 1 && n + 1 < pool.size())
+                continue;  // this pick is direct's turn
             return p;
         }
-        return {"", "direct"};  // all cooling: direct fallback
+        // Everything cooling/excluded: earliest-cooldown route.
+        Proxy best = pool[0];
+        for (auto& p : pool)
+            if (!exclude.count(p.url) &&
+                p.cooldown_until < best.cooldown_until)
+                best = p;
+        return best;
     }
-    void report(const std::string& url, bool good) {
+    void report(const std::string& url, bool good, long status = 0) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto& p : pool) {
             if (p.url != url) continue;
-            if (good) { p.ok++; }
+            if (good) { p.ok++; p.cooldown_until = {}; }
             else {
                 p.fail++;
-                int secs = p.kind == "direct" ? 0 : 120;
-                if (secs)
-                    p.cooldown_until = Clock::now() +
-                                       std::chrono::seconds(secs);
+                bool blocked = status == 401 || status == 403 ||
+                               status == 407 || status == 429 ||
+                               (status >= 520 && status <= 524);
+                int secs = p.kind == "direct" ? (blocked ? 90 : 10)
+                                              : (blocked ? 300 : 45);
+                p.cooldown_until = Clock::now() +
+                                   std::chrono::seconds(secs);
+                if (p.kind == "direct")
+                    LOG("direct route failed (%ld), cooling %ds, "
+                        "proxies continue", status, secs);
             }
             return;
         }
+    }
+    long long good_count() {
+        std::lock_guard<std::mutex> lk(mu);
+        long long n = 0;
+        for (auto& p : pool) if (p.ok > 0) n++;
+        return n;
     }
     size_t size() { std::lock_guard<std::mutex> lk(mu); return pool.size(); }
 } PROXIES;
@@ -302,7 +317,10 @@ static CURL* get_curl() {
         tl_curl = curl_easy_init();
         curl_easy_setopt(tl_curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_MAXREDIRS, 5L);
-        curl_easy_setopt(tl_curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+        curl_easy_setopt(tl_curl, CURLOPT_ACCEPT_ENCODING, "br, zstd, gzip, deflate");
+        curl_easy_setopt(tl_curl, CURLOPT_DNS_CACHE_TIMEOUT, 3600L);
+        curl_easy_setopt(tl_curl, CURLOPT_PIPEWAIT, 1L);
+        curl_easy_setopt(tl_curl, CURLOPT_MAXCONNECTS, 4L);
         curl_easy_setopt(tl_curl, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(tl_curl, CURLOPT_CONNECTTIMEOUT, 8L);
@@ -325,7 +343,8 @@ static Response fetch_route(const std::string& url,
                             const std::string& proxy_url,
                             const std::string& extra_header = "",
                             const std::string& method = "",
-                            const std::string* payload = nullptr) {
+                            const std::string* payload = nullptr,
+                            long timeout_s = 0) {
     CURL* c = get_curl();
     std::string target = url;
     curl_slist* headers = nullptr;
@@ -340,6 +359,12 @@ static Response fetch_route(const std::string& url,
     if (!extra_header.empty())
         headers = curl_slist_append(headers, extra_header.c_str());
     Response r;
+    r.body.reserve(65536);  // arena: one alloc per response
+    // Short timeouts: a dead proxy must not hold a worker for 25s.
+    bool via_proxy = !proxy_url.empty() && proxy_url != "corslol";
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, via_proxy ? 4L : 5L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT,
+                     timeout_s ? timeout_s : (via_proxy ? 10L : 15L));
     curl_easy_setopt(c, CURLOPT_URL, target.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
@@ -372,96 +397,173 @@ static bool blocked_status(long s) {
            (s >= 520 && s <= 524);
 }
 // Rate-limited fetch with proxy rotation + retry (never same route twice).
-static Response fetch(const std::string& url, int retries = 6) {
+static thread_local std::string tl_sticky;
+static thread_local int tl_sticky_left = 0;
+static Response fetch(const std::string& url, int retries = 5) {
     std::unordered_set<std::string> tried;
     Response r;
     for (int attempt = 0; attempt < retries; ++attempt) {
-        Proxy p = PROXIES.pick(tried);
+        Proxy p;
+        if (attempt == 0 && tl_sticky_left > 0 && !tl_sticky.empty()) {
+            p = {tl_sticky, "sticky", {}, 0, 0};  // reuse TLS connection
+            tl_sticky_left--;
+        } else {
+            p = PROXIES.pick(tried);
+        }
         tried.insert(p.url);
         LIMITER.wait();
         STATS.requests++; STATS.bump(false);
         r = fetch_route(url, p.url);
         if (r.status == 200) {
             PROXIES.report(p.url, true);
-            if (p.url.empty()) LIMITER.ok();
+            if (!p.url.empty() && p.url != "corslol" &&
+                tl_sticky != p.url) {
+                tl_sticky = p.url; tl_sticky_left = 24;
+            }
             return r;
         }
+        if (tl_sticky == p.url) { tl_sticky.clear(); tl_sticky_left = 0; }
         STATS.errors++;
-        PROXIES.report(p.url, false);
-        if (blocked_status(r.status) && p.url.empty()) LIMITER.blocked();
+        if (blocked_status(r.status)) STATS.err_blocked++;
+        else if (r.status == 0) STATS.err_timeout++;
+        else STATS.err_other++;
+        PROXIES.report(p.url, false, r.status);
         if (r.status == 404) return r;
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(150 * (attempt + 1)));
+        // No sleep: switch route immediately (dead proxy != backoff).
     }
     return r;
 }
 
-// ------------------------------------------------------------------ Geonix
-static void parse_geonix(const std::string& html, const std::string& type,
-                         std::vector<std::string>& out) {
-    // Rows carry IPv4 then port in following cells; scan ip, then the
-    // first standalone 2-5 digit number within the next 300 bytes.
-    for (size_t i = 0; i + 7 < html.size(); ++i) {
-        if (!std::isdigit((unsigned char)html[i])) continue;
-        if (i && (std::isdigit((unsigned char)html[i - 1]) || html[i - 1] == '.'))
-            continue;
-        int parts[4], np = 0; size_t j = i; bool good = true;
-        while (np < 4) {
-            int v = 0, digits = 0;
-            while (j < html.size() && std::isdigit((unsigned char)html[j])) {
-                v = v * 10 + (html[j++] - '0'); digits++;
-            }
-            if (!digits || digits > 3 || v > 255) { good = false; break; }
-            parts[np++] = v;
-            if (np < 4) {
-                if (j >= html.size() || html[j] != '.') { good = false; break; }
-                j++;
-            }
+// ------------------------------------------------------------------ proxies
+// Geonix hides ports as images (portImageUrl), so its list cannot be
+// parsed to ip:port. Use plain-text free lists + Geonode JSON instead,
+// health-checked against Scratch itself before entering rotation:
+// only proxies that return 200 from scratch.mit.edu are kept, fastest
+// first. GEONIX_PROXIES=1 enables this pool (name kept for env compat).
+static void parse_ip_port_lines(const std::string& body,
+                                const std::string& scheme,
+                                std::vector<std::string>& out) {
+    size_t i = 0;
+    while (i < body.size()) {
+        size_t eol = body.find('\n', i);
+        std::string line = trim(body.substr(
+            i, eol == std::string::npos ? eol : eol - i));
+        i = eol == std::string::npos ? body.size() : eol + 1;
+        size_t colon = line.rfind(':');
+        if (colon == std::string::npos) continue;
+        std::string ip = line.substr(0, colon);
+        int port = std::atoi(line.c_str() + colon + 1);
+        int dots = 0; bool ok = port > 0 && port < 65536;
+        for (char ch : ip) {
+            if (ch == '.') dots++;
+            else if (!std::isdigit((unsigned char)ch)) ok = false;
         }
-        if (!good || parts[0] == 0 || parts[0] >= 224) continue;
-        std::string ip = html.substr(i, j - i);
-        size_t window_end = std::min(html.size(), j + 300);
-        int port = 0;
-        for (size_t k = j; k < window_end && !port; ++k) {
-            if (html[k] != '>') continue;
-            size_t m = k + 1;
-            while (m < window_end && std::isspace((unsigned char)html[m])) m++;
-            int v = 0, digits = 0;
-            while (m < window_end && std::isdigit((unsigned char)html[m])) {
-                v = v * 10 + (html[m++] - '0'); digits++;
-            }
-            if (digits >= 2 && digits <= 5 && v > 0 && v < 65536) port = v;
-        }
-        if (!port) continue;
-        std::string scheme = type == "socks5" ? "socks5" : "http";
-        out.push_back(scheme + "://" + ip + ":" + std::to_string(port));
-        i = j;
+        if (ok && dots == 3)
+            out.push_back(scheme + "://" + ip + ":" + std::to_string(port));
+    }
+}
+static void parse_geonode(const std::string& body,
+                          std::vector<std::string>& out) {
+    size_t pos = 0;
+    while ((pos = body.find("\"ip\":\"", pos)) != std::string::npos) {
+        size_t a = pos + 6, b = body.find('"', a);
+        if (b == std::string::npos) break;
+        std::string ip = body.substr(a, b - a);
+        size_t pp = body.find("\"port\":\"", b);
+        if (pp == std::string::npos || pp > b + 600) { pos = b; continue; }
+        size_t pa = pp + 8, pb = body.find('"', pa);
+        int port = std::atoi(body.substr(pa, pb - pa).c_str());
+        std::string scheme = "http";
+        size_t pr = body.find("\"protocols\":[", pb);
+        if (pr != std::string::npos && pr < pb + 600 &&
+            body.compare(pr, 30, "\"protocols\":[\"socks5\"") == 0)
+            scheme = "socks5";
+        if (port > 0 && port < 65536)
+            out.push_back(scheme + "://" + ip + ":" + std::to_string(port));
+        pos = pb;
     }
 }
 static void geonix_refresh() {
-    std::vector<std::string> urls;
-    for (const char* type : {"http", "https", "socks5"}) {
-        for (int page = 1; page <= 4 && (long)urls.size() < CFG.geonix_limit;
-             ++page) {
-            std::string url = std::string("https://free.geonix.com/en/") +
-                              type + "/" +
-                              (page > 1 ? "?page=" + std::to_string(page) : "");
-            Response r = fetch_route(url, "");
-            if (r.status != 200) break;
-            size_t before = urls.size();
-            parse_geonix(r.body, type, urls);
-            if (urls.size() == before) break;
+    std::vector<std::string> cand;
+    struct Src { const char* url; const char* scheme; bool geonode; };
+    static const Src srcs[] = {
+        {"https://api.proxyscrape.com/v2/?request=displayproxies"
+         "&protocol=http&timeout=5000&country=all&ssl=yes&anonymity=all",
+         "http", false},
+        {"https://proxylist.geonode.com/api/proxy-list?limit=500&page=1"
+         "&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps%2Csocks5",
+         "http", true},
+        {"https://raw.githubusercontent.com/monosans/proxy-list/main/"
+         "proxies/http.txt", "http", false},
+        {"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/"
+         "http.txt", "http", false},
+        {"https://api.proxyscrape.com/v2/?request=displayproxies"
+         "&protocol=socks5&timeout=5000&country=all", "socks5", false},
+        {"https://raw.githubusercontent.com/monosans/proxy-list/main/"
+         "proxies/socks5.txt", "socks5", false},
+    };
+    for (const Src& src : srcs) {
+        Response r = fetch_route(src.url, "", "", "", nullptr, 20);
+        if (r.status != 200) {
+            LOG("proxy source %s -> %ld", src.url, r.status);
+            continue;
         }
+        size_t before = cand.size();
+        if (src.geonode) parse_geonode(r.body, cand);
+        else parse_ip_port_lines(r.body, src.scheme, cand);
+        LOG("proxy source ok: +%zu candidates", cand.size() - before);
+        if (cand.size() >= 900) break;
     }
-    std::sort(urls.begin(), urls.end());
-    urls.erase(std::unique(urls.begin(), urls.end()), urls.end());
-    if ((long)urls.size() > CFG.geonix_limit)
-        urls.resize(size_t(CFG.geonix_limit));
+    std::sort(cand.begin(), cand.end());
+    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+    // Interleave deterministically so one source's dead block does not
+    // fill the whole health-check budget.
+    std::vector<std::string> shuffled;
+    size_t stride = 37;
+    for (size_t k = 0; k < cand.size(); ++k)
+        shuffled.push_back(cand[(k * stride) % cand.size()]);
+    cand.swap(shuffled);
+    if (cand.size() > 350) cand.resize(350);
+    if (cand.empty()) {
+        LOG("free proxies: no candidates, keeping previous rotation");
+        return;
+    }
+    // Health-check against Scratch: keep only 200s, fastest first.
+    std::atomic<size_t> next{0};
+    std::mutex good_mu;
+    std::vector<std::pair<double, std::string>> good;
+    auto check = [&] {
+        for (;;) {
+            size_t i = next.fetch_add(1);
+            if (i >= cand.size()) return;
+            auto t0 = Clock::now();
+            Response r = fetch_route(
+                "https://scratch.mit.edu/discuss/1/?page=1", cand[i],
+                "", "", nullptr, 8);
+            double dt = std::chrono::duration<double>(Clock::now() - t0)
+                            .count();
+            if (r.status == 200 && r.body.size() > 5000) {
+                std::lock_guard<std::mutex> lk(good_mu);
+                good.push_back({dt, cand[i]});
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < 40; ++i) th.emplace_back(check);
+    for (auto& t : th) t.join();
+    std::sort(good.begin(), good.end());
+    std::vector<std::string> urls;
+    for (auto& g : good) {
+        if ((long)urls.size() >= CFG.geonix_limit) break;
+        urls.push_back(g.second);
+    }
     if (!urls.empty()) {
         PROXIES.replace_kind("geonix", urls);
-        LOG("geonix: %zu proxies in rotation", urls.size());
+        LOG("free proxies: %zu/%zu health-checked OK, in rotation "
+            "(fastest %.2fs)", urls.size(), cand.size(), good[0].first);
     } else {
-        LOG("geonix: fetch returned none, keeping previous rotation");
+        LOG("free proxies: 0/%zu passed Scratch health check, "
+            "keeping previous rotation", cand.size());
     }
 }
 
@@ -517,7 +619,7 @@ static CatDb* open_cat(int cat) {
         " url TEXT DEFAULT '', topic_title TEXT DEFAULT '',"
         " topic_author TEXT DEFAULT '', scraped_at TEXT DEFAULT '');"
         "CREATE INDEX IF NOT EXISTS idx_posts_topic ON posts(topic_id,position);"
-        "CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author);");
+        "DROP INDEX IF EXISTS idx_posts_author;");  // no FTS/author idx: write speed
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(c->db, "SELECT COUNT(*) FROM posts", -1, &st, nullptr);
     if (st && sqlite3_step(st) == SQLITE_ROW)
@@ -754,7 +856,8 @@ static void b2_sync_all(const std::vector<int>& cats) {
         if (!dirty) continue;
         std::string tmp = db_path(cat) + ".upload";
         {
-            std::lock_guard<std::mutex> lk(c->mu);
+            // No c->mu during backup: sqlite backup API is safe against
+            // concurrent writers; holding it stalled inserts every sync.
             sqlite3* dest = nullptr;
             std::error_code ec; fs::remove(tmp, ec);
             if (sqlite3_open(tmp.c_str(), &dest) == SQLITE_OK) {
@@ -938,30 +1041,82 @@ static std::string parse_title(const std::string& html) {
 }
 
 // ------------------------------------------------------------------ queue
-struct Job { int category; long long topic; };
+struct Job { int category = 0; long long topic = 0; };
+// Lock-free bounded MPMC ring (Vyukov): producers = category threads,
+// consumers = workers. No mutex on the hot path; full/empty spin-yield.
 struct JobQueue {
-    std::mutex mu;
-    std::condition_variable cv_not_empty, cv_not_full;
-    std::queue<Job> q;
-    size_t cap = 20000;
+    struct Cell { std::atomic<size_t> seq; Job job; };
+    static constexpr size_t CAP = 32768;
+    Cell cells[CAP];
+    std::atomic<size_t> head{0}, tail{0};
+    JobQueue() { for (size_t i = 0; i < CAP; ++i) cells[i].seq.store(i); }
     void push(Job j) {
-        std::unique_lock<std::mutex> lk(mu);
-        cv_not_full.wait(lk, [&] { return q.size() < cap; });
-        q.push(j);
-        STATS.queue_depth = int(q.size());
-        cv_not_empty.notify_one();
+        size_t pos = tail.load(std::memory_order_relaxed);
+        for (;;) {
+            Cell& c = cells[pos & (CAP - 1)];
+            size_t seq = c.seq.load(std::memory_order_acquire);
+            long long diff = (long long)seq - (long long)pos;
+            if (diff == 0) {
+                if (tail.compare_exchange_weak(pos, pos + 1,
+                        std::memory_order_relaxed)) {
+                    c.job = j;
+                    c.seq.store(pos + 1, std::memory_order_release);
+                    STATS.queue_depth = int(pos + 1 - head.load());
+                    return;
+                }
+            } else if (diff < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                pos = tail.load(std::memory_order_relaxed);
+            } else {
+                pos = tail.load(std::memory_order_relaxed);
+            }
+        }
     }
     Job pop() {
-        std::unique_lock<std::mutex> lk(mu);
-        cv_not_empty.wait(lk, [&] { return !q.empty(); });
-        Job j = q.front(); q.pop();
-        STATS.queue_depth = int(q.size());
-        cv_not_full.notify_one();
-        return j;
+        size_t pos = head.load(std::memory_order_relaxed);
+        for (;;) {
+            Cell& c = cells[pos & (CAP - 1)];
+            size_t seq = c.seq.load(std::memory_order_acquire);
+            long long diff = (long long)seq - (long long)(pos + 1);
+            if (diff == 0) {
+                if (head.compare_exchange_weak(pos, pos + 1,
+                        std::memory_order_relaxed)) {
+                    Job j = c.job;
+                    c.seq.store(pos + CAP, std::memory_order_release);
+                    STATS.queue_depth = int(tail.load() - (pos + 1));
+                    return j;
+                }
+            } else if (diff < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                pos = head.load(std::memory_order_relaxed);
+            } else {
+                pos = head.load(std::memory_order_relaxed);
+            }
+        }
     }
-    size_t size() { std::lock_guard<std::mutex> lk(mu); return q.size(); }
+    size_t size() {
+        long long d = (long long)tail.load() - (long long)head.load();
+        return d > 0 ? size_t(d) : 0;
+    }
 } QUEUE;
 
+static thread_local std::unordered_map<int, std::vector<Post>> tl_batch;
+static thread_local size_t tl_batch_n = 0;
+static void flush_batch() {
+    for (auto& kv : tl_batch)
+        if (!kv.second.empty()) {
+            insert_posts(kv.first, kv.second);
+            kv.second.clear();
+        }
+    tl_batch_n = 0;
+}
+static void batch_posts(int cat, std::vector<Post>&& posts) {
+    auto& v = tl_batch[cat];
+    v.insert(v.end(), std::make_move_iterator(posts.begin()),
+             std::make_move_iterator(posts.end()));
+    tl_batch_n += posts.size();
+    if (tl_batch_n >= 200) flush_batch();
+}
 static void scrape_topic(int cat, long long topic) {
     std::string url = std::string(BASE) + "/discuss/topic/" +
                       std::to_string(topic) + "/";
@@ -971,25 +1126,27 @@ static void scrape_topic(int cat, long long topic) {
     int pages = max_page(first.body);
     long long have = topic_post_count(cat, topic);
     if (have >= (long long)pages * 20) return;  // complete already
-    insert_posts(cat, parse_posts(first.body, topic, cat, 1, title));
+    batch_posts(cat, parse_posts(first.body, topic, cat, 1, title));
     for (int page = 2; page <= pages; ++page) {
         Response r = fetch(url + "?page=" + std::to_string(page));
         if (r.status != 200) continue;
-        insert_posts(cat, parse_posts(r.body, topic, cat, page, title));
+        batch_posts(cat, parse_posts(r.body, topic, cat, page, title));
     }
     STATS.topics_done++;
 }
 static void worker_loop() {
+    long long done = 0;
     for (;;) {
         Job j = QUEUE.pop();
         try { scrape_topic(j.category, j.topic); }
         catch (...) { STATS.errors++; }
+        if (++done % 8 == 0 && tl_batch_n) flush_batch();
     }
 }
 
 // ------------------------------------------------------------------ HTTP API
 static std::string health_json() {
-    char buf[1024];
+    char buf[1536];
     long long up = std::chrono::duration_cast<std::chrono::seconds>(
                        Clock::now() - STATS.started).count();
     std::snprintf(buf, sizeof buf,
@@ -997,14 +1154,18 @@ static std::string health_json() {
         "\"requests_per_second\":%.2f,\"requests\":%lld,\"errors\":%lld,"
         "\"topics_done\":%lld,\"queue\":%d,\"category\":%d,\"page\":%d,"
         "\"phase\":\"%s\",\"scraper_running\":%s,\"proxies\":%zu,"
-        "\"b2\":%s,\"bucket\":\"%s\",\"rps_cap\":%ld,\"uptime_s\":%lld}",
+        "\"b2\":%s,\"bucket\":\"%s\",\"rps_cap\":%ld,\"uptime_s\":%lld,"
+        "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
+        "\"proxies_good\":%lld}",
         STATS.total.load(), STATS.rate(true), STATS.rate(false),
         STATS.requests.load(), STATS.errors.load(),
         STATS.topics_done.load(), STATS.queue_depth.load(),
         STATS.category.load(), STATS.page.load(),
         STATS.get_phase().c_str(),
         STATS.running.load() ? "true" : "false", PROXIES.size(),
-        b2_ready() ? "true" : "false", CFG.b2_bucket.c_str(), CFG.rps, up);
+        b2_ready() ? "true" : "false", CFG.b2_bucket.c_str(), CFG.rps, up,
+        STATS.err_blocked.load(), STATS.err_timeout.load(),
+        STATS.err_other.load(), PROXIES.good_count());
     return buf;
 }
 static void handle_client(int fd) {
@@ -1099,9 +1260,38 @@ static void b2_pull() {
     std::lock_guard<std::mutex> lk(g_categories_mu);
     g_categories = cats;
 }
+static void producer_cat(int cat, bool first_cycle) {
+    int start_page = 1;
+    if (first_cycle) {
+        std::string cp = meta_get(cat, "category_page");
+        if (cp == "done") return;
+        if (!cp.empty()) start_page = std::max(1, std::atoi(cp.c_str()));
+    }
+    int last_page = first_cycle ? INT_MAX : 5;
+    for (int page = start_page; page <= last_page; ++page) {
+        std::string url = std::string(BASE) + "/discuss/" +
+                          std::to_string(cat) + "/?page=" +
+                          std::to_string(page);
+        Response r = fetch(url);
+        if (r.status != 200) break;
+        std::vector<long long> topics = ids_after(r.body, "/discuss/topic/");
+        if (topics.empty()) {
+            if (first_cycle) meta_set(cat, "category_page", "done");
+            break;
+        }
+        for (long long t : topics) QUEUE.push({cat, t});  // prefetch queue
+        if (first_cycle && page % 10 == 0)
+            meta_set(cat, "category_page", std::to_string(page + 1));
+        if (page >= max_page(r.body)) {
+            if (first_cycle) meta_set(cat, "category_page", "done");
+            break;
+        }
+    }
+    LOG("category %d enumerated, total %lld, queue %zu", cat,
+        STATS.total.load(), QUEUE.size());
+}
 static void producer_loop() {
     STATS.running = true;
-    // Discover categories (retry until Scratch answers).
     std::vector<int> cats = categories_snapshot();
     while (cats.empty()) {
         STATS.set_phase("categories");
@@ -1121,7 +1311,6 @@ static void producer_loop() {
         std::lock_guard<std::mutex> lk(g_categories_mu);
         g_categories = cats;
     }
-    // Open every category DB, seed total from disk/B2 state.
     long long total = 0;
     for (int cat : cats) {
         CatDb* c = open_cat(cat);
@@ -1129,51 +1318,26 @@ static void producer_loop() {
     }
     STATS.total = total;
     LOG("resumed with %lld posts across %zu categories", total, cats.size());
-
-    bool first_cycle = true;
-    for (;;) {
-        STATS.set_phase(first_cycle ? "backfilling" : "reindex");
-        for (int cat : cats) {
-            STATS.category = cat;
-            int start_page = 1;
-            if (first_cycle) {
-                std::string cp = meta_get(cat, "category_page");
-                if (!cp.empty() && cp != "done")
-                    start_page = std::max(1, std::atoi(cp.c_str()));
-                if (cp == "done") continue;
-            }
-            int last_page = first_cycle ? INT_MAX : 5;
-            for (int page = start_page; page <= last_page; ++page) {
-                STATS.page = page;
-                std::string url = std::string(BASE) + "/discuss/" +
-                                  std::to_string(cat) + "/?page=" +
-                                  std::to_string(page);
-                Response r = fetch(url);
-                if (r.status != 200) break;
-                std::vector<long long> topics =
-                    ids_after(r.body, "/discuss/topic/");
-                if (topics.empty()) {
-                    if (first_cycle) meta_set(cat, "category_page", "done");
-                    break;
+    STATS.set_phase("backfilling");
+    // Parallel categories: 8 producer threads, cats striped across them,
+    // prefetching topic jobs into the lock-free queue ahead of workers.
+    const int P = 8;
+    std::vector<std::thread> th;
+    for (int i = 0; i < P; ++i) {
+        th.emplace_back([&, i] {
+            bool first = true;
+            for (;;) {
+                for (size_t k = i; k < cats.size(); k += P) {
+                    STATS.category = cats[k];
+                    producer_cat(cats[k], first);
                 }
-                for (long long t : topics) QUEUE.push({cat, t});
-                if (first_cycle && page % 10 == 0)
-                    meta_set(cat, "category_page", std::to_string(page + 1));
-                if (page >= max_page(r.body)) {
-                    if (first_cycle) meta_set(cat, "category_page", "done");
-                    break;
-                }
+                first = false;
+                STATS.set_phase("reindex");
+                std::this_thread::sleep_for(std::chrono::seconds(60));
             }
-            LOG("category %d enumerated, total %lld, queue %zu", cat,
-                STATS.total.load(), QUEUE.size());
-        }
-        first_cycle = false;
-        // Wait for workers to drain before the reindex cycle.
-        while (QUEUE.size() > 0)
-            std::this_thread::sleep_for(std::chrono::seconds(5));
-        LOG("cycle done, total %lld; reindexing latest", STATS.total.load());
-        std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
     }
+    for (auto& t : th) t.join();
 }
 
 int main() {
@@ -1205,10 +1369,11 @@ int main() {
     std::thread(server_loop).detach();
     b2_pull();
     if (CFG.geonix) {
+        geonix_refresh();  // pool ready before workers start hammering
         std::thread([] {
             for (;;) {
-                geonix_refresh();
                 std::this_thread::sleep_for(std::chrono::minutes(15));
+                geonix_refresh();
             }
         }).detach();
     }

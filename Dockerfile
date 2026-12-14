@@ -16,5 +16,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=build /build/indexer /app/indexer
 COPY main.py /app/main.py
-ENV DB_DIR=/tmp/db SCRAPE_RPS=100 WORKERS=48
+ENV DB_DIR=/tmp/db SCRAPE_RPS=100 WORKERS=64
 CMD ["python3", "main.py"]
