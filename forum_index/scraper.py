@@ -878,7 +878,7 @@ class Scraper:
                 cpu_fraction = getattr(CONFIG, "scrape_cpu_fraction", 0.7)
             else:
                 cpu_fraction = getattr(
-                    CONFIG, "scrape_cpu_fraction_after_backfill", 0.7)
+                    CONFIG, "scrape_cpu_fraction_after_backfill", 0.3)
                 # SCRAPE_CPU_FRACTION=0 (Render/small CPU) disables the
                 # pool in every phase, not just backfill.
                 if getattr(CONFIG, "scrape_cpu_fraction", 0.7) <= 0:
@@ -996,7 +996,7 @@ class Scraper:
             "cpu_fraction_backfill": getattr(
                 CONFIG, "scrape_cpu_fraction", 0.7),
             "cpu_fraction_after_backfill": getattr(
-                CONFIG, "scrape_cpu_fraction_after_backfill", 0.7),
+                CONFIG, "scrape_cpu_fraction_after_backfill", 0.3),
             "scrape_queue_size": self.queue_size,
             "scrape_write_concurrency": self.write_concurrency,
             "scrape_processes": self.process_workers,

@@ -123,7 +123,7 @@ class Config:
     scrape_cpu_fraction: float = max(
         0.0, min(_float("SCRAPE_CPU_FRACTION", 0.7), 1.0))
     scrape_cpu_fraction_after_backfill: float = max(
-        0.0, min(_float("SCRAPE_CPU_FRACTION_AFTER_BACKFILL", 0.7), 1.0))
+        0.0, min(_float("SCRAPE_CPU_FRACTION_AFTER_BACKFILL", 0.3), 1.0))
     # Explicit worker-process count override; 0 = auto from
     # SCRAPE_CPU_FRACTION. 1 forces the single-process fallback.
     scrape_processes: int = max(0, min(_int("SCRAPE_PROCESSES", 0), 256))

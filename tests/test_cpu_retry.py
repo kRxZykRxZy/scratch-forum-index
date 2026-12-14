@@ -43,13 +43,13 @@ class CpuBudgetTests(unittest.TestCase):
         self.assertEqual(cpu_worker_count(1.0, cores=8), 8)
         self.assertEqual(cpu_worker_count(0.7, cores=4), 3)
         self.assertEqual(CONFIG.scrape_cpu_fraction, 0.7)
-        self.assertEqual(CONFIG.scrape_cpu_fraction_after_backfill, 0.7)
+        self.assertEqual(CONFIG.scrape_cpu_fraction_after_backfill, 0.3)
         root = os.path.join(os.path.dirname(__file__), "..")
         for name in (".env", ".env.example"):
             with open(os.path.join(root, name)) as fh:
                 text = fh.read()
             self.assertIn("SCRAPE_CPU_FRACTION=0.7", text, name)
-            self.assertIn("SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0.7",
+            self.assertIn("SCRAPE_CPU_FRACTION_AFTER_BACKFILL=0.3",
                           text, name)
 
     def test_pool_sized_to_saturate_at_50_rps(self):
@@ -153,10 +153,10 @@ class RetryResumeTests(unittest.TestCase):
         self.assertTrue(wait_until(
             lambda: len(FlakyScraper.instances) >= 3
             and not self.app.scraping))
-        # Latest runs after backfill: 70% CPU.
+        # Latest runs after backfill: 30% CPU.
         self.assertEqual(
             [i.cpu_fraction for i in FlakyScraper.instances],
-            [0.7, 0.7, 0.7])
+            [0.3, 0.3, 0.3])
         self.assertEqual(self.app.lifecycle["last_error"], "")
 
     def test_lifecycle_resumes_and_drops_cpu_after_backfill(self):
@@ -165,11 +165,10 @@ class RetryResumeTests(unittest.TestCase):
             lambda: self.app.lifecycle["cycles"] >= 1))
         fractions = [(i.cpu_mode, i.cpu_fraction)
                      for i in FlakyScraper.instances]
-        # Backfill timeout -> resume at 100%; reindex timeout ->
-        # resume at 70%. Lifecycle never died.
+        # Backfill timeout -> resume at 70%; reindex at 30%. Lifecycle never died.
         self.assertEqual(fractions[:2],
                          [("backfill", 0.7), ("backfill", 0.7)])
-        self.assertIn(("reindex", 0.7), fractions)
+        self.assertIn(("reindex", 0.3), fractions)
         self.assertTrue(self.app.lifecycle["running"])
         self.assertEqual(self.app.lifecycle["last_error"], "")
 

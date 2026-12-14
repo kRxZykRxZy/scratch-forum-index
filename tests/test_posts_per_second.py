@@ -216,13 +216,13 @@ class PrioritySnapshotTests(unittest.TestCase):
                                  turso_url="", turso_token=""))
             db.init_schema()
             app = App(db, LatestPostsCache(100_000_000))
-            app._priority_snapshot = (b"929349", b"160")
+            app._priority_snapshot = (b"929349", b"160", b'{"ok": true}')
             # Any DB/compute call on request path would raise here.
             app.posts_per_second = lambda: (_ for _ in ()).throw(
                 AssertionError("compute on request path"))
             server = serve(app, "127.0.0.1", 0)
             # serve() refreshed snapshot; restore known values.
-            app._priority_snapshot = (b"929349", b"160")
+            app._priority_snapshot = (b"929349", b"160", b'{"ok": true}')
             threading.Thread(target=server.serve_forever,
                              daemon=True).start()
             try:
@@ -230,13 +230,15 @@ class PrioritySnapshotTests(unittest.TestCase):
                 for route, want in (
                         ("/api/posts-count", "929349"),
                         ("/api/posts", "929349"),
-                        ("/api/posts-per-second", "160")):
+                        ("/api/posts-per-second", "160"),
+                        ("/health", '{"ok": true}')):
                     with urllib.request.urlopen(
                             f"http://127.0.0.1:{port}{route}",
                             timeout=5) as resp:
                         self.assertEqual(resp.read().decode(), want)
-                        self.assertIn("text/plain",
-                                      resp.headers["Content-Type"])
+                        self.assertIn(
+                            "json" if route == "/health" else "text/plain",
+                            resp.headers["Content-Type"])
             finally:
                 app._priority_stop.set()
                 server.shutdown()

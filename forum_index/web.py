@@ -161,7 +161,7 @@ class App:
         # no DB, no locks, no computation -- so phone-widget polls
         # stay fast even when the scraper saturates the 0.15 CPU
         # and other routes queue (the 503/HTML-in-notification bug).
-        self._priority_snapshot = (b"0", b"0")
+        self._priority_snapshot = (b"0", b"0", b'{"ok": true}')
         self._priority_thread = None
         self._priority_stop = threading.Event()
         # Shed non-priority web work beyond this concurrency so
@@ -242,8 +242,22 @@ class App:
             except Exception:
                 rate = 0.0
         text = f"{float(rate or 0.0):.2f}".rstrip("0").rstrip(".")
+        try:
+            buffer = self.db.buffer_stats()
+            health = {"ok": True, **self.cache.stats(),
+                      "backend": self.db.backend,
+                      "buffered_total": buffer["buffered_total"],
+                      "last_flush_at": buffer["last_flush_at"],
+                      "posts": total,
+                      "posts_per_second": float(rate or 0.0),
+                      "scraper_phase": self.lifecycle.get("phase"),
+                      "scraper_running": bool(
+                          self.lifecycle.get("running"))}
+            health_b = json.dumps(health).encode()
+        except Exception:
+            health_b = b'{"ok": true}'
         self._priority_snapshot = (
-            str(total).encode(), (text or "0").encode())
+            str(total).encode(), (text or "0").encode(), health_b)
         return self._priority_snapshot
 
     def priority_snapshot(self) -> tuple:
@@ -452,7 +466,7 @@ class App:
             return 0.0
         if mode == "backfill":
             return backfill
-        return getattr(CONFIG, "scrape_cpu_fraction_after_backfill", 0.7)
+        return getattr(CONFIG, "scrape_cpu_fraction_after_backfill", 0.3)
 
     def _make_scraper(self, mode: str):
         """Construct a scraper for a phase, tolerating factories that
@@ -548,12 +562,15 @@ class App:
             return False
         self._watchdog_stop.clear()
         def watch():
-            while not self._watchdog_stop.wait(30):
+            while not self._watchdog_stop.wait(5):
                 thread = self._lifecycle_thread
                 if not self.lifecycle["running"] or thread is None \
                         or not thread.is_alive():
                     print("watchdog: lifecycle not running, restarting")
                     self.lifecycle["running"] = False
+                    self.lifecycle["restarts"] = \
+                        self.lifecycle.get("restarts", 0) + 1
+                    self._lifecycle_stop.clear()
                     self.start_lifecycle()
         self._watchdog_thread = threading.Thread(
             target=watch, daemon=True, name="scrape-watchdog")
@@ -753,7 +770,7 @@ class App:
                          CONFIG, "scrape_cpu_fraction", 0.7),
                      "cpu_fraction_after_backfill": getattr(
                          CONFIG,
-                         "scrape_cpu_fraction_after_backfill", 0.7)}),
+                         "scrape_cpu_fraction_after_backfill", 0.3)}),
             "write_concurrency": getattr(
                 self.db, "effective_write_concurrency",
                 getattr(CONFIG, "write_concurrency", 4)),
@@ -964,16 +981,21 @@ def make_handler(app: App):
             # PRIORITY fast path first: no urlparse/DB/locks/gzip.
             raw = self.path.split("?", 1)[0].rstrip("/") or "/"
             if raw in ("/api/posts-count", "/api/posts",
-                       "/api/posts-per-second"):
-                count_b, pps_b = (app.priority_snapshot()
-                                  if hasattr(app, "priority_snapshot")
-                                  else (b"0", b"0"))
-                body = pps_b if raw.endswith("per-second") else count_b
+                       "/api/posts-per-second", "/health"):
+                snap = (app.priority_snapshot()
+                        if hasattr(app, "priority_snapshot")
+                        else (b"0", b"0", b'{"ok": true}'))
+                count_b, pps_b = snap[0], snap[1]
+                health_b = snap[2] if len(snap) > 2 else b'{"ok": true}'
+                body = (health_b if raw == "/health" else
+                        pps_b if raw.endswith("per-second") else count_b)
                 try:
                     self._response_started = True
                     self.send_response(200)
-                    self.send_header("Content-Type",
-                                     "text/plain; charset=utf-8")
+                    self.send_header(
+                        "Content-Type",
+                        "application/json" if raw == "/health"
+                        else "text/plain; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Access-Control-Allow-Origin", "*")

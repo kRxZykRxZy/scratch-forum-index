@@ -32,7 +32,7 @@ services:
       - key: SCRAPE_CPU_FRACTION
         value: "0.7"  # scraper capped 70% CPU, reserve for web/priority endpoints (SCRAPE_PROCESSES=1 keeps single-process)
       - key: SCRAPE_CPU_FRACTION_AFTER_BACKFILL
-        value: "0.7"
+        value: "0.3"  # reindex/latest capped 30% CPU
       - key: SCRAPE_PROCESSES
         value: "1"
       - key: WRITE_CONCURRENCY
