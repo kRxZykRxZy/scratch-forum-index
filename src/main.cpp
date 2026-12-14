@@ -292,7 +292,9 @@ struct ProxyPool {
         pool.erase(std::remove_if(pool.begin(), pool.end(),
                        [&](const Proxy& p) { return p.kind == kind; }),
                    pool.end());
+        std::unordered_set<std::string> ranked_urls;
         for (auto& g : ranked) {
+            ranked_urls.insert(g.second);
             auto it = old.find(g.second);
             if (it != old.end() && it->second.ok > 0) {
                 pool.push_back(it->second);
@@ -302,6 +304,14 @@ struct ProxyPool {
                 np.samples = 1;
                 pool.push_back(np);
             }
+        }
+        // Keep live-proven proxies the health check missed/failed:
+        // refresh must not wipe a pruned working pool back to dead
+        // unchecked candidates.
+        for (auto& kv : old) {
+            if (kv.second.ok > 0 && !ranked_urls.count(kv.first) &&
+                pool.size() < 250)
+                pool.push_back(kv.second);
         }
     }
     // Health-ranked pick: rotate across the fastest available proxies
@@ -850,11 +860,14 @@ static bool geonix_refresh() {
     // traffic ranks them and the pool drops dead ones after 3 fails;
     // a working unchecked proxy beats a blocked direct route.
     size_t checked_ok = good.size();
-    if (good.size() < 100) {
+    // Top up only when almost nothing passed, and only to 40:
+    // topping a pruned pool back up to 200 unchecked dead proxies
+    // every refresh is what kept success rate ~5%.
+    if (good.size() < 10) {
         std::unordered_set<std::string> have;
         for (auto& g : good) have.insert(g.second);
         for (auto& c : cand) {
-            if ((long)good.size() >= std::min<long>(CFG.geonix_limit, 200))
+            if ((long)good.size() >= std::min<long>(CFG.geonix_limit, 40))
                 break;
             if (have.insert(c).second) good.push_back({4.0, c});
         }
