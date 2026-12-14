@@ -67,13 +67,13 @@ services:
         value: "1"  # never primary; rollover cycles secondaries
       - key: TURSO_PARALLEL_SECONDARIES
         value: "1"  # split flush slices across all secondaries at once (hash by post id, merged search)
-      - key: COUNTERAPI_NAMESPACE
-        value: "krxzys-team-6533"
-      - key: COUNTERAPI_COUNTER
-        value: "posts-6533"
-      - key: COUNTERAPI_SYNC_SECONDS
-        value: "120"  # CounterAPI READ-ONLY startup pull only (no writes/reset ever); total persists in Turso scrape_state
-      - key: COUNTERAPI_TOKEN
-        sync: false  # counterapi.dev access token (secret, optional)
+      - key: JSONPAD_TOKEN
+        sync: false  # api.jsonpad.io x-api-token (secret; set in dashboard)
+      - key: JSONPAD_LIST
+        value: "posts-counter"
+      - key: JSONPAD_ITEM
+        value: "posts-counter"
+      - key: JSONPAD_SYNC_SECONDS
+        value: "120"  # update counter JSON every 2 min (720/day, mind plan limits); Turso authoritative
       - key: CACHE_MB
         value: "100"  # latest-posts cache byte budget only, no post-count cap (512MB tier)

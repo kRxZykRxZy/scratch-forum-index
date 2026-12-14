@@ -49,7 +49,7 @@ class FakeAccount:
 
 def make_db(tmp, fakes, rollover=True, refresh_seconds=0):
     config = Config()
-    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+    config.jsonpad_token = ""  # hermetic: no real JSONPad sync
     config.turso_url = "turso://primary.turso.io"
     config.turso_token = "token-primary"
     config.turso_rollover = rollover
@@ -186,7 +186,7 @@ class PostsCountTests(unittest.TestCase):
     def test_sqlite_and_web_overlay_beats_stats_ttl(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Config()
-            config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+            config.jsonpad_token = ""  # hermetic: no real JSONPad sync
             config.turso_url = ""
             config.turso_token = ""
             config.database_path = os.path.join(tmp, "test.db")

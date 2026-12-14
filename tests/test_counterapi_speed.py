@@ -1,9 +1,8 @@
-"""CounterAPI read-only sync + speed defaults/backpressure tests.
+"""JSONPad counter sync + speed defaults/backpressure tests.
 
-CounterAPI v2 (verified): GET returns up_count, /up adds exactly 1,
-/reset ignores any value and resets to 0 with no up_count in the
-response, and there is no absolute-set endpoint. It must never be
-written; the posts total persists in Turso scrape_state instead.
+JSONPad item holds {total, by_category, epoch, updated}: pulled
+at startup (only raises), updated every 2 minutes. Turso
+scrape_state remains authoritative fallback.
 """
 import io
 import json
@@ -33,7 +32,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 
 def make_db(tmp, **overrides):
     config = Config()
-    config.counterapi_namespace = ""  # opt-in per test
+    config.jsonpad_token = ""  # opt-in per test
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -57,130 +56,115 @@ def post(pid, **kw):
     return row
 
 
-class CounterApiReadOnlyTests(unittest.TestCase):
+class JsonPadTests(unittest.TestCase):
     def _db_with_remote(self, tmp, remote, local_total=927_000):
-        db = make_db(tmp, counterapi_namespace="ws",
-                     counterapi_counter="posts",
-                     counterapi_token="test-token")
+        db = make_db(tmp, jsonpad_token="tok",
+                     jsonpad_list="posts-counter",
+                     jsonpad_item="posts-counter")
         with db._posts_count_lock:
             db._posts_by_category = {"uncategorised": local_total}
             db._posts_count_total = local_total
-        urls = []
+        calls = []
 
-        def fake_urlopen(request, timeout=5):
-            urls.append(request.full_url)
-            body = json.dumps(
-                {"data": {"up_count": remote}}).encode()
+        def fake_urlopen(request, timeout=10):
+            calls.append((request.get_method(), request.full_url,
+                          request.data))
+            body = json.dumps({"data": {
+                "total": remote,
+                "by_category": {"uncategorised": remote},
+                "epoch": "2026-12-14-reset",
+                "updated": "2026-12-14 17:00:00"}}).encode()
             return io.BytesIO(body)
 
-        return db, urls, fake_urlopen
+        return db, calls, fake_urlopen
 
-    def test_startup_pull_never_resets_or_writes(self):
+    def test_startup_pull_never_lowers(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # Remote was zeroed by the old reset sync: a small
-            # remote must not drag the restored total down.
-            db, urls, fake = self._db_with_remote(tmp, remote=3)
+            db, calls, fake = self._db_with_remote(tmp, remote=3)
             try:
                 with mock.patch("forum_index.db.urllib.request.urlopen",
                                 fake):
-                    db._counterapi_worker()
-                    # No periodic sync: starting again is a no-op
-                    # once the one-shot pull has run.
-                    db._counterapi_pull_started = True
-                    db._start_counterapi_sync()
-                self.assertEqual(len(urls), 1)
-                self.assertNotIn("/reset", urls[0])
-                self.assertNotIn("/up", urls[0])
+                    db._jsonpad_pull()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], "GET")
+                self.assertIn("api.jsonpad.io/lists/posts-counter"
+                              "/items/posts-counter", calls[0][1])
                 self.assertEqual(db._posts_count_total, 927_000)
-                status = db.posts_count_status()["counterapi"]
+                status = db.posts_count_status()["jsonpad"]
                 self.assertEqual(status["error"], "")
-                self.assertEqual(status["pending"], 0)
-                self.assertFalse(status["writes_enabled"])
-                self.assertEqual(status["mode"],
-                                 "read_only_startup_pull")
-                self.assertIn("no absolute-set", status["reason"])
+                self.assertTrue(status["writes_enabled"])
                 self.assertEqual(status["remote_total"], 3)
             finally:
                 db.close()
 
     def test_startup_pull_only_raises_local(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db, urls, fake = self._db_with_remote(
+            db, calls, fake = self._db_with_remote(
                 tmp, remote=950_000, local_total=927_000)
             try:
                 with mock.patch("forum_index.db.urllib.request.urlopen",
                                 fake):
-                    db._counterapi_worker()
+                    db._jsonpad_pull()
                 self.assertEqual(db._posts_count_total, 950_000)
-                self.assertEqual(db._counterapi_error, "")
+                self.assertEqual(db._jsonpad_error, "")
             finally:
                 db.close()
 
-    def test_write_suffixes_refused_before_network(self):
+    def test_update_puts_counter_json(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db = make_db(tmp, counterapi_namespace="ws")
+            db, calls, fake = self._db_with_remote(
+                tmp, remote=0, local_total=929_349)
             try:
-                with mock.patch(
-                        "forum_index.db.urllib.request.urlopen") as net:
-                    for suffix in ("/reset?value=927000", "/reset",
-                                   "/up", "/up?value=5"):
-                        with self.assertRaises(ValueError):
-                            db._counterapi_request(suffix)
-                    net.assert_not_called()
+                with mock.patch("forum_index.db.urllib.request.urlopen",
+                                fake):
+                    db._jsonpad_update()
+                self.assertEqual(calls[0][0], "PUT")
+                payload = json.loads(calls[0][2].decode())
+                self.assertEqual(payload["total"], 929_349)
+                self.assertEqual(payload["epoch"],
+                                 "2026-12-14-reset")
+                self.assertIn("by_category", payload)
+                self.assertEqual(db._jsonpad_synced_total, 929_349)
             finally:
                 db.close()
 
-    def test_counter_name_default_is_posts_6533(self):
-        self.assertEqual(CONFIG.counterapi_counter, "posts-6533")
+    def test_defaults(self):
+        self.assertEqual(CONFIG.jsonpad_list, "posts-counter")
+        self.assertEqual(CONFIG.jsonpad_item, "posts-counter")
+        self.assertEqual(CONFIG.jsonpad_sync_seconds, 120.0)
         with open(os.path.join(ROOT, ".env.example")) as fh:
-            self.assertIn("COUNTERAPI_COUNTER=posts-6533", fh.read())
+            self.assertIn("JSONPAD_LIST=posts-counter", fh.read())
         with open(os.path.join(ROOT, "render.yaml")) as fh:
-            self.assertIn('key: COUNTERAPI_COUNTER\n'
-                          '        value: "posts-6533"', fh.read())
+            self.assertIn("key: JSONPAD_TOKEN", fh.read())
 
-    def test_no_reset_call_in_source(self):
+    def test_no_counterapi_in_source(self):
         with open(os.path.join(ROOT, "forum_index", "db.py")) as fh:
-            source = fh.read()
-        self.assertNotIn("/reset?value=", source)
-        self.assertNotIn("_counterapi_pending +=", source)
+            self.assertNotIn("counterapi", fh.read().lower())
 
-    def test_reset_shape_parser_accepted_never_called(self):
-        # Live reset response shape: code 200, data.name, NO
-        # up_count. Parser accepts it (synced = total sent);
-        # we still never call /reset (guard test above).
-        shape = {"code": 200,
-                 "data": {"name": "Post Counter", "slug": "posts"}}
-        self.assertEqual(
-            Database._counterapi_parse(shape, sent_total=929_269),
-            929_269)
-        self.assertIsNone(Database._counterapi_parse(shape))
-        self.assertEqual(Database._counterapi_parse(
-            {"data": {"up_count": 0}}), 0)
+    def test_parse_shapes(self):
+        self.assertEqual(Database._jsonpad_parse(
+            {"data": {"total": 5}})["total"], 5)
+        self.assertIsNone(Database._jsonpad_parse({"data": {}}))
 
-    def test_missing_posts_counter_404_graceful(self):
+    def test_missing_item_404_graceful(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db, urls, _fake = self._db_with_remote(
+            db, calls, _fake = self._db_with_remote(
                 tmp, remote=0, local_total=929_269)
-            db.config.counterapi_counter = "posts-6533"
             try:
-                def fake_404(request, timeout=5):
-                    urls.append(request.full_url)
+                def fake_404(request, timeout=10):
+                    calls.append((request.get_method(),
+                                  request.full_url, None))
                     raise urllib.error.HTTPError(
-                        request.full_url, 404, "Counter not found",
+                        request.full_url, 404, "not found",
                         None, None)
                 with mock.patch(
                         "forum_index.db.urllib.request.urlopen",
                         fake_404):
-                    db._counterapi_worker()  # must not crash
+                    db._jsonpad_pull()
                 self.assertEqual(db._posts_count_total, 929_269)
-                status = db.posts_count_status()["counterapi"]
+                status = db.posts_count_status()["jsonpad"]
                 self.assertEqual(status["error"], "")
-                self.assertEqual(status["pending"], 0)
                 self.assertTrue(status["counter_missing"])
-                self.assertEqual(status["counter"], "posts-6533")
-                self.assertIn("create the 'posts-6533' counter",
-                              status["action_required"])
-                self.assertTrue(urls[0].endswith("/posts-6533"))
             finally:
                 db.close()
 
@@ -264,9 +248,9 @@ class CounterRestoreTests(unittest.TestCase):
                 # lag), so a redeploy restores 927,003.
                 self.assertEqual(state["total"], 927_003)
                 self.assertEqual(state["epoch"], "2026-12-14-reset")
-                self.assertEqual(state["counterapi"]["pending"], 0)
-                self.assertFalse(
-                    state["counterapi"]["writes_enabled"])
+                self.assertEqual(state["jsonpad"]["pending"], 0)
+                self.assertTrue(
+                    state["jsonpad"]["writes_enabled"])
             finally:
                 db.close()
 

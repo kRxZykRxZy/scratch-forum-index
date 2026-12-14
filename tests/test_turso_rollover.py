@@ -69,7 +69,7 @@ def quota(statements):
 
 def make_db(tmp, fakes, rollover=True, flush_seconds=0):
     config = Config()
-    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+    config.jsonpad_token = ""  # hermetic: no real JSONPad sync
     config.turso_secondaries_only = False
     config.turso_url = "turso://primary.turso.io"
     config.turso_token = "token-primary"
@@ -115,7 +115,7 @@ class ParseTests(unittest.TestCase):
 
     def test_rollover_off_ignores_secondaries(self):
         config = Config()
-        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+        config.jsonpad_token = ""  # hermetic: no real JSONPad sync
         config.turso_secondaries_only = False
         config.turso_url = "turso://primary.turso.io"
         config.turso_token = "tok"

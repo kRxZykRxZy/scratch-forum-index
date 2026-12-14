@@ -60,7 +60,7 @@ class SqliteAccount:
 
 def make_db(tmp, accounts, flush_seconds=60):
     config = Config()
-    config.counterapi_namespace = ""
+    config.jsonpad_token = ""
     config.turso_url = "turso://primary.turso.io"
     config.turso_token = "primary-token"
     config.turso_rollover = True

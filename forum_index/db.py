@@ -450,7 +450,7 @@ class Database:
         baseline = int(getattr(config, "posts_count_baseline", 0) or 0)
         self._posts_count_baseline = baseline
         # True once Turso state restore / a real recount lands:
-        # seed sources (local file, CounterAPI pull) must not
+        # seed sources (local file, JSONPad pull) must not
         # override an authoritative total afterwards.
         self._posts_count_authoritative = False
         self._posts_count_total: int | None = baseline or None
@@ -461,14 +461,14 @@ class Database:
             {"uncategorised": baseline} if baseline else {})
         self._posts_count_seeded = bool(baseline)
         self._counted_post_ids: set = set()
-        self._counterapi_pending = 0
-        self._counterapi_synced_total: int | None = None
-        self._counterapi_remote_total: int | None = None
-        self._counterapi_error = ""
-        self._counterapi_last_pull_at = ""
-        self._counterapi_counter_missing = False
-        self._counterapi_pull_started = False
-        self._counterapi_thread: threading.Thread | None = None
+        self._jsonpad_pending = 0
+        self._jsonpad_synced_total: int | None = None
+        self._jsonpad_remote_total: int | None = None
+        self._jsonpad_error = ""
+        self._jsonpad_last_pull_at = ""
+        self._jsonpad_counter_missing = False
+        self._jsonpad_pull_started = False
+        self._jsonpad_thread: threading.Thread | None = None
         self._posts_count_per_account: list[dict] = []
         self._posts_count_updated_at = ""
         self._posts_count_updated_monotonic = 0.0
@@ -612,7 +612,7 @@ class Database:
             # flush on pause/shutdown/admin is the primary path.
             atexit.register(self._flush_at_exit)
         self._start_posts_count_refresher()
-        self._start_counterapi_sync()
+        self._start_jsonpad_sync()
 
     @property
     def buffering_enabled(self) -> bool:
@@ -817,41 +817,38 @@ class Database:
         self._posts_count_thread.start()
 
 
-    _COUNTERAPI_REASON = (
-        "read-only startup pull only: CounterAPI v2 has no "
-        "absolute-set endpoint (/reset zeroes the counter, /up "
-        "adds 1), so it cannot hold the posts total and is never "
-        "written; the authoritative total persists in Turso "
-        "scrape_state (posts_counter_v1). If the 'posts-6533' counter "
-        "does not exist yet (GET 404), create it in the "
-        "CounterAPI dashboard -- the API cannot create counters "
-        "or set an absolute value.")
+    _JSONPAD_REASON = (
+        "JSONPad item holds {total, by_category, epoch, updated}; "
+        "pulled at startup (only raises local total, same epoch), "
+        "updated every sync interval. Turso scrape_state "
+        "(posts_counter_v1) is authoritative fallback. Mind "
+        "JSONPad plan rate limits: 120s = 720 writes/day.")
 
-    def _counterapi_status(self) -> dict:
+    def _jsonpad_status(self) -> dict:
         return {
             "enabled": bool(getattr(
-                self.config, "counterapi_namespace", "")),
-            "mode": "read_only_startup_pull",
-            "writes_enabled": False,
-            "reason": self._COUNTERAPI_REASON,
+                self.config, "jsonpad_token", "")),
+            "mode": "startup_pull_periodic_update",
+            "writes_enabled": True,
+            "reason": self._JSONPAD_REASON,
             "pending": 0,
-            "remote_total": self._counterapi_remote_total,
-            # Back-compat alias: last remote value pulled, NOT a
-            # total we synced to CounterAPI (writes are disabled).
-            "synced_total": self._counterapi_synced_total,
+            "remote_total": self._jsonpad_remote_total,
+            "synced_total": self._jsonpad_synced_total,
             "sync_seconds": float(getattr(
-                self.config, "counterapi_sync_seconds", 120.0)
+                self.config, "jsonpad_sync_seconds", 120.0)
                 or 120.0),
-            "counter": str(getattr(
-                self.config, "counterapi_counter", "posts-6533")),
-            "counter_missing": self._counterapi_counter_missing,
+            "list": str(getattr(
+                self.config, "jsonpad_list", "posts-counter")),
+            "item": str(getattr(
+                self.config, "jsonpad_item", "posts-counter")),
+            "counter_missing": self._jsonpad_counter_missing,
             "action_required": (
-                "create the 'posts-6533' counter in the CounterAPI "
-                "dashboard (API cannot create/set absolute); "
-                "total is safe in Turso scrape_state meanwhile"
-                if self._counterapi_counter_missing else ""),
-            "last_pull_at": self._counterapi_last_pull_at,
-            "error": self._counterapi_error}
+                "set JSONPAD_TOKEN and create the JSONPad list/item "
+                "(or let first update create them); total is safe "
+                "in Turso scrape_state meanwhile"
+                if self._jsonpad_counter_missing else ""),
+            "last_pull_at": self._jsonpad_last_pull_at,
+            "error": self._jsonpad_error}
 
     def _normalize_by_category_locked(self, total: int) -> None:
         """Keep by_category summing to total (caller holds lock).
@@ -909,7 +906,7 @@ class Database:
             state = {"total": self._posts_count_total,
                      "per_account": self._posts_count_per_account,
                      "by_category": dict(self._posts_by_category),
-                     "counterapi": self._counterapi_status(),
+                     "jsonpad": self._jsonpad_status(),
                      "seeded": self._posts_count_seeded,
                      "epoch": getattr(
                          self.config, "posts_counter_epoch", ""),
@@ -967,8 +964,8 @@ class Database:
                     break
             self._posts_count_updated_at = utcnow()
             self._posts_count_updated_monotonic = time.monotonic()
-        # CounterAPI writes are disabled (read-only pull); no
-        # pending delta accumulates. Total persists via Turso
+        # JSONPad mirrors the counter JSON every sync interval;
+        # Turso scrape_state is authoritative. Total persists via Turso
         # scrape_state on flush + the local state file here.
         self._persist_posts_count_state()
 
@@ -979,7 +976,7 @@ class Database:
             return json.dumps({
                 "total": self._posts_count_total,
                 "by_category": dict(self._posts_by_category),
-                "counterapi": self._counterapi_status(),
+                "jsonpad": self._jsonpad_status(),
                 "seeded": self._posts_count_seeded,
                 "epoch": getattr(self.config, "posts_counter_epoch", ""),
                 "updated_at": self._posts_count_updated_at})
@@ -1038,118 +1035,167 @@ class Database:
                     self._posts_count_total
                 self._posts_count_authoritative = True
 
-    # -- CounterAPI: READ-ONLY startup pull, never writes ----------
-    # Verified CounterAPI v2 behaviour: GET returns up_count; /up
-    # increments by exactly 1 (params ignored); /reset ignores any
-    # ?value= and resets to 0 (and returns no up_count, which the
-    # old sync surfaced as 'unexpected CounterAPI response' while
-    # destroying the remote value); there is no absolute-set
-    # endpoint. It therefore CANNOT hold the ~1M posts total, and
-    # writing to it is destructive/useless. The authoritative total
-    # is the per-category incremental counter persisted in Turso
-    # scrape_state (posts_counter_v1, same epoch) on every flush,
-    # restored on startup over the POSTS_COUNT_BASELINE seed.
-    # CounterAPI is only pulled once at startup and only ever
-    # RAISES the local total if the remote is somehow larger.
-    def _counterapi_url(self, suffix: str = "") -> str:
-        ns = urllib.parse.quote(
-            str(getattr(self.config, "counterapi_namespace", "")),
-            safe="")
-        counter = urllib.parse.quote(
-            str(getattr(self.config, "counterapi_counter",
-                        "posts-indexed")), safe="")
-        return f"https://api.counterapi.dev/v2/{ns}/{counter}{suffix}"
+    # -- JSONPad: startup pull + periodic counter JSON update ----
+    # api.jsonpad.io lists/items, x-api-token header. Item data is
+    # {total, by_category, epoch, updated}. Pull only ever RAISES
+    # the local total (same epoch); updates write the live total
+    # every JSONPAD_SYNC_SECONDS (default 120). Turso scrape_state
+    # remains authoritative if JSONPad is down/unconfigured.
+    def _jsonpad_url(self, suffix: str = "") -> str:
+        lst = urllib.parse.quote(
+            str(getattr(self.config, "jsonpad_list",
+                        "posts-counter")), safe="")
+        item = urllib.parse.quote(
+            str(getattr(self.config, "jsonpad_item",
+                        "posts-counter")), safe="")
+        return (f"https://api.jsonpad.io/lists/{lst}/items/"
+                f"{item}{suffix}")
 
     @staticmethod
-    def _counterapi_parse(data, sent_total=None):
-        """Parse a CounterAPI v2 response without ever erroring on
-        known shapes. GET returns data.up_count. The /reset
-        success shape ({code:200, data:{name:...}} with NO
-        up_count -- the old sync's 'unexpected CounterAPI
-        response' error) is accepted: with a sent_total it means
-        'synced to the total sent'; without one it yields None.
-        We never call /reset (it zeroes the counter); this only
-        makes parsing robust. 404/missing counter yields None."""
+    def _jsonpad_parse(data):
+        """Find {total,...} in item response shapes:
+        {data:{total}}, {total}, nested item wrappers."""
         if not isinstance(data, dict):
-            return sent_total
-        node = data.get("data") or data
-        if isinstance(node, dict):
-            for key in ("up_count", "count", "value"):
-                if node.get(key) is not None:
-                    return int(node[key])
-            if node.get("name") or data.get("code") == 200:
-                return sent_total
-        return sent_total
+            return None
+        if data.get("total") is not None:
+            return data
+        for key in ("data", "item", "result"):
+            found = Database._jsonpad_parse(data.get(key))
+            if found is not None:
+                return found
+        return None
 
-    def _counterapi_request(self, suffix: str = "",
-                            sent_total=None):
-        if suffix:
-            # Hard guard: /reset would zero the counter, /up would
-            # add 1 -- neither may ever be called from here.
-            raise ValueError(
-                f"CounterAPI writes are disabled (refused {suffix!r})")
-        headers = {"Accept": "application/json"}
-        token = str(getattr(self.config, "counterapi_token", ""))
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+    def _jsonpad_request(self, method: str = "GET",
+                         payload: dict | None = None,
+                         url: str | None = None):
+        token = str(getattr(self.config, "jsonpad_token", ""))
+        headers = {"Accept": "application/json",
+                   "x-api-token": token}
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode()
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
-            self._counterapi_url(suffix), headers=headers)
+            url or self._jsonpad_url("?includeData=true")
+            if method == "GET" else (url or self._jsonpad_url("/data")),
+            data=body, headers=headers, method=method)
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            raw = resp.read().decode() or "{}"
+            return json.loads(raw)
+
+    def _jsonpad_counter_payload(self) -> dict:
+        status = self.posts_count_status()
+        by_category = {
+            k: v for k, v in
+            (status.get("by_category") or {}).items()
+            if k != "buffered"}
+        return {
+            "name": str(getattr(self.config, "jsonpad_item",
+                                "posts-counter")),
+            "total": int(status.get("total") or 0),
+            "by_category": by_category,
+            "epoch": getattr(self.config, "posts_counter_epoch", ""),
+            "updated": utcnow()}
+
+    def _jsonpad_pull(self) -> None:
         try:
-            with urllib.request.urlopen(request, timeout=5) as resp:
-                data = json.loads(resp.read().decode() or "{}")
+            data = self._jsonpad_request("GET")
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                # 'posts-6533' counter not created yet: graceful,
-                # error stays clear, stats carry action_required.
-                self._counterapi_counter_missing = True
-                return None
-            raise
-        return self._counterapi_parse(data, sent_total=sent_total)
-
-    def _start_counterapi_sync(self) -> None:
-        """Start the one-shot read-only startup pull (once per
-        Database; stats calls must not re-pull)."""
-        if not getattr(self.config, "counterapi_namespace", ""):
-            return
-        if self._counterapi_pull_started:
-            return
-        self._counterapi_pull_started = True
-        self._counterapi_thread = threading.Thread(
-            target=self._counterapi_worker,
-            name="counterapi-pull", daemon=True)
-        self._counterapi_thread.start()
-
-    def _counterapi_worker(self) -> None:
-        """One GET at startup; raise local total only if remote is
-        larger. No periodic sync and no writes ever (see above):
-        stats report writes_enabled=False with the reason, pending
-        stays 0 and error stays empty in normal operation."""
-        try:
-            remote = self._counterapi_request()
-            if remote is None:
-                # Counter missing (404) or no up_count: total is
-                # preserved from Turso state/baseline; error clear.
-                self._counterapi_remote_total = None
-                self._counterapi_synced_total = None
-                self._counterapi_last_pull_at = utcnow()
-                self._counterapi_error = ""
+                self._jsonpad_counter_missing = True
+                self._jsonpad_remote_total = None
+                self._jsonpad_last_pull_at = utcnow()
+                self._jsonpad_error = ""
                 return
-            self._counterapi_counter_missing = False
-            with self._posts_count_lock:
-                if (not self._posts_count_authoritative
-                        and remote > (self._posts_count_total or 0)):
-                    delta = remote - (self._posts_count_total or 0)
+            raise
+        remote = self._jsonpad_parse(data)
+        self._jsonpad_last_pull_at = utcnow()
+        if not remote or remote.get("total") is None:
+            self._jsonpad_remote_total = None
+            self._jsonpad_error = ""
+            return
+        self._jsonpad_counter_missing = False
+        remote_total = int(remote["total"])
+        self._jsonpad_remote_total = remote_total
+        epoch = getattr(self.config, "posts_counter_epoch", "")
+        if remote.get("epoch", epoch) != epoch:
+            return
+        with self._posts_count_lock:
+            if remote_total > (self._posts_count_total or 0):
+                by_cat = remote.get("by_category") or {}
+                if by_cat and sum(
+                        int(v) for v in by_cat.values()
+                        ) == remote_total:
+                    self._posts_by_category = {
+                        str(k): int(v) for k, v in by_cat.items()}
+                else:
+                    delta = remote_total - \
+                        (self._posts_count_total or 0)
                     self._posts_by_category["uncategorised"] = \
                         self._posts_by_category.get(
                             "uncategorised", 0) + delta
-                    self._posts_count_total = remote
-                    self._live_posts_high_water = remote
-            self._counterapi_remote_total = remote
-            self._counterapi_synced_total = remote
-            self._counterapi_last_pull_at = utcnow()
-            self._counterapi_error = ""
-        except Exception as exc:
-            self._counterapi_error = str(exc)[:200]
+                self._posts_count_total = remote_total
+                self._live_posts_high_water = remote_total
+                self._posts_count_authoritative = True
+        self._jsonpad_error = ""
+
+    def _jsonpad_update(self) -> None:
+        payload = self._jsonpad_counter_payload()
+        try:
+            self._jsonpad_request("PUT", payload)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            # Create list (ignore exists) then item.
+            lst = str(getattr(self.config, "jsonpad_list",
+                              "posts-counter"))
+            try:
+                self._jsonpad_request(
+                    "POST",
+                    {"name": lst, "pathName": lst},
+                    url="https://api.jsonpad.io/lists")
+            except Exception:
+                pass
+            self._jsonpad_request(
+                "POST", payload,
+                url=(f"https://api.jsonpad.io/lists/"
+                     f"{urllib.parse.quote(lst, safe='')}/items"))
+        self._jsonpad_counter_missing = False
+        self._jsonpad_synced_total = payload["total"]
+        self._jsonpad_remote_total = payload["total"]
+        self._jsonpad_error = ""
+
+    def _start_jsonpad_sync(self) -> None:
+        if not getattr(self.config, "jsonpad_token", ""):
+            self._jsonpad_counter_missing = True
+            return
+        if self._jsonpad_pull_started:
+            return
+        self._jsonpad_pull_started = True
+        self._jsonpad_thread = threading.Thread(
+            target=self._jsonpad_worker,
+            name="jsonpad-sync", daemon=True)
+        self._jsonpad_thread.start()
+
+    def _jsonpad_worker(self) -> None:
+        interval = float(getattr(
+            self.config, "jsonpad_sync_seconds", 120.0) or 120.0)
+        try:
+            self._jsonpad_pull()
+        except Exception as exc:  # noqa: BLE001
+            self._jsonpad_error = str(exc)[:200]
+        while not self._closed:
+            # Sleep in slices so close() is not blocked 2 minutes.
+            waited = 0.0
+            while waited < interval and not self._closed:
+                time.sleep(min(5.0, interval - waited))
+                waited += 5.0
+            if self._closed:
+                break
+            try:
+                self._jsonpad_update()
+            except Exception as exc:  # noqa: BLE001
+                self._jsonpad_error = str(exc)[:200]
 
     def _note_post_activity(self, new_count: int,
                             accepted_count: int,
@@ -1573,7 +1619,7 @@ class Database:
             missing = self._posts_count_total is None
         if not self._closed:
             self._start_posts_count_refresher()
-        self._start_counterapi_sync()
+        self._start_jsonpad_sync()
         with self._posts_count_lock:
             total = self._posts_count_total
             per_account = [dict(entry) for entry
@@ -1612,7 +1658,7 @@ class Database:
                 **dict(self._posts_by_category),
                 **({"buffered": buffered_new}
                    if buffered_new else {})},
-            "counterapi": self._counterapi_status(),
+            "jsonpad": self._jsonpad_status(),
             "posts_per_second": self.posts_per_second(),
         }
 

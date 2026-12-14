@@ -60,7 +60,7 @@ class LifecyclePerfTest(unittest.TestCase):
             "using_turso": False, "turso_url": "", "turso_token": "",
             "database_path": ":memory:", "write_concurrency": 4,
             "write_batch_rows": 100, "posts_count_refresh_seconds": 0,
-            "counterapi_namespace": "",
+            "jsonpad_token": "",
         })()
         # Database() makes dirs for the path; :memory: works via sqlite.
         self.db = Database(cfg)

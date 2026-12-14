@@ -249,22 +249,19 @@ class Config:
     turso_parallel_secondaries: bool = os.environ.get(
         "TURSO_PARALLEL_SECONDARIES", "1").lower() in (
             "1", "true", "yes")
-    # CounterAPI (counterapi.dev v2) external persistent counter.
-    # Defaults are the user's workspace/counter (private repo);
-    # COUNTERAPI_* env vars override. Token via env only here.
-    counterapi_namespace: str = os.environ.get(
-        "COUNTERAPI_NAMESPACE", "krxzys-team-6533").strip()
-    counterapi_counter: str = os.environ.get(
-        "COUNTERAPI_COUNTER", "posts-6533").strip()
-    # CounterAPI is READ-ONLY here (startup pull only, never writes:
-    # v2 has no absolute-set, /reset zeroes and /up adds 1, so it
-    # cannot hold the ~1M total -- see db.py). This interval is kept
-    # for stats/back-compat; no periodic CounterAPI requests are made.
-    # The authoritative total persists in Turso scrape_state.
-    counterapi_sync_seconds: float = max(
-        10.0, min(_float("COUNTERAPI_SYNC_SECONDS", 120.0), 86400.0))
-    counterapi_token: str = os.environ.get(
-        "COUNTERAPI_TOKEN", "ut_hEagoSSg2lq46disFIIUZqbjRCJk9g8mUCscNCje").strip()
+    # JSONPad (api.jsonpad.io) external persistent counter JSON:
+    # one list/item holding {total, by_category, epoch, updated}.
+    # Pulled at startup, updated every JSONPAD_SYNC_SECONDS
+    # (default 120s = 720 writes/day; mind plan rate limits).
+    # Turso scrape_state remains authoritative fallback.
+    jsonpad_token: str = os.environ.get(
+        "JSONPAD_TOKEN", "").strip()
+    jsonpad_list: str = os.environ.get(
+        "JSONPAD_LIST", "posts-counter").strip()
+    jsonpad_item: str = os.environ.get(
+        "JSONPAD_ITEM", "posts-counter").strip()
+    jsonpad_sync_seconds: float = max(
+        10.0, min(_float("JSONPAD_SYNC_SECONDS", 120.0), 86400.0))
     scrape_on_start: bool = os.environ.get("SCRAPE_ON_START", "").lower() in ("1", "true", "yes")
     # Optional shared secret for POST /admin/scrape. Unset = endpoint disabled.
     scrape_token: str = os.environ.get("SCRAPE_TOKEN", "").strip()

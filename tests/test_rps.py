@@ -61,7 +61,7 @@ class AdminRpsPersistenceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = Config()
-        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+        config.jsonpad_token = ""  # hermetic: no real JSONPad sync
         config.db_flush_seconds = 0  # immediate writes in these tests
         config.turso_url = ""
         config.turso_token = ""
@@ -130,7 +130,7 @@ class AdminHttpFlowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = Config()
-        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+        config.jsonpad_token = ""  # hermetic: no real JSONPad sync
         config.db_flush_seconds = 0
         config.turso_url = ""
         config.turso_token = ""

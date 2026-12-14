@@ -24,7 +24,7 @@ from forum_index.web import App, serve
 
 def buffered_db(tmp, flush_seconds=60, max_bytes=100_000_000):
     config = Config()
-    config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+    config.jsonpad_token = ""  # hermetic: no real JSONPad sync
     config.turso_url = ""
     config.turso_token = ""
     config.database_path = os.path.join(tmp, "test.db")
@@ -187,7 +187,7 @@ class BufferTests(unittest.TestCase):
         self.db.close()
         # Reopen write-through to inspect what close() persisted.
         config = Config()
-        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+        config.jsonpad_token = ""  # hermetic: no real JSONPad sync
         config.turso_url = ""
         config.turso_token = ""
         config.database_path = os.path.join(self.tmp.name, "test.db")
@@ -600,7 +600,7 @@ class FlushResilienceTests(unittest.TestCase):
 
     def test_pipeline_bounds_by_args_and_bytes(self):
         config = Config()
-        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+        config.jsonpad_token = ""  # hermetic: no real JSONPad sync
         config.db_flush_seconds = 0
         config.turso_url = "turso://example.turso.io"
         config.turso_token = "test-token"
@@ -621,7 +621,7 @@ class FlushResilienceTests(unittest.TestCase):
 
     def test_lone_statement_retries_once_with_backoff(self):
         config = Config()
-        config.counterapi_namespace = ""  # hermetic: no real CounterAPI pull
+        config.jsonpad_token = ""  # hermetic: no real JSONPad sync
         config.db_flush_seconds = 0
         config.turso_url = "turso://example.turso.io"
         config.turso_token = "test-token"

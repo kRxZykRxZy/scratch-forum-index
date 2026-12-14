@@ -411,26 +411,17 @@ by splitting and restores as the max same-epoch copy across
 shards. Admin stats show `parallel_secondaries`,
 `available_accounts` and `limited_accounts`.
 
-## CounterAPI (read-only; total lives in Turso)
-CounterAPI v2 has no absolute-set endpoint: `/up` increments by
-exactly 1 and `/reset` ignores any value and resets to 0, so it
-cannot hold the posts total and is **never written** (the old
-reset-to-value sync destroyed the remote value and errored).
-With `COUNTERAPI_NAMESPACE`/`COUNTERAPI_COUNTER` set (counter
-default `posts`), one GET at
-startup pulls `up_count` and only raises the local total if the
-remote is somehow larger; stats report
-`counterapi.mode=read_only_startup_pull`, `writes_enabled=false`
-with the reason, `pending=0`, `error=""` in normal operation.
-If the `posts-6533` counter does not exist yet, GET returns 404:
-stats then report `counter_missing: true` with
-`action_required` and a clear (empty) error — **create the
-`posts-6533` counter in the CounterAPI dashboard**; the API cannot
-create counters or set an absolute value. The authoritative
-per-category total persists in Turso
-`scrape_state` (`posts_counter_v1`, same
-`POSTS_COUNTER_EPOCH`) on every flush — including the slice just
-committed — and is restored on startup over the
-`POSTS_COUNT_BASELINE` seed (baseline 0 included), so a redeploy
-keeps the live total. No periodic COUNT(*)/MAX(id) reads; admin
-manual recount: POST `/api/admin/recount`.
+## JSONPad counter (Turso authoritative)
+One JSONPad item (`JSONPAD_LIST`/`JSONPAD_ITEM`, default
+`posts-counter`/`posts-counter`, `x-api-token: JSONPAD_TOKEN`)
+holds `{total, by_category, epoch, updated}`. It is pulled at
+startup (only raises the local total, same epoch) and updated
+every `JSONPAD_SYNC_SECONDS` (default 120s = 720 writes/day —
+mind JSONPad plan rate limits/trial caps; a 429 just leaves an
+error in stats and retries next interval). First update creates
+the list/item if missing. The authoritative per-category total
+persists in Turso `scrape_state` (`posts_counter_v1`, same
+`POSTS_COUNTER_EPOCH`) on every flush and is restored on startup
+over the `POSTS_COUNT_BASELINE` seed, so a redeploy keeps the
+live total even if JSONPad is down or unconfigured. No periodic
+COUNT(*)/MAX(id) reads; admin manual recount: POST `/api/admin/recount`.
