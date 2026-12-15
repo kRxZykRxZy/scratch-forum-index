@@ -64,7 +64,7 @@ Config::Config() {
     // Central coordinator assigns sequential post IDs to workers.
     coordinator_enabled = envb("COORDINATOR_ENABLED", true);
     // Start scraping from this post ID (1 = from the beginning).
-    start_post_id = std::max(1LL, envl("START_POST_ID", 1));
+    start_post_id = std::max(1LL, (long long)envl("START_POST_ID", 1));
     // Maximum post ID to scrape (0 = unlimited).
-    max_post_id = std::max(0LL, envl("MAX_POST_ID", 0));
+    max_post_id = std::max(0LL, (long long)envl("MAX_POST_ID", 0));
 }

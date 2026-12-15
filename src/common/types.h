@@ -88,10 +88,10 @@ struct Stats {
     std::atomic<bool> running{false};
     std::atomic<bool> warp_up{false};
     // Per-category post counts for PPS breakdown
-    std::mutex cat_posts_mu;
+    mutable std::mutex cat_posts_mu;
     std::unordered_map<int, long long> cat_posts;
     // Rolling PPS samples for percentile tracking
-    std::mutex pps_mu;
+    mutable std::mutex pps_mu;
     std::vector<double> pps_samples;
     Clock::time_point pps_last_sample = Clock::now();
     long long pps_last_posts = 0;
@@ -214,7 +214,7 @@ public:
     bool is_running() const;
 
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     bool running_ = false;
     bool stopped_ = false;

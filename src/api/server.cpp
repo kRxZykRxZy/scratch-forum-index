@@ -22,37 +22,9 @@
 
 static std::atomic<int> g_listen_fd{-1};
 
-static long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               Clock::now().time_since_epoch()).count();
-}
-
 static long long ago_s(long long ms) {
     if (ms <= 0) return -1;
     return (now_ms() - ms) / 1000;
-}
-
-static std::string json_escape(const std::string& s) {
-    std::string o;
-    o.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\n': o += "\\n"; break;
-            case '\r': o += "\\r"; break;
-            case '\t': o += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
-                    o += buf;
-                } else {
-                    o += char(c);
-                }
-        }
-    }
-    return o;
 }
 
 static std::string health_json() {

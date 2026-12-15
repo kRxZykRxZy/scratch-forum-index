@@ -100,7 +100,7 @@ void scraper_loop(int worker_id) {
 }
 
 // Kept for API compatibility; the coordinator now drives scraping.
-ScrapeResult scrape_post(const Job& job, Post& out) {
+ScrapeResult scrape_post(const Job& job, Post& /*out*/) {
     ScrapeResult result = scrape_post_page(job.post_id);
     // The post data was already written to the file store inside
     // scrape_post_page. We return a minimal result.
@@ -116,13 +116,6 @@ void start_scrapers() {
 }
 
 // --- Background file syncer ---
-
-static std::string jsonl_s3_key(int category, long long topic_id,
-                                long long post_id) {
-    return "db/" + std::to_string(category) + "/" +
-           std::to_string(topic_id) + "/" + std::to_string(post_id) +
-           ".jsonl";
-}
 
 void sync_files_to_s3() {
     if (!b2_enabled()) return;

@@ -16,12 +16,6 @@
 
 static std::atomic<bool> g_stop{false};
 
-static long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
 static std::string hex(const unsigned char* p, size_t n) {
     static const char* h = "0123456789abcdef";
     std::string o;
@@ -87,7 +81,7 @@ static std::string host_of(const std::string& endpoint) {
     return e;
 }
 
-static std::string s3_request(const std::string& method, const std::string& key,
+static Response s3_request(const std::string& method, const std::string& key,
                               const std::string& body,
                               const std::string& content_type) {
     const std::string host = host_of(CFG.b2_endpoint);
