@@ -3,15 +3,23 @@
 Entirely C++ (`src/main.cpp`, single binary). `main.py` is only a startup
 launcher that `exec`s the binary — no logic in Python.
 
-Runs on Render (Docker), scrapes the Scratch forums at up to
-**100 req/s** (`SCRAPE_RPS`), stores **one SQLite file per category**
-(`<category-id>.db`, BBCode preserved), and pushes the DBs to
-**Backblaze B2** every `B2_SYNC_SECONDS` (default 300s), pulling them
-back on startup so a fresh Render instance resumes.
+Runs on Render (Docker), scrapes the Scratch forums with a configurable
+request ceiling (`SCRAPE_RPS`, currently tested at 120 req/s), and stores
+**one SQLite file per category** (`<category-id>.db`, plain text + BBCode).
+Category DB snapshots are uploaded to **Backblaze B2** every
+`B2_SYNC_SECONDS` (default 300s).
+
+**Startup is metadata-only:** it downloads the small `manifest.json` and
+`counter.txt`, never the category `.db` files. Each fresh Render instance
+rebuilds its local SQLite databases by enumerating and scraping Scratch.
+The previous B2 counter is reported separately; it is not misrepresented as
+the number of posts currently present in the empty local DB. This avoids
+large B2 restore downloads and keeps the new instance below Render's 2 GB
+temporary-storage ceiling during startup.
 
 Speed: `-O3 -march=x86-64-v3 -flto`, AVX2 substring scan in the parser,
-thread-local libcurl handles (keepalive, gzip, HTTP/1.1), 16 workers
-(capped for Render's 0.1 CPU), 4 parallel category producers, adaptive
+thread-local libcurl handles (keepalive, gzip, HTTP/1.1), 36 workers
+(capped at 40), 4 parallel category producers, adaptive
 rate limiter (`SCRAPE_RPS` is the ceiling; it starts at 12/s, grows on
 success and backs off on timeouts/blocks — blasting 100/s from one IP
 got ~95% timeouts), batched SQLite transactions (WAL).
@@ -41,9 +49,14 @@ dead routes from holding workers. cors.lol (`CORS_LOL_API_KEY`) and
 manual `PROXY_URLS` join the same pool; direct is sampled 1/20.
 
 B2 uploads are always direct (never via `https_proxy`), retry transient
-failures with re-signing, alternate path/virtual-hosted style after SSL
-timeouts, and log the real curl error; `/health` exposes
-`b2_last_ok_ago_s` / `b2_last_error` / `proxies_fast`.
+failures with re-signing, and log the real curl error. Permanent B2 4xx
+upload failures disable further sync attempts for that process instead of
+retrying every category. Snapshots are skipped when there is not enough
+free temporary-volume space for a full SQLite copy plus 256 MiB headroom.
+Raw HTML is parsed but no longer duplicated into the DB; text and BBCode
+remain stored. SQLite WAL checkpoints are configured to limit WAL growth.
+`/health` exposes `b2_last_ok_ago_s`, `b2_last_error`, and the previous
+B2 counter as `b2_previous_total`.
 
 ## APIs
 
@@ -60,13 +73,13 @@ cache, admin, scrape lifecycle, etc.). Keep/set only:
 
 | Key | Value |
 |---|---|
-| `SCRAPE_RPS` | `100` |
-| `WORKERS` | `16` (capped in code; dashboard value cannot raise it) |
+| `SCRAPE_RPS` | `120` (initial higher-throughput test ceiling) |
+| `WORKERS` | `36` (hard-capped at 40 in code) |
 | `DB_DIR` | `/tmp/db` |
 | `B2_BUCKET` | `scratch-indexer` |
 | `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` (scheme optional — a bare host is normalized to `https://<host>`) |
 | `B2_REGION` | `us-east-005` |
-| `B2_SYNC_SECONDS` | `60` |
+| `B2_SYNC_SECONDS` | `300` (full category snapshots every 5 minutes) |
 | `B2_RETRIES` | `4` (transient B2 failures: no response / 429 / 5xx, re-signed each attempt) |
 | `WARP` | `1` (unauthenticated WARP WireGuard route; direct fallback) |
 | `PROXIES` | `0` (free-proxy pool off) |
@@ -87,8 +100,9 @@ Render service: Docker runtime, health check path `/health`.
 
 - `<category-id>.db` — one SQLite DB per category (snapshot via the
   SQLite backup API, so uploads are consistent while scraping)
-- `manifest.json` — total + per-category post counts (startup pull list)
-- `counter.txt` — plain-text total
+- `manifest.json` — total + per-category post counts (startup metadata only)
+- `counter.txt` — plain-text previous total (health/diagnostics only)
+- Startup never downloads `<category-id>.db`; those are upload-only backups.
 
 ## Run locally
 
