@@ -3,6 +3,7 @@
 #include "store/file_store.h"
 
 #include <chrono>
+#include <deque>
 #include <thread>
 
 Coordinator::Coordinator() = default;
@@ -21,6 +22,7 @@ bool Coordinator::start() {
     current_category_ = 1;
     current_topic_ = 0;
     in_flight_.clear();
+    retry_queue_.clear();
     LOG("coordinator: started next_id=%lld max_id=%lld", next_id_, max_id_);
     return true;
 }
@@ -33,23 +35,34 @@ void Coordinator::stop() {
 }
 
 bool Coordinator::next_job(Job& job) {
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait(lk, [&] { return stopped_ || (!in_flight_.empty() == false); });
-    if (stopped_) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // First, try to re-dispatch a failed post from the retry queue.
+    if (!retry_queue_.empty()) {
+        job.post_id = retry_queue_.front();
+        retry_queue_.pop_front();
+        job.category = current_category_;
+        job.topic = current_topic_;
+        job.page = 1;
+        job.attempts = 0;
+        in_flight_[job.post_id] = true;
+        return true;
+    }
 
     // Check max post id limit.
     if (max_id_ > 0 && next_id_ > max_id_) {
         stopped_ = true;
         running_ = false;
+        cv_.notify_all();
         return false;
     }
 
+    // Assign the next sequential post ID.
+    job.post_id = next_id_;
     job.category = current_category_;
     job.topic = current_topic_;
-    job.post_id = next_id_;
     job.page = 1;
     job.attempts = 0;
-
     in_flight_[job.post_id] = true;
     next_id_++;
     return true;
@@ -68,8 +81,10 @@ void Coordinator::report_done(long long post_id, int category,
 void Coordinator::report_fail(long long post_id) {
     std::lock_guard<std::mutex> lk(mu_);
     in_flight_.erase(post_id);
-    // Re-queue: put it back as the next ID to try.
-    if (post_id < next_id_) next_id_ = post_id;
+    // Re-queue for retry (bounded to prevent infinite loops on bad posts).
+    if (retry_queue_.size() < 10000) {
+        retry_queue_.push_back(post_id);
+    }
     cv_.notify_all();
 }
 
