@@ -657,6 +657,7 @@ static bool blocked_status(long s) {
 // detached OS threads for every request: that churns CPU, fragments memory,
 // and defeats connection reuse on Render's small free instance.
 static std::atomic<long long> g_last_fetch_error_log_ms{0};
+static std::atomic<long long> g_last_parse_error_log_ms{0};
 static Response fetch(const std::string& url, int retries = 1) {
     Response last;
     const int attempts = std::max(1, std::min(retries, 3));
@@ -2047,7 +2048,20 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
     long long have = topic_post_count(cat, topic);
     std::vector<Post> first_posts =
         parse_posts(first.body, topic, cat, 1, title);
-    if (first_posts.empty()) return false;  // challenge/block page
+    if (first_posts.empty()) {
+        const long long now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now().time_since_epoch()).count();
+        long long previous = g_last_parse_error_log_ms.load();
+        if ((previous == 0 || now_ms - previous >= 15000) &&
+            g_last_parse_error_log_ms.compare_exchange_strong(
+                previous, now_ms)) {
+            LOG("topic %lld category %d returned HTTP 200 but zero parsed posts "
+                "(body=%zu bytes); challenge/markup suspected",
+                topic, cat, first.body.size());
+        }
+        return false;
+    }
     if (have >= (long long)pages * 20) {  // complete already
         mark_topic_done(cat, topic);
         STATS.topics_done++;
@@ -2259,9 +2273,22 @@ static bool producer_cat(int cat, bool backfill) {
                 "backfill later", cat, page, r.status);
             return false;
         }
-        std::vector<long long> topics = ids_after(r.body, "/discuss/topic/");
+            std::vector<long long> topics = ids_after(r.body, "/discuss/topic/");
         if (topics.empty()) {
-            if (page == 1) return false;  // block/challenge page
+            if (page == 1) {
+                const long long now_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now().time_since_epoch()).count();
+                long long previous = g_last_parse_error_log_ms.load();
+                if ((previous == 0 || now_ms - previous >= 15000) &&
+                    g_last_parse_error_log_ms.compare_exchange_strong(
+                        previous, now_ms)) {
+                    LOG("category %d page 1 returned HTTP 200 but no topic IDs "
+                        "(body=%zu bytes); challenge/HTML layout suspected",
+                        cat, r.body.size());
+                }
+                return false;
+            }
             if (backfill) meta_set(cat, "category_page", "done");
             return true;
         }
@@ -2344,9 +2371,9 @@ static void producer_loop() {
     LOG("resumed with %lld posts across %zu categories", total, cats.size());
     STATS.set_phase("backfilling");
     refresh_phase(cats);
-    // Two producer threads keep category discovery moving without
-    // competing excessively with the bounded post workers for 0.15 CPU.
-    const int P = 2;
+    // Four producers keep category pages flowing into the persistent queue.
+    // Their network waits mostly overlap with post workers.
+    const int P = 4;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
@@ -2476,10 +2503,10 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // Keep a small, long-lived worker set on Render Free (0.15 CPU /
-    // 512 MiB). Network fetches are synchronous and reuse one CURL handle
-    // per worker, so extra threads only increase contention.
-    int workers = std::max(1, std::min(CFG.workers, 4));
+    // Use up to 12 persistent workers. The former memory growth came from
+    // detached per-request threads and leaked thread-local CURL handles;
+    // both are gone, so bounded I/O concurrency can be used safely.
+    int workers = std::max(1, std::min(CFG.workers, 12));
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render Free resource limits",
             CFG.workers, workers);
