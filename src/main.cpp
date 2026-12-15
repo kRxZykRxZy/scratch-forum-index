@@ -1,8 +1,8 @@
-// Scratch Forum Index — C++ topic-ID crawler + API server.
-// Crawls /discuss/topic/1/, /2/, /3/ ... and every ?page=N within each topic.
-// B2 stores only manifest.json + counter.txt; no local or remote DB files.
-// The topic cursor advances only across a contiguous completed ID range.
-// Scratch fetches go through an unauthenticated
+// Scratch Forum Index — single-binary C++ scraper + API server.
+// Render: serves /health, /api/posts-count, /api/posts-per-second while
+// scraping Scratch forums at up to SCRAPE_RPS (default 100) req/s into
+// one SQLite file per category, periodically pushed to Backblaze B2
+// (S3-compatible, SigV4). Scratch fetches go through an unauthenticated
 // Cloudflare WARP WireGuard tunnel (wgcf registration + userspace
 // wireproxy SOCKS5 on localhost, no TUN/root needed) with direct as
 // fallback; recurring WARP timeouts/limits trigger disconnect + fresh
@@ -55,7 +55,6 @@
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-static const std::string BASE = "https://scratch.mit.edu";
 
 static std::string envs(const char* k, const std::string& d = "") {
     const char* v = std::getenv(k);
@@ -199,9 +198,9 @@ static std::string normalize_b2_bucket(std::string b) {
 // ------------------------------------------------------------------ config
 struct Config {
     int port = (int)envl("PORT", 10000);
-    std::string db_dir = envs("DB_DIR", "");
-    long rps = envl("SCRAPE_RPS", 120);
-    int workers = (int)envl("WORKERS", 36);
+    std::string db_dir = envs("DB_DIR", "/tmp/db");
+    long rps = envl("SCRAPE_RPS", 100);
+    int workers = (int)envl("WORKERS", 96);
     long b2_sync_seconds = envl("B2_SYNC_SECONDS", 60);
     std::string b2_bucket =
         normalize_b2_bucket(envs("B2_BUCKET", "scratch-indexer"));
@@ -1230,7 +1229,7 @@ static bool geonix_refresh() {
 struct Post {
     long long id = 0, topic_id = 0;
     int category_id = 0, position = 0;
-    std::string author, body_text, body_bbcode, created_at;
+    std::string author, body_text, body_bbcode, body_html, created_at;
     std::string topic_title, topic_author;
 };
 struct CatDb {
@@ -1269,8 +1268,6 @@ static CatDb* open_cat(int cat) {
     exec_sql(c->db,
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
         "PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;"
-        "PRAGMA wal_autocheckpoint=1000;"
-        "PRAGMA journal_size_limit=16777216;"
         "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
         "CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY,"
         " category_id INTEGER, title TEXT DEFAULT '', author TEXT DEFAULT '',"
@@ -1323,8 +1320,8 @@ static long long insert_posts(int cat, const std::vector<Post>& posts) {
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(c->db,
         "INSERT OR IGNORE INTO posts(id,topic_id,category_id,author,"
-        "body_text,body_bbcode,created_at,position,url,"
-        "topic_title,topic_author,scraped_at) VALUES(?,?,?,?,?,?,?,?,"
+        "body_text,body_bbcode,body_html,created_at,position,url,"
+        "topic_title,topic_author,scraped_at) VALUES(?,?,?,?,?,?,?,?,?,"
         "'https://scratch.mit.edu/discuss/post/'||?||'/',?,?,datetime('now'))",
         -1, &st, nullptr);
     long long added = 0;
@@ -1335,11 +1332,12 @@ static long long insert_posts(int cat, const std::vector<Post>& posts) {
         sqlite3_bind_text(st, 4, p.author.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 5, p.body_text.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 6, p.body_bbcode.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 7, p.created_at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(st, 8, p.position);
-        sqlite3_bind_int64(st, 9, p.id);
-        sqlite3_bind_text(st, 10, p.topic_title.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 11, p.topic_author.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 7, p.body_html.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 8, p.created_at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 9, p.position);
+        sqlite3_bind_int64(st, 10, p.id);
+        sqlite3_bind_text(st, 11, p.topic_title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 12, p.topic_author.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(st);
         added += sqlite3_changes(c->db);
         sqlite3_reset(st);
@@ -1573,10 +1571,6 @@ static bool b2_ready() {
     return !CFG.b2_key.empty() && !CFG.b2_secret.empty() &&
            !CFG.b2_bucket.empty();
 }
-// A permanent B2 4xx (notably "storage cap exceeded") disables further
-// writes for this process instead of logging/retrying every category.
-static std::atomic<bool> g_b2_sync_disabled{false};
-static std::atomic<long long> g_b2_previous_total{0};
 // Last B2 outcome, surfaced on /health so a silent sync failure is visible
 // without digging through Render logs.
 static std::mutex g_b2_mu;
@@ -1797,17 +1791,11 @@ static Response b2_request(const std::string& method,
 }
 static bool b2_put_file(const std::string& key, const std::string& path) {
     Response r = b2_request("PUT", key, nullptr, nullptr, &path);
-    if (r.status != 200) {
-        LOG("b2 put %s failed -> %ld curl(%ld): %s %.160s", key.c_str(),
-            r.status, r.curl_code, r.error.c_str(), r.body.c_str());
-        if (r.status >= 400 && r.status < 500 && r.status != 429) {
-            if (!g_b2_sync_disabled.exchange(true))
-                LOG("b2: permanent upload error; disabling further B2 sync "
-                    "for this run (fix bucket/key/cap before next restart)");
-        }
-    }
+    if (r.status != 200)
+        LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+            r.curl_code, r.error.c_str());
     malloc_trim(0);
-    return r.status >= 200 && r.status < 300;
+    return r.status == 200;
 }
 static bool b2_get_file(const std::string& key, const std::string& path) {
     const std::string tmp = path + ".download";
@@ -1833,38 +1821,101 @@ static bool b2_get_file(const std::string& key, const std::string& path) {
     malloc_trim(0);
     return true;
 }
-static std::atomic<long long> g_topic_cursor{0};
-static std::atomic<long long> g_next_topic{1};
-static std::mutex g_topic_progress_mu;
-static std::unordered_map<long long, long long> g_completed_topic_posts;
-
-// Metadata-only checkpoint sync. No SQLite snapshots or database objects are
-// ever uploaded to or downloaded from B2.
-static void b2_sync_all(const std::vector<int>&) {
-    if (!b2_ready() || g_b2_sync_disabled.load()) return;
-    long long cursor = 0, total = 0;
-    {
-        std::lock_guard<std::mutex> progress_lock(g_topic_progress_mu);
-        cursor = g_topic_cursor.load();
-        total = STATS.total.load();
+// Snapshot each dirty category DB (sqlite backup API) and push to B2,
+// plus counter.txt + manifest.json. Called periodically + on shutdown.
+static void b2_sync_all(const std::vector<int>& cats) {
+    if (!b2_ready()) return;
+    // No phase change: sync runs every 60s and took most of the
+    // minute, masking "backfilling" in /health. b2_last_ok_ago_s
+    // already shows sync state.
+    std::string manifest = "{\"total\":" +
+                           std::to_string(STATS.total.load()) +
+                           ",\"categories\":[";
+    bool first = true;
+    bool snapshots_ok = true;
+    for (int cat : cats) {
+        CatDb* c = open_cat(cat);
+        if (!c) continue;
+        long long count;
+        bool dirty;
+        {
+            std::lock_guard<std::mutex> lk(c->mu);
+            count = c->count; dirty = c->dirty;
+        }
+        if (!first) manifest += ",";
+        first = false;
+        manifest += "{\"id\":" + std::to_string(cat) +
+                    ",\"posts\":" + std::to_string(count) + "}";
+        if (!dirty) continue;
+        std::string tmp = db_path(cat) + ".upload";
+        {
+            // No c->mu during backup: sqlite backup API is safe against
+            // concurrent writers; holding it stalled inserts every sync.
+            sqlite3* dest = nullptr;
+            std::error_code ec; fs::remove(tmp, ec);
+            const bool opened =
+                sqlite3_open(tmp.c_str(), &dest) == SQLITE_OK;
+            bool backup_ok = false;
+            if (opened && dest) {
+                sqlite3_backup* bk =
+                    sqlite3_backup_init(dest, "main", c->db, "main");
+                if (bk) {
+                    int step_rc = SQLITE_OK;
+                    const auto deadline = Clock::now() +
+                                          std::chrono::seconds(10);
+                    while (step_rc == SQLITE_OK ||
+                           ((step_rc == SQLITE_BUSY ||
+                             step_rc == SQLITE_LOCKED) &&
+                            Clock::now() < deadline)) {
+                        step_rc = sqlite3_backup_step(bk, 256);
+                        if (step_rc == SQLITE_BUSY ||
+                            step_rc == SQLITE_LOCKED)
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(10));
+                    }
+                    const int finish_rc = sqlite3_backup_finish(bk);
+                    backup_ok = step_rc == SQLITE_DONE &&
+                                finish_rc == SQLITE_OK;
+                }
+            }
+            if (dest) sqlite3_close(dest);
+            if (!backup_ok) {
+                snapshots_ok = false;
+                LOG("b2: SQLite snapshot %d.db incomplete; leaving it dirty",
+                    cat);
+            }
+        }
+        if (!snapshots_ok) {
+            std::error_code ec; fs::remove(tmp, ec);
+            continue;
+        }
+        if (b2_put_file(std::to_string(cat) + ".db", tmp)) {
+            std::lock_guard<std::mutex> lk(c->mu);
+            c->dirty = false;
+            LOG("b2: pushed %d.db (%lld posts)", cat, count);
+        }
+        std::error_code ec; fs::remove(tmp, ec);
     }
-    std::string manifest = "{\"version\":2,\"last_topic_id\":" +
-        std::to_string(cursor) + ",\"total\":" + std::to_string(total) + "}\n";
-    Response m = b2_request("PUT", "manifest.json", &manifest);
-    if (m.status < 200 || m.status >= 300) {
-        LOG("b2: metadata manifest push failed (%ld); checkpoint not advanced", m.status);
+    if (!snapshots_ok) {
+        LOG("b2: manifest not updated because one or more snapshots failed");
         return;
     }
-    // counter.txt is the single startup read: line 1 = total, line 2 = cursor.
-    std::string counter = std::to_string(total) + "\n" +
-                          std::to_string(cursor) + "\n";
-    Response c = b2_request("PUT", "counter.txt", &counter);
-    if (c.status >= 200 && c.status < 300)
-        LOG("b2: metadata checkpoint pushed cursor=%lld total=%lld", cursor, total);
+    manifest += "]}";
+    Response rm = b2_request("PUT", "manifest.json", &manifest);
+    std::string counter = std::to_string(STATS.total.load()) + "\n";
+    Response rc = b2_request("PUT", "counter.txt", &counter);
+    if (rm.status == 200 && rc.status == 200)
+        LOG("b2: sync complete, manifest+counter pushed (total %lld)",
+            STATS.total.load());
     else
-        LOG("b2: counter push failed (%ld)", c.status);
+        LOG("b2: sync incomplete, manifest -> %ld (%s), counter -> %ld (%s)",
+            rm.status, rm.error.c_str(), rc.status, rc.error.c_str());
+    (void)0;
 }
 
+// ------------------------------------------------------------------ parser
+static const char* BASE = "https://scratch.mit.edu";
+// All integers following `marker` in html (e.g. /discuss/topic/123/).
 static std::vector<long long> ids_after(const std::string& html,
                                         const char* marker) {
     std::vector<long long> out;
@@ -2077,7 +2128,8 @@ static std::vector<Post> parse_posts(const std::string& html, long long topic,
         if (sig != std::string::npos) body_html = body_html.substr(0, sig);
         size_t gt = body_html.find('>');
         if (gt != std::string::npos) body_html = body_html.substr(gt + 1);
-        auto formats = strip_tags_pair(body_html);
+        p.body_html = std::move(body_html);
+        auto formats = strip_tags_pair(p.body_html);
         p.body_text = std::move(formats.first);
         p.body_bbcode = std::move(formats.second);
         posts.push_back(std::move(p));
@@ -2296,7 +2348,6 @@ static std::string health_json() {
         "\"phase\":\"%s\",\"scraper_running\":%s,\"proxies\":%zu,"
         "\"b2\":%s,\"bucket\":\"%s\",\"b2_endpoint\":\"%s\","
         "\"b2_last_ok_ago_s\":%lld,\"b2_last_error\":\"%s\","
-        "\"b2_previous_total\":%lld,"
         "\"rps_cap\":%ld,\"uptime_s\":%lld,"
         "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
         "\"proxies_good\":%lld,\"proxies_fast\":%lld,"
@@ -2312,7 +2363,7 @@ static std::string health_json() {
         STATS.running.load() ? "true" : "false", PROXIES.size(),
         b2_ready() ? "true" : "false", CFG.b2_bucket.c_str(),
         CFG.b2_endpoint.c_str(), b2_ok_ago, b2_err.c_str(),
-        g_b2_previous_total.load(), CFG.rps, up,
+        CFG.rps, up,
         STATS.err_blocked.load(), STATS.err_timeout.load(),
         STATS.err_other.load(), PROXIES.good_count(),
         PROXIES.fast_count(), STATS.pending_topics.load(),
@@ -2385,148 +2436,224 @@ static void server_loop() {
     }
 }
 
-// ------------------------------------------------------------------ sequential topic-ID crawler
-// B2 stores only the high-water topic ID and total. No local DB is created.
-static long long json_integer(const std::string& json, const char* key,
-                              long long fallback = -1) {
-    const std::string marker = std::string("\"") + key + "\":";
-    size_t p = json.find(marker);
-    if (p == std::string::npos) return fallback;
-    p += marker.size();
-    while (p < json.size() && std::isspace((unsigned char)json[p])) ++p;
-    if (p >= json.size() || !std::isdigit((unsigned char)json[p])) return fallback;
-    long long value = 0;
-    while (p < json.size() && std::isdigit((unsigned char)json[p])) {
-        if (value > LLONG_MAX / 10) return fallback;
-        value = value * 10 + (json[p++] - '0');
-    }
-    return value;
+// ------------------------------------------------------------------ producer
+static std::vector<int> g_categories;
+static std::mutex g_categories_mu;
+static std::vector<int> categories_snapshot() {
+    std::lock_guard<std::mutex> lk(g_categories_mu);
+    return g_categories;
 }
-
+// Pull manifest + category DBs from B2 so a fresh Render instance resumes.
+static std::atomic<bool> g_b2_sync_disabled{false};
 static int b2_pull() {
     if (!b2_ready()) {
-        LOG("b2: credentials not set; starting topic scan at ID 1");
-        g_topic_cursor.store(0);
-        g_next_topic.store(1);
-        STATS.total.store(0);
+        LOG("b2: B2_KEY_ID/B2_APPLICATION_KEY not set, local-only mode");
         return 0;
     }
-    // One small Class-B GET only. manifest.json is written for inspection,
-    // but counter.txt carries both values needed for restart recovery.
-    Response c = b2_request("GET", "counter.txt");
-    long long cursor = -1, total = -1;
-    if (c.status == 200) {
-        const std::string data = trim(c.body);
-        const size_t nl = data.find('\n');
-        if (nl != std::string::npos) {
-            total = std::max(0LL, std::strtoll(data.substr(0, nl).c_str(), nullptr, 10));
-            cursor = std::max(0LL, std::strtoll(data.substr(nl + 1).c_str(), nullptr, 10));
+    fs::create_directories(CFG.db_dir);
+    Response m = b2_request("GET", "manifest.json");
+    if (m.status != 200) {
+        // Backblaze can reject downloads after the bucket's Class B cap is
+        // reached while still allowing PUTs. Skip restore for this run but
+        // keep periodic uploads enabled so newly scraped data can persist.
+        if (m.status == 403 &&
+            (m.body.find("Class B") != std::string::npos ||
+             m.body.find("download bandwidth") != std::string::npos)) {
+            LOG("b2: restore skipped because Class B download cap is exceeded; "
+                "continuing with local DB and keeping uploads enabled");
+            return 0;
         }
-    } else if (c.status != 404 && c.status != 403) {
-        LOG("b2: counter GET %ld curl(%ld): %s", c.status,
-            c.curl_code, c.error.c_str());
-        return -1;
+        LOG("b2: manifest GET %ld curl(%ld): %s", m.status,
+            m.curl_code, m.error.c_str());
+        return m.status == 404 ? 0 : -1;  // 404 = fresh bucket
     }
-    if (cursor < 0 || total < 0) {
-        LOG("b2: no v2 topic checkpoint (counter HTTP %ld); "
-            "legacy one-line counter cannot identify a topic cursor; "
-            "starting clean at topic 1; old DB objects ignored", c.status);
-        cursor = 0;
-        total = 0;
+    std::vector<int> cats;
+    for (long long id : ids_after(m.body, "\"id\":")) cats.push_back(int(id));
+    LOG("b2: manifest has %zu categories", cats.size());
+    for (int cat : cats) {
+        if (b2_get_file(std::to_string(cat) + ".db", db_path(cat)))
+            LOG("b2: pulled %d.db", cat);
     }
-    g_topic_cursor.store(cursor);
-    g_next_topic.store(cursor + 1);
-    STATS.total.store(total);
-    g_b2_previous_total.store(total);
-    LOG("b2: restored metadata only: last_topic_id=%lld total=%lld; "
-        "one small file read, no DB files requested", cursor, total);
-    return 0;
+    std::lock_guard<std::mutex> lk(g_categories_mu);
+    g_categories = cats;
+    return 1;
 }
-
-// Fetch every page of one topic. 404 is a deleted/nonexistent ID and counts
-// as completed; transient errors and unrecognised HTML are retried.
-static bool scan_one_topic(long long topic, long long& post_count) {
-    const std::string base = std::string(BASE) + "/discuss/topic/" +
-                             std::to_string(topic) + "/";
-    Response first = fetch(base);
-    if (first.status == 404) { post_count = 0; return true; }
-    if (first.status != 200) return false;
-    const std::string title = parse_title(first.body);
-    std::vector<Post> posts = parse_posts(first.body, topic, 0, 1, title);
-    if (posts.empty()) {
-        LOG("topic %lld returned HTTP 200 with no parsed posts (body=%zu); retrying",
-            topic, first.body.size());
-        return false;
+// Enumerate one category. Backfill mode resumes from the persisted
+// page checkpoint; topics are inserted into the persistent queue
+// BEFORE the checkpoint advances, so a restart loses nothing.
+// Returns true only when enumeration is complete. A fetch failure
+// returns false and the caller retries the same category later --
+// the old code broke out, flipped to reindex after one failed cycle,
+// and never backfilled again (queue 0, pps 0, phase reindex).
+static bool producer_cat(int cat, bool backfill) {
+    int start_page = 1;
+    if (backfill) {
+        std::string cp = meta_get(cat, "category_page");
+        if (cp == "done") return true;
+        if (!cp.empty()) start_page = std::max(1, std::atoi(cp.c_str()));
     }
-    long long found = (long long)posts.size();
-    const int pages = std::max(1, max_page(first.body));
-    for (int page = 2; page <= pages; ++page) {
-        STATS.page.store(page);
-        Response r = fetch(base + "?page=" + std::to_string(page));
-        if (r.status != 200) return false;
-        auto page_posts = parse_posts(r.body, topic, 0, page, title);
-        if (page_posts.empty()) return false;
-        found += (long long)page_posts.size();
-    }
-    post_count = found;
-    return true;
-}
-
-// Advance only through contiguous completed IDs. Counts and cursor therefore
-// describe the same completed prefix if the service restarts mid-scan.
-static void complete_topic_id(long long topic, long long posts) {
-    std::lock_guard<std::mutex> lk(g_topic_progress_mu);
-    g_completed_topic_posts.emplace(topic, posts);
-    long long cursor = g_topic_cursor.load();
-    for (;;) {
-        auto it = g_completed_topic_posts.find(cursor + 1);
-        if (it == g_completed_topic_posts.end()) break;
-        const long long added = it->second;
-        g_completed_topic_posts.erase(it);
-        ++cursor;
-        if (added > 0)
-            STATS.total.fetch_add(added);
-        STATS.topics_done.fetch_add(1);
-    }
-    g_topic_cursor.store(cursor);
-}
-
-static void topic_worker_loop() {
-    for (;;) {
-        long long topic = 0;
-        for (;;) {
-            const long long next = g_next_topic.load();
-            const long long cursor = g_topic_cursor.load();
-            if (next - cursor > 512) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                continue;
+    int last_page = backfill ? INT_MAX : 5;
+    for (int page = start_page; page <= last_page; ++page) {
+        while (QUEUE.size() > 600)
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        STATS.category = cat;
+        STATS.page = page;
+        std::string url = std::string(BASE) + "/discuss/" +
+                          std::to_string(cat) + "/?page=" +
+                          std::to_string(page);
+        Response r;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            r = fetch(url);
+            if (r.status == 200) break;
+            std::this_thread::sleep_for(
+                std::chrono::seconds(3 * (attempt + 1)));
+        }
+        if (r.status != 200) {
+            if (backfill)
+                meta_set(cat, "category_page", std::to_string(page));
+            LOG("category %d page %d fetch failed (%ld), will retry "
+                "backfill later", cat, page, r.status);
+            return false;
+        }
+            std::vector<long long> topics = ids_after(r.body, "/discuss/topic/");
+        if (topics.empty()) {
+            if (page == 1) {
+                const long long now_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now().time_since_epoch()).count();
+                long long previous = g_last_parse_error_log_ms.load();
+                if ((previous == 0 || now_ms - previous >= 15000) &&
+                    g_last_parse_error_log_ms.compare_exchange_strong(
+                        previous, now_ms)) {
+                    LOG("category %d page 1 returned HTTP 200 but no topic IDs "
+                        "(body=%zu bytes); challenge/HTML layout suspected",
+                        cat, r.body.size());
+                }
+                return false;
             }
-            topic = g_next_topic.fetch_add(1);
-            break;
+            if (backfill) meta_set(cat, "category_page", "done");
+            return true;
         }
-        STATS.category.store((int)(topic % INT_MAX));
-        long long posts = 0;
-        while (!scan_one_topic(topic, posts)) {
-            STATS.errors.fetch_add(1);
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+        insert_topics_pending(cat, topics);
+        for (long long t : topics) {
+            if (backfill && topic_is_done(cat, t)) continue;
+            enqueue_job(cat, t, !backfill);  // reindex forces re-scrape
         }
-        if (posts > 0) STATS.bump_posts(posts);
-        complete_topic_id(topic, posts);
+        if (backfill)
+            meta_set(cat, "category_page", std::to_string(page + 1));
+        if (page >= max_page(r.body)) {
+            if (backfill) meta_set(cat, "category_page", "done");
+            LOG("category %d enumerated, total %lld, queue %zu, "
+                "pending %lld", cat, STATS.total.load(), QUEUE.size(),
+                pending_count(cat));
+            return true;
+        }
     }
+    return true;  // reindex: first 5 pages done
+}
+
+// Phase is derived, never assumed: backfilling until every category
+// is enumerated AND its persistent topic queue is empty.
+static void refresh_phase(const std::vector<int>& cats) {
+    long long pending = 0;
+    bool all_done = true;
+    for (int cat : cats) {
+        pending += pending_count(cat);
+        if (meta_get(cat, "category_page") != "done") all_done = false;
+    }
+    (void)pending;
+    if (STATS.get_phase() != "b2-sync")
+        STATS.set_phase(all_done && pending == 0 ? "reindex"
+                                                 : "backfilling");
 }
 
 static void producer_loop() {
     STATS.running = true;
-    STATS.set_phase("topic-id-scan");
-    const int workers = std::max(1, std::min(CFG.workers, 40));
-    LOG("topic-ID crawler starting at %lld with %d workers; "
-        "fetching /discuss/topic/N/ and every ?page=N; no local DB",
-        g_next_topic.load(), workers);
-    std::vector<std::thread> threads;
-    threads.reserve(workers);
-    for (int i = 0; i < workers; ++i)
-        threads.emplace_back(topic_worker_loop);
-    for (auto& thread : threads) thread.join();
+    std::vector<int> cats = categories_snapshot();
+    while (cats.empty()) {
+        STATS.set_phase("categories");
+        Response r = fetch(std::string(BASE) + "/discuss/");
+        if (r.status == 200) {
+            for (long long id : ids_after(r.body, "/discuss/"))
+                if (id > 0 && id < 1000) cats.push_back(int(id));
+            std::sort(cats.begin(), cats.end());
+            cats.erase(std::unique(cats.begin(), cats.end()), cats.end());
+        }
+        if (cats.empty()) {
+            LOG("no categories yet (status %ld), retrying", r.status);
+            std::this_thread::sleep_for(std::chrono::seconds(20));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_categories_mu);
+        g_categories = cats;
+    }
+    long long total = 0;
+    for (int cat : cats) {
+        CatDb* c = open_cat(cat);
+        if (c) total += c->count;
+        // Legacy DBs (pre persistent queue) have category_page
+        // checkpoints/"done" for topics that only ever lived in the
+        // in-memory queue and were lost on restart. Reset enumeration
+        // once; topics already scraped are skipped via topics.done /
+        // post counts, so this re-queues exactly what was lost.
+        if (meta_get(cat, "queue_v2") != "1") {
+            meta_set(cat, "category_page", "1");
+            meta_set(cat, "queue_v2", "1");
+            LOG("category %d: legacy checkpoint reset, re-enumerating "
+                "into persistent queue", cat);
+        }
+    }
+    STATS.total = total;
+    {
+        long long pending = 0;
+        for (int cat : cats) pending += pending_count(cat);
+        STATS.pending_topics = pending;
+    }
+    LOG("resumed with %lld posts across %zu categories", total, cats.size());
+    STATS.set_phase("backfilling");
+    refresh_phase(cats);
+    // Four producers keep category pages flowing into the persistent queue.
+    // Their network waits mostly overlap with post workers.
+    const int P = 4;
+    std::vector<std::thread> th;
+    for (int i = 0; i < P; ++i) {
+        th.emplace_back([&, i] {
+            for (;;) {
+                bool backfill_left = false;
+                for (size_t k = i; k < cats.size(); k += P) {
+                    int cat = cats[k];
+                    // Requeue persisted pending topics (startup /
+                    // failed scrapes). Dedupe makes this safe to
+                    // repeat while workers are busy.
+                    for (long long t : pending_topics(cat, 2000))
+                        enqueue_job(cat, t);
+                    if (meta_get(cat, "category_page") != "done") {
+                        backfill_left = true;
+                        producer_cat(cat, true);
+                    } else if (pending_count(cat) > 0) {
+                        backfill_left = true;
+                    }
+                }
+                refresh_phase(cats);
+                if (backfill_left) {
+                    // Still backfilling: short pause, then retry
+                    // failed categories / requeue failed topics.
+                    // Never fall through to the reindex loop.
+                    std::this_thread::sleep_for(
+                        std::chrono::seconds(QUEUE.size() > 4000 ? 20 : 5));
+                    continue;
+                }
+                // Backfill complete for this stripe: reindex newest
+                // pages for new posts, then re-check.
+                for (size_t k = i; k < cats.size(); k += P)
+                    producer_cat(cats[k], false);
+                refresh_phase(cats);
+                std::this_thread::sleep_for(std::chrono::seconds(60));
+            }
+        });
+    }
+    for (auto& t : th) t.join();
 }
 
 static void telemetry_loop() {
@@ -2548,8 +2675,10 @@ static void telemetry_loop() {
 int main() {
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
     curl_global_init(CURL_GLOBAL_ALL);
-    LOG("scratch-forum-index C++ | topic-ID mode rps=%ld workers=%d b2=%s/%s",
-        CFG.rps, CFG.workers, CFG.b2_bucket.c_str(), CFG.b2_endpoint.c_str());
+    sqlite3_initialize();
+    LOG("scratch-forum-index C++ | rps=%ld workers=%d db=%s b2=%s/%s",
+        CFG.rps, CFG.workers, CFG.db_dir.c_str(), CFG.b2_bucket.c_str(),
+        CFG.b2_endpoint.c_str());
 #if defined(__AVX2__)
     LOG("simd: AVX2 %s", __builtin_cpu_supports("avx2") ? "on" : "off");
 #endif
@@ -2572,7 +2701,6 @@ int main() {
         PROXIES.add("corslol", "corslol");
     if (!CFG.geonix) LOG("free proxies off (PROXIES=1 to enable); WARP %s, direct fallback", CFG.warp ? "on" : "off");
 
-    // No /tmp database directory is created, mounted, or restored.
     std::thread(server_loop).detach();
     std::thread(telemetry_loop).detach();
     for (int i = 0;; ++i) {
@@ -2618,7 +2746,7 @@ int main() {
                 std::this_thread::sleep_for(
                     std::chrono::seconds(CFG.b2_sync_seconds));
                 if (!g_b2_sync_disabled.load())
-                    b2_sync_all({});
+                    b2_sync_all(categories_snapshot());
             }
         }).detach();
     }
@@ -2634,6 +2762,14 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
+    // A moderate persistent pool overlaps remote TTFB without overwhelming
+    // the single WARP tunnel or the 0.15-vCPU Render Free allocation.
+    int workers = std::max(1, std::min(CFG.workers, 32));
+    if (workers != CFG.workers)
+        LOG("workers capped %d -> %d for Render Free resource limits",
+            CFG.workers, workers);
+    for (int i = 0; i < workers; ++i)
+        std::thread(worker_loop).detach();
     producer_loop();
     return 0;
 }
