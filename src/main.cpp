@@ -1,8 +1,12 @@
 // Scratch Forum Index — single-binary C++ scraper + API server.
 // Render: serves /health, /api/posts-count, /api/posts-per-second while
-// scraping Scratch forums at up to SCRAPE_RPS (default 100) req/s into
-// one SQLite file per category, periodically pushed to Backblaze B2
-// (S3-compatible, SigV4). Scratch fetches go through an unauthenticated
+// scraping Scratch forums at up to SCRAPE_RPS (default 120) req/s into
+// one SQLite file per category, periodically pushed to Backblaze B2.
+// Startup downloads only the small manifest/counter metadata from B2;
+// category databases are deliberately NOT downloaded, avoiding large
+// restore traffic and the Render 2 GB temporary-volume limit. Each new
+// instance rebuilds its local index from the forum source.
+// Scratch fetches go through an unauthenticated
 // Cloudflare WARP WireGuard tunnel (wgcf registration + userspace
 // wireproxy SOCKS5 on localhost, no TUN/root needed) with direct as
 // fallback; recurring WARP timeouts/limits trigger disconnect + fresh
@@ -199,9 +203,9 @@ static std::string normalize_b2_bucket(std::string b) {
 struct Config {
     int port = (int)envl("PORT", 10000);
     std::string db_dir = envs("DB_DIR", "/tmp/db");
-    long rps = envl("SCRAPE_RPS", 100);
-    int workers = (int)envl("WORKERS", 96);
-    long b2_sync_seconds = envl("B2_SYNC_SECONDS", 60);
+    long rps = envl("SCRAPE_RPS", 120);
+    int workers = (int)envl("WORKERS", 36);
+    long b2_sync_seconds = envl("B2_SYNC_SECONDS", 300);
     std::string b2_bucket =
         normalize_b2_bucket(envs("B2_BUCKET", "scratch-indexer"));
     std::string b2_endpoint = normalize_b2_endpoint(
@@ -1229,7 +1233,7 @@ static bool geonix_refresh() {
 struct Post {
     long long id = 0, topic_id = 0;
     int category_id = 0, position = 0;
-    std::string author, body_text, body_bbcode, body_html, created_at;
+    std::string author, body_text, body_bbcode, created_at;
     std::string topic_title, topic_author;
 };
 struct CatDb {
@@ -1268,6 +1272,8 @@ static CatDb* open_cat(int cat) {
     exec_sql(c->db,
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
         "PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;"
+        "PRAGMA wal_autocheckpoint=1000;"
+        "PRAGMA journal_size_limit=16777216;"
         "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
         "CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY,"
         " category_id INTEGER, title TEXT DEFAULT '', author TEXT DEFAULT '',"
@@ -1320,8 +1326,8 @@ static long long insert_posts(int cat, const std::vector<Post>& posts) {
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(c->db,
         "INSERT OR IGNORE INTO posts(id,topic_id,category_id,author,"
-        "body_text,body_bbcode,body_html,created_at,position,url,"
-        "topic_title,topic_author,scraped_at) VALUES(?,?,?,?,?,?,?,?,?,"
+        "body_text,body_bbcode,created_at,position,url,"
+        "topic_title,topic_author,scraped_at) VALUES(?,?,?,?,?,?,?,?,"
         "'https://scratch.mit.edu/discuss/post/'||?||'/',?,?,datetime('now'))",
         -1, &st, nullptr);
     long long added = 0;
@@ -1332,12 +1338,11 @@ static long long insert_posts(int cat, const std::vector<Post>& posts) {
         sqlite3_bind_text(st, 4, p.author.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 5, p.body_text.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 6, p.body_bbcode.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 7, p.body_html.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 8, p.created_at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(st, 9, p.position);
-        sqlite3_bind_int64(st, 10, p.id);
-        sqlite3_bind_text(st, 11, p.topic_title.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 12, p.topic_author.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 7, p.created_at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 8, p.position);
+        sqlite3_bind_int64(st, 9, p.id);
+        sqlite3_bind_text(st, 10, p.topic_title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 11, p.topic_author.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(st);
         added += sqlite3_changes(c->db);
         sqlite3_reset(st);
@@ -1571,6 +1576,10 @@ static bool b2_ready() {
     return !CFG.b2_key.empty() && !CFG.b2_secret.empty() &&
            !CFG.b2_bucket.empty();
 }
+// A permanent B2 4xx (notably "storage cap exceeded") disables further
+// writes for this process instead of logging/retrying every category.
+static std::atomic<bool> g_b2_sync_disabled{false};
+static std::atomic<long long> g_b2_previous_total{0};
 // Last B2 outcome, surfaced on /health so a silent sync failure is visible
 // without digging through Render logs.
 static std::mutex g_b2_mu;
@@ -1791,11 +1800,17 @@ static Response b2_request(const std::string& method,
 }
 static bool b2_put_file(const std::string& key, const std::string& path) {
     Response r = b2_request("PUT", key, nullptr, nullptr, &path);
-    if (r.status != 200)
-        LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
-            r.curl_code, r.error.c_str());
+    if (r.status != 200) {
+        LOG("b2 put %s failed -> %ld curl(%ld): %s %.160s", key.c_str(),
+            r.status, r.curl_code, r.error.c_str(), r.body.c_str());
+        if (r.status >= 400 && r.status < 500 && r.status != 429) {
+            if (!g_b2_sync_disabled.exchange(true))
+                LOG("b2: permanent upload error; disabling further B2 sync "
+                    "for this run (fix bucket/key/cap before next restart)");
+        }
+    }
     malloc_trim(0);
-    return r.status == 200;
+    return r.status >= 200 && r.status < 300;
 }
 static bool b2_get_file(const std::string& key, const std::string& path) {
     const std::string tmp = path + ".download";
@@ -1847,6 +1862,33 @@ static void b2_sync_all(const std::vector<int>& cats) {
         manifest += "{\"id\":" + std::to_string(cat) +
                     ",\"posts\":" + std::to_string(count) + "}";
         if (!dirty) continue;
+        // First fold the WAL into the main database and truncate it.
+        // This limits temporary-volume growth without holding the lock
+        // during the actual snapshot/upload.
+        {
+            std::lock_guard<std::mutex> lk(c->mu);
+            int log_frames = 0, checkpointed = 0;
+            int ck = sqlite3_wal_checkpoint_v2(c->db, "main",
+                SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &checkpointed);
+            if (ck != SQLITE_OK && ck != SQLITE_BUSY)
+                LOG("sqlite: WAL checkpoint %d.db returned %d", cat, ck);
+        }
+        // A SQLite backup temporarily duplicates the category database.
+        // Leave headroom rather than risk Render evicting the whole service.
+        std::error_code space_ec;
+        const auto space = fs::space(CFG.db_dir, space_ec);
+        std::error_code size_ec;
+        const auto source_bytes = fs::file_size(db_path(cat), size_ec);
+        constexpr std::uintmax_t kSnapshotHeadroom = 256ULL * 1024 * 1024;
+        if (!space_ec && !size_ec &&
+            space.available < source_bytes + kSnapshotHeadroom) {
+            snapshots_ok = false;
+            LOG("b2: skipping %d.db snapshot: only %llu bytes free, "
+                "snapshot needs about %llu plus 256 MiB safety headroom",
+                cat, (unsigned long long)space.available,
+                (unsigned long long)source_bytes);
+            continue;
+        }
         std::string tmp = db_path(cat) + ".upload";
         {
             // No c->mu during backup: sqlite backup API is safe against
@@ -1895,6 +1937,11 @@ static void b2_sync_all(const std::vector<int>& cats) {
             LOG("b2: pushed %d.db (%lld posts)", cat, count);
         }
         std::error_code ec; fs::remove(tmp, ec);
+        if (g_b2_sync_disabled.load()) break;
+    }
+    if (g_b2_sync_disabled.load()) {
+        LOG("b2: sync stopped because B2 rejected an upload; local scraping continues");
+        return;
     }
     if (!snapshots_ok) {
         LOG("b2: manifest not updated because one or more snapshots failed");
@@ -2128,8 +2175,7 @@ static std::vector<Post> parse_posts(const std::string& html, long long topic,
         if (sig != std::string::npos) body_html = body_html.substr(0, sig);
         size_t gt = body_html.find('>');
         if (gt != std::string::npos) body_html = body_html.substr(gt + 1);
-        p.body_html = std::move(body_html);
-        auto formats = strip_tags_pair(p.body_html);
+        auto formats = strip_tags_pair(body_html);
         p.body_text = std::move(formats.first);
         p.body_bbcode = std::move(formats.second);
         posts.push_back(std::move(p));
@@ -2348,6 +2394,7 @@ static std::string health_json() {
         "\"phase\":\"%s\",\"scraper_running\":%s,\"proxies\":%zu,"
         "\"b2\":%s,\"bucket\":\"%s\",\"b2_endpoint\":\"%s\","
         "\"b2_last_ok_ago_s\":%lld,\"b2_last_error\":\"%s\","
+        "\"b2_previous_total\":%lld,"
         "\"rps_cap\":%ld,\"uptime_s\":%lld,"
         "\"err_blocked\":%lld,\"err_timeout\":%lld,\"err_other\":%lld,"
         "\"proxies_good\":%lld,\"proxies_fast\":%lld,"
@@ -2363,7 +2410,7 @@ static std::string health_json() {
         STATS.running.load() ? "true" : "false", PROXIES.size(),
         b2_ready() ? "true" : "false", CFG.b2_bucket.c_str(),
         CFG.b2_endpoint.c_str(), b2_ok_ago, b2_err.c_str(),
-        CFG.rps, up,
+        g_b2_previous_total.load(), CFG.rps, up,
         STATS.err_blocked.load(), STATS.err_timeout.load(),
         STATS.err_other.load(), PROXIES.good_count(),
         PROXIES.fast_count(), STATS.pending_topics.load(),
@@ -2443,8 +2490,10 @@ static std::vector<int> categories_snapshot() {
     std::lock_guard<std::mutex> lk(g_categories_mu);
     return g_categories;
 }
-// Pull manifest + category DBs from B2 so a fresh Render instance resumes.
-static std::atomic<bool> g_b2_sync_disabled{false};
+// Startup is intentionally metadata-only: the category DB objects can be
+// hundreds of MB each and restoring them consumes the B2 download allowance
+// and Render's 2 GB ephemeral volume. The scraper rebuilds local SQLite state
+// from Scratch, using manifest.json only to seed the category list.
 static int b2_pull() {
     if (!b2_ready()) {
         LOG("b2: B2_KEY_ID/B2_APPLICATION_KEY not set, local-only mode");
@@ -2452,31 +2501,44 @@ static int b2_pull() {
     }
     fs::create_directories(CFG.db_dir);
     Response m = b2_request("GET", "manifest.json");
-    if (m.status != 200) {
-        // Backblaze can reject downloads after the bucket's Class B cap is
-        // reached while still allowing PUTs. Skip restore for this run but
-        // keep periodic uploads enabled so newly scraped data can persist.
-        if (m.status == 403 &&
-            (m.body.find("Class B") != std::string::npos ||
-             m.body.find("download bandwidth") != std::string::npos)) {
-            LOG("b2: restore skipped because Class B download cap is exceeded; "
-                "continuing with local DB and keeping uploads enabled");
-            return 0;
-        }
+    std::vector<int> cats;
+    if (m.status == 200) {
+        for (long long id : ids_after(m.body, "\"id\":"))
+            if (id > 0 && id < 1000) cats.push_back(int(id));
+        LOG("b2: metadata manifest has %zu categories", cats.size());
+    } else if (m.status == 403) {
+        LOG("b2: metadata GET denied (likely download cap); skipping B2 "
+            "metadata and discovering categories from Scratch");
+    } else if (m.status == 404) {
+        LOG("b2: no manifest yet; discovering categories from Scratch");
+    } else {
         LOG("b2: manifest GET %ld curl(%ld): %s", m.status,
             m.curl_code, m.error.c_str());
-        return m.status == 404 ? 0 : -1;  // 404 = fresh bucket
+        return -1;
     }
-    std::vector<int> cats;
-    for (long long id : ids_after(m.body, "\"id\":")) cats.push_back(int(id));
-    LOG("b2: manifest has %zu categories", cats.size());
-    for (int cat : cats) {
-        if (b2_get_file(std::to_string(cat) + ".db", db_path(cat)))
-            LOG("b2: pulled %d.db", cat);
+
+    // counter.txt is tiny; retain its value for observability only. It is
+    // NOT used as the local post count because none of those DB rows were
+    // downloaded into this instance.
+    Response counter = b2_request("GET", "counter.txt");
+    if (counter.status == 200) {
+        const long long previous = std::max(0LL,
+            std::strtoll(trim(counter.body).c_str(), nullptr, 10));
+        g_b2_previous_total.store(previous);
+        LOG("b2: previous snapshot counter=%lld; local DB rebuild starts at 0",
+            previous);
+    } else {
+        LOG("b2: counter metadata unavailable (HTTP %ld); continuing",
+            counter.status);
     }
-    std::lock_guard<std::mutex> lk(g_categories_mu);
-    g_categories = cats;
-    return 1;
+
+    {
+        std::lock_guard<std::mutex> lk(g_categories_mu);
+        g_categories = cats;
+    }
+    LOG("b2: metadata-only startup; skipped all %zu category DB downloads",
+        cats.size());
+    return 0;
 }
 // Enumerate one category. Backfill mode resumes from the persisted
 // page checkpoint; topics are inserted into the persistent queue
@@ -2701,6 +2763,19 @@ int main() {
         PROXIES.add("corslol", "corslol");
     if (!CFG.geonix) LOG("free proxies off (PROXIES=1 to enable); WARP %s, direct fallback", CFG.warp ? "on" : "off");
 
+    fs::create_directories(CFG.db_dir);
+    // A prior interrupted upload/download is never a source of truth.
+    // Remove only temporary transfer files; keep any local SQLite DBs.
+    for (const auto& entry : fs::directory_iterator(CFG.db_dir)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.size() >= 7 &&
+            (name.compare(name.size() - 7, 7, ".upload") == 0 ||
+             name.compare(name.size() - 9, 9, ".download") == 0)) {
+            std::error_code ec;
+            fs::remove(entry.path(), ec);
+        }
+    }
     std::thread(server_loop).detach();
     std::thread(telemetry_loop).detach();
     for (int i = 0;; ++i) {
@@ -2764,7 +2839,7 @@ int main() {
     }
     // A moderate persistent pool overlaps remote TTFB without overwhelming
     // the single WARP tunnel or the 0.15-vCPU Render Free allocation.
-    int workers = std::max(1, std::min(CFG.workers, 32));
+    int workers = std::max(1, std::min(CFG.workers, 40));
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render Free resource limits",
             CFG.workers, workers);
