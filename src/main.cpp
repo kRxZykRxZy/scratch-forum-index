@@ -23,6 +23,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <malloc.h>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -126,17 +127,35 @@ static std::string trim(const std::string& s) {
 }
 static std::string html_unescape(std::string s) {
     if (s.find('&') == std::string::npos) return s;
+    static const std::pair<const char*, const char*> nested[] = {
+        {"&amp;lt;", "<"}, {"&amp;gt;", ">"}, {"&amp;quot;", "\""},
+        {"&amp;#39;", "'"}, {"&amp;apos;", "'"}, {"&amp;nbsp;", " "}};
     static const std::pair<const char*, const char*> ents[] = {
         {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""},
         {"&#39;", "'"}, {"&apos;", "'"}, {"&nbsp;", " "}};
-    for (auto& e : ents) {
-        size_t p = 0;
-        while ((p = s.find(e.first, p)) != std::string::npos) {
-            s.replace(p, std::strlen(e.first), e.second);
-            p += std::strlen(e.second);
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] != '&') { out += s[i++]; continue; }
+        bool found = false;
+        // The old decoder processes &amp; first and then decodes the
+        // resulting entity. Preserve that behaviour for nested entities.
+        for (const auto& e : nested) {
+            size_t n = std::strlen(e.first);
+            if (s.compare(i, n, e.first) == 0) {
+                out += e.second; i += n; found = true; break;
+            }
         }
+        if (found) continue;
+        for (const auto& e : ents) {
+            size_t n = std::strlen(e.first);
+            if (s.compare(i, n, e.first) == 0) {
+                out += e.second; i += n; found = true; break;
+            }
+        }
+        if (!found) out += s[i++];
     }
-    return s;
+    return out;
 }
 static std::string url_encode(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
@@ -1675,28 +1694,40 @@ static bool read_file(const std::string& path, std::string& out) {
     return true;
 }
 static bool b2_put_file(const std::string& key, const std::string& path) {
-    std::string data;
-    if (!read_file(path, data)) {
-        LOG("b2 put %s: cannot read %s", key.c_str(), path.c_str());
-        return false;
+    bool ok = false;
+    {
+        std::string data;
+        if (!read_file(path, data)) {
+            LOG("b2 put %s: cannot read %s", key.c_str(), path.c_str());
+            return false;
+        }
+        Response r = b2_request("PUT", key, &data);
+        if (r.status != 200)
+            LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+                r.curl_code, r.error.c_str());
+        ok = r.status == 200;
     }
-    Response r = b2_request("PUT", key, &data);
-    if (r.status != 200)
-        LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
-            r.curl_code, r.error.c_str());
-    return r.status == 200;
+    // Large SQLite files are copied into strings for SigV4. Return freed
+    // arenas to the 512 MiB Render container after the transfer completes.
+    malloc_trim(0);
+    return ok;
 }
 static bool b2_get_file(const std::string& key, const std::string& path) {
-    Response r = b2_request("GET", key);
-    if (r.status != 200) {
-        LOG("b2 get %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
-            r.curl_code, r.error.c_str());
-        return false;
+    bool ok = false;
+    {
+        Response r = b2_request("GET", key);
+        if (r.status != 200) {
+            LOG("b2 get %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+                r.curl_code, r.error.c_str());
+            return false;
+        }
+        fs::create_directories(fs::path(path).parent_path());
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f << r.body;
+        ok = bool(f);
     }
-    fs::create_directories(fs::path(path).parent_path());
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << r.body;
-    return bool(f);
+    malloc_trim(0);
+    return ok;
 }
 // Snapshot each dirty category DB (sqlite backup API) and push to B2,
 // plus counter.txt + manifest.json. Called periodically + on shutdown.
@@ -1878,32 +1909,36 @@ strip_tags_pair(const std::string& html) {
         size_t n = closing ? 1 : 0, start = n;
         while (n < tag.size() &&
                std::isalnum(static_cast<unsigned char>(tag[n]))) ++n;
-        std::string name;
-        name.reserve(n - start);
-        for (size_t j = start; j < n; ++j)
-            name += char(std::tolower(static_cast<unsigned char>(tag[j])));
-        if (name == "br" || name == "p" || name == "div" || name == "li") {
+        auto is_name = [&](const char* expected) {
+            const size_t len = std::strlen(expected);
+            if (n - start != len) return false;
+            for (size_t j = 0; j < len; ++j)
+                if (std::tolower(static_cast<unsigned char>(tag[start + j])) !=
+                    expected[j]) return false;
+            return true;
+        };
+        if (is_name("br") || is_name("p") || is_name("div") || is_name("li")) {
             both("\n");
-        } else if (name == "strong" || name == "b") {
+        } else if (is_name("strong") || is_name("b")) {
             bbcode += closing ? "[/b]" : "[b]";
-        } else if (name == "em" || name == "i") {
+        } else if (is_name("em") || is_name("i")) {
             bbcode += closing ? "[/i]" : "[i]";
-        } else if (name == "u") {
+        } else if (is_name("u")) {
             bbcode += closing ? "[/u]" : "[u]";
-        } else if (name == "s") {
+        } else if (is_name("s")) {
             bbcode += closing ? "[/s]" : "[s]";
-        } else if (name == "code") {
+        } else if (is_name("code")) {
             bbcode += closing ? "[/code]" : "[code]";
-        } else if (name == "blockquote") {
+        } else if (is_name("blockquote")) {
             bbcode += closing ? "[/quote]\n" : "[quote]";
-        } else if (name == "a") {
+        } else if (is_name("a")) {
             if (closing) bbcode += "[/url]";
             else {
                 std::string href = attr(tag, "href");
                 if (!href.empty() && href[0] == '/') href = BASE + href;
                 bbcode += "[url=" + href + "]";
             }
-        } else if (name == "img" && !closing) {
+        } else if (is_name("img") && !closing) {
             std::string image = attr(tag, "src");
             if (image.rfind("//", 0) == 0) image = "https:" + image;
             else if (!image.empty() && image[0] == '/') image = BASE + image;
@@ -1919,7 +1954,7 @@ strip_tags_pair(const std::string& html) {
             else nl = 0;
             compact += ch;
         }
-        value = trim(html_unescape(compact));
+        value = trim(html_unescape(std::move(compact)));
     };
     clean(plain); clean(bbcode);
     return {std::move(plain), std::move(bbcode)};
