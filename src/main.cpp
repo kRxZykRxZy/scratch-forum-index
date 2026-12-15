@@ -561,6 +561,12 @@ static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
     s->append(ptr, size * nmemb);
     return size * nmemb;
 }
+static size_t write_file_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
+    auto* file = static_cast<std::ofstream*>(ud);
+    const size_t bytes = size * nmemb;
+    file->write(ptr, static_cast<std::streamsize>(bytes));
+    return *file ? bytes : 0;
+}
 struct Response {
     long status = 0;          // HTTP status, 0 = no response received
     std::string body;
@@ -1548,7 +1554,8 @@ static void b2_note(bool ok, const std::string& what, const Response& r) {
 static Response b2_request_once(const std::string& method,
                                 const std::string& key,
                                 const std::string* payload,
-                                bool virtual_host = false) {
+                                bool virtual_host = false,
+                                const std::string* download_path = nullptr) {
     // CFG.b2_endpoint is normalized to https://<host> at startup.
     std::string host = CFG.b2_endpoint;
     size_t scheme = host.find("://");
@@ -1611,10 +1618,25 @@ static Response b2_request_once(const std::string& method,
     }
     char errbuf[CURL_ERROR_SIZE] = {};
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+    std::ofstream download;
+    if (download_path) {
+        std::error_code ec;
+        fs::create_directories(fs::path(*download_path).parent_path(), ec);
+        download.open(*download_path, std::ios::binary | std::ios::trunc);
+        if (!download) {
+            r.error = "cannot open B2 download destination";
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(c);
+            return r;
+        }
+    }
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION,
+                     download_path ? write_file_cb : write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA,
+                     download_path ? static_cast<void*>(&download)
+                                   : static_cast<void*>(&r.body));
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
@@ -1643,6 +1665,14 @@ static Response b2_request_once(const std::string& method,
         curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
     }
     CURLcode rc = curl_easy_perform(c);
+    if (download.is_open()) {
+        download.flush();
+        if (!download) {
+            r.error = "B2 download write failed";
+            rc = CURLE_WRITE_ERROR;
+        }
+        download.close();
+    }
     if (rc == CURLE_OK) {
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
     } else {
@@ -1661,12 +1691,13 @@ static Response b2_request_once(const std::string& method,
 // retried: it will not fix itself.
 static Response b2_request(const std::string& method,
                            const std::string& key,
-                           const std::string* payload) {
+                           const std::string* payload,
+                           const std::string* download_path = nullptr) {
     long attempts = std::max(1L, std::min(8L, CFG.b2_retries));
     Response r;
     for (long attempt = 1; attempt <= attempts; ++attempt) {
         r = b2_request_once(method, key, payload,
-                            attempt % 2 == 0);  // alternate host style
+                            attempt % 2 == 0, download_path);  // alternate host style
         bool ok = r.status >= 200 && r.status < 300;
         bool transient = r.status == 0 || r.status == 429 || r.status >= 500;
         if (ok) {
@@ -1713,21 +1744,28 @@ static bool b2_put_file(const std::string& key, const std::string& path) {
     return ok;
 }
 static bool b2_get_file(const std::string& key, const std::string& path) {
-    bool ok = false;
-    {
-        Response r = b2_request("GET", key);
-        if (r.status != 200) {
-            LOG("b2 get %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
-                r.curl_code, r.error.c_str());
-            return false;
-        }
-        fs::create_directories(fs::path(path).parent_path());
-        std::ofstream f(path, std::ios::binary | std::ios::trunc);
-        f << r.body;
-        ok = bool(f);
+    const std::string tmp = path + ".download";
+    std::error_code ec;
+    fs::remove(tmp, ec);
+
+    Response r = b2_request("GET", key, nullptr, &tmp);
+    if (r.status != 200) {
+        fs::remove(tmp, ec);
+        LOG("b2 get %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+            r.curl_code, r.error.c_str());
+        return false;
+    }
+
+    // Rename only after a complete successful transfer: a partial download
+    // must never replace an existing local SQLite database.
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        LOG("b2 get %s: atomic rename failed: %s",
+            key.c_str(), std::strerror(errno));
+        fs::remove(tmp, ec);
+        return false;
     }
     malloc_trim(0);
-    return ok;
+    return true;
 }
 // Snapshot each dirty category DB (sqlite backup API) and push to B2,
 // plus counter.txt + manifest.json. Called periodically + on shutdown.
@@ -2108,6 +2146,10 @@ static void erase_queued(int cat, long long topic) {
 
 static thread_local std::unordered_map<int, std::vector<Post>> tl_batch;
 static thread_local size_t tl_batch_n = 0;
+static thread_local std::vector<std::pair<int, long long>> tl_completed_topics;
+static void queue_topic_done(int cat, long long topic) {
+    tl_completed_topics.emplace_back(cat, topic);
+}
 static void flush_batch() {
     for (auto& kv : tl_batch)
         if (!kv.second.empty()) {
@@ -2115,6 +2157,13 @@ static void flush_batch() {
             kv.second.clear();
         }
     tl_batch_n = 0;
+
+    // Commit completion markers after all posts accumulated by this worker.
+    for (const auto& item : tl_completed_topics) {
+        mark_topic_done(item.first, item.second);
+        STATS.topics_done++;
+    }
+    tl_completed_topics.clear();
 }
 static void batch_posts(int cat, std::vector<Post>&& posts) {
     auto& v = tl_batch[cat];
@@ -2139,13 +2188,12 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
             batch_posts(cat, parse_posts(r.body, topic, cat, page,
                                          parse_title(r.body)));
         }
-        flush_batch();
-        if (complete) { mark_topic_done(cat, topic); STATS.topics_done++; }
+        if (complete) queue_topic_done(cat, topic);
         return complete;
     }
     Response first = fetch(url);
     if (first.status == 404) {  // deleted topic: never retry
-        mark_topic_done(cat, topic);
+        queue_topic_done(cat, topic);
         return true;
     }
     if (first.status != 200) return false;
@@ -2176,11 +2224,7 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
         if (r.status != 200) { complete = false; continue; }
         batch_posts(cat, parse_posts(r.body, topic, cat, page, title));
     }
-    flush_batch();  // count/pps visible now, not 8 topics later
-    if (complete) {
-        mark_topic_done(cat, topic);
-        STATS.topics_done++;
-    }
+    if (complete) queue_topic_done(cat, topic);
     return complete;
 }
 static void worker_loop() {
@@ -2190,7 +2234,9 @@ static void worker_loop() {
         try { scrape_topic(j.category, j.topic, j.force); }
         catch (...) { STATS.errors++; }
         erase_queued(j.category, j.topic);
-        if (++done % 8 == 0 && tl_batch_n) flush_batch();
+        if (++done % 8 == 0 || QUEUE.size() == 0) {
+            if (tl_batch_n || !tl_completed_topics.empty()) flush_batch();
+        }
     }
 }
 
