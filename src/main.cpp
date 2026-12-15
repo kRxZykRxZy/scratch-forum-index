@@ -55,6 +55,7 @@
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+static const std::string BASE = "https://scratch.mit.edu";
 
 static std::string envs(const char* k, const std::string& d = "") {
     const char* v = std::getenv(k);
