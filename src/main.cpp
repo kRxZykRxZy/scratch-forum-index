@@ -2759,9 +2759,9 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // Long-lived workers share a strict request limiter; 24 keeps network
-    // waits overlapped while avoiding detached per-request thread churn.
-    int workers = std::max(1, std::min(CFG.workers, 24));
+    // Long-lived workers share one adaptive source request limiter.
+    // Higher overlap helps hide remote forum TTFB without per-request threads.
+    int workers = std::max(1, std::min(CFG.workers, 48));
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render Free resource limits",
             CFG.workers, workers);
