@@ -181,13 +181,13 @@ bool FileStore::write_post(const Post& p) {
     std::ostringstream os;
     os << "{\"id\":" << p.id << ",\"topic_id\":" << p.topic_id
        << ",\"category_id\":" << p.category_id << ",\"position\":" << p.position
-       << ",\"author\":\"" << util::json_escape(p.author) << "\""
-       << ",\"body_text\":\"" << util::json_escape(p.body_text) << "\""
-       << ",\"body_bbcode\":\"" << util::json_escape(p.body_bbcode) << "\""
-       << ",\"body_html\":\"" << util::json_escape(p.body_html) << "\""
-       << ",\"created_at\":\"" << util::json_escape(p.created_at) << "\""
-       << ",\"topic_title\":\"" << util::json_escape(p.topic_title) << "\""
-       << ",\"topic_author\":\"" << util::json_escape(p.topic_author) << "\""
+       << ",\"author\":\"" << json_escape(p.author) << "\""
+       << ",\"body_text\":\"" << json_escape(p.body_text) << "\""
+       << ",\"body_bbcode\":\"" << json_escape(p.body_bbcode) << "\""
+       << ",\"body_html\":\"" << json_escape(p.body_html) << "\""
+       << ",\"created_at\":\"" << json_escape(p.created_at) << "\""
+       << ",\"topic_title\":\"" << json_escape(p.topic_title) << "\""
+       << ",\"topic_author\":\"" << json_escape(p.topic_author) << "\""
        << "}\n";
 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
