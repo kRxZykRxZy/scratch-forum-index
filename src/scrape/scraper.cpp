@@ -86,6 +86,11 @@ void scraper_loop(int worker_id) {
 
         if (r.ok) {
             COORDINATOR.report_done(job.post_id, job.category, job.topic);
+        } else if (r.status == 404) {
+            // Deleted/nonexistent post: skip permanently, do not retry.
+            COORDINATOR.report_done(job.post_id, job.category, job.topic);
+            LOG("worker %d: post %lld deleted (404), skipping", worker_id,
+                job.post_id);
         } else {
             LOG("worker %d: post %lld failed: %.200s", worker_id,
                 job.post_id, r.error.c_str());
