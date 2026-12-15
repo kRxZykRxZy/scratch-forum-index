@@ -34,5 +34,5 @@ COPY --from=build /build/indexer /app/indexer
 COPY --from=build /build/wgcf /app/wgcf
 COPY --from=build /build/wireproxy /app/wireproxy
 COPY main.py /app/main.py
-ENV DB_DIR=/tmp/db SCRAPE_RPS=120 WORKERS=36 WARP=1 PROXIES=0
+ENV SCRAPE_RPS=120 WORKERS=36 B2_SYNC_SECONDS=60 WARP=1 PROXIES=0
 CMD ["python3", "main.py"]
