@@ -1,103 +1,118 @@
 # Scratch Forum Index (C++)
 
-Entirely C++ (`src/main.cpp`, single binary). `main.py` is only a startup
-launcher that `exec`s the binary — no logic in Python.
+A C++ forum indexer for `scratch.mit.edu/discuss`. It runs on Render
+(Docker), scrapes topics through Cloudflare WARP, stores one SQLite
+database, and snapshots it to Backblaze B2 (or any S3-compatible store).
 
-Runs on Render (Docker), scrapes the Scratch forums at up to
-**100 req/s** (`SCRAPE_RPS`), stores **one SQLite file per category**
-(`<category-id>.db`, BBCode preserved), and pushes the DBs to
-**Backblaze B2** every `B2_SYNC_SECONDS` (default 300s), pulling them
-back on startup so a fresh Render instance resumes.
+`main.py` is only a launcher that `exec`s the binary. All logic is C++.
 
-Speed: `-O3 -march=x86-64-v3 -flto`, AVX2 substring scan in the parser,
-thread-local libcurl handles (keepalive, gzip, HTTP/1.1), 16 workers
-(capped for Render's 0.1 CPU), 4 parallel category producers, adaptive
-rate limiter (`SCRAPE_RPS` is the ceiling; it starts at 12/s, grows on
-success and backs off on timeouts/blocks — blasting 100/s from one IP
-got ~95% timeouts), batched SQLite transactions (WAL).
+## Layout
 
-Scratch fetches go through **Cloudflare WARP** by default (`WARP=1`):
-`wgcf` registers a free, unauthenticated device in-container and
-generates a WireGuard profile, `wireproxy` (userspace WireGuard — no
-TUN/root/`NET_ADMIN`) exposes it as SOCKS5 on `127.0.0.1:1080`, and the
-tunnel is verified with `cdn-cgi/trace` (`warp=on`) before use. Direct
-is the fallback route (hedge/retry, and while WARP rotates). On
-recurring timeouts/limits (`WARP_ROTATE_FAILS`, default 12 consecutive
-failures) the manager disconnects, deletes the registration,
-re-registers a fresh device and reconnects on a **new egress IP**,
-spacing registrations by `WARP_MIN_ROTATE_S` (default 60s) so the reg
-API is not hammered. `/health` exposes `warp`, `warp_ip`,
-`warp_rotations`, `warp_fail_streak`, `warp_ok/fail`, `rps_effective`.
+```
+src/common/   types, config, stats, utilities
+src/net/      rate limiter, proxy pool, HTTP, WARP, B2/S3
+src/store/    SQLite schema, prepared statements, batch inserts
+src/scrape/   parser, queue, topic scraper, category producer
+src/api/      HTTP API and /health
+src/main.cpp  startup and wiring only
+```
 
-Proxies are health-ranked by live latency (EWMA): candidates from
-ProxyScrape, Proxifly, Proxmint, maximilianfeix, Geonode, monosans and
-TheSpeedX lists are health-checked against Scratch (only 200s kept,
-fastest first, `GEONIX_PROXIES=1`, pool size `GEONIX_LIMIT`), then
-ranked continuously — slow (>5s average) and dead proxies are dropped,
-each worker sticks to its fastest proxy, and a fetch that has not
-answered within `HEDGE_MS` (default 1200) is hedged on a second route,
-first 200 wins. Short timeouts (2s connect / 6s total via proxy) keep
-dead routes from holding workers. cors.lol (`CORS_LOL_API_KEY`) and
-manual `PROXY_URLS` join the same pool; direct is sampled 1/20.
+The Docker build compiles every `src/**/*.cpp` with `-Isrc`, `-O3`,
+`-march=x86-64-v3` and LTO.
 
-B2 uploads are always direct (never via `https_proxy`), retry transient
-failures with re-signing, alternate path/virtual-hosted style after SSL
-timeouts, and log the real curl error; `/health` exposes
-`b2_last_ok_ago_s` / `b2_last_error` / `proxies_fast`.
+## Throughput
 
-## APIs
+The code targets **200 requests/s** (`SCRAPE_RPS`) and **1500+ posts/s**
+on a box with enough CPU. On Render Free the container is pinned at
+about **0.15 CPU**, so the real ceiling is CPU, not the rate limiter.
+The hot path is built around that limit:
 
-- `GET /api/posts-count` — plain-text total posts indexed
-- `GET /api/posts-per-second` — plain-text real new posts/s (30s window)
-- `GET /api/posts` — alias of posts-count
-- `GET /health` — JSON: posts, pps, req/s, queue, category/page, phase,
-  proxies, B2 status, uptime
+- metadata-only storage by default (`STORE_BODIES=0`); HTML/BBCode/text
+  are opt-in
+- AVX2 substring scan in the parser
+- prepared statement cache, `SQLITE_STATIC` binds, WAL, batch inserts
+- per-topic done markers, so finished topics are not fetched again
+- last-page-first reindex; a topic with no new posts costs one request
+- category reply counts prioritize large topics
+- bounded queue (`QUEUE_GATE=4000`) with condition-variable wakeup
+- WARP round-robin across tunnels, direct sampled 1/20
+- optional hedging (`HEDGE_MS`, default off because CPU is the limit)
 
-## Render env cleanup
+## Data and B2
 
-Delete **all** old env vars (Turso, CounterAPI, JSONPad, site-only,
-cache, admin, scrape lifecycle, etc.). Keep/set only:
+One SQLite file: `<DB_DIR>/all.sqlite`. Every `B2_SYNC_SECONDS` (default
+300) the service snapshots it with the SQLite backup API and uploads:
 
-| Key | Value |
-|---|---|
-| `SCRAPE_RPS` | `100` |
-| `WORKERS` | `16` (capped in code; dashboard value cannot raise it) |
-| `DB_DIR` | `/tmp/db` |
-| `B2_BUCKET` | `scratch-indexer` |
-| `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` (scheme optional — a bare host is normalized to `https://<host>`) |
-| `B2_REGION` | `us-east-005` |
-| `B2_SYNC_SECONDS` | `60` |
-| `B2_RETRIES` | `4` (transient B2 failures: no response / 429 / 5xx, re-signed each attempt) |
-| `WARP` | `1` (unauthenticated WARP WireGuard route; direct fallback) |
-| `PROXIES` | `0` (free-proxy pool off) |
-| `GEONIX_LIMIT` | `200` |
-| `B2_KEY_ID` | *(secret, dashboard only)* |
-| `B2_APPLICATION_KEY` | *(secret, dashboard only)* |
-| `CORS_LOL_API_KEY` | *(secret, optional)* |
+- `db/all.sqlite` — consistent snapshot
+- `manifest.json` — counts and the snapshot key
 
-`render.yaml` declares the non-secret ones; the three secrets are
-`sync: false` and must be set in the Render dashboard. Keys are never
-hardcoded or committed. In Backblaze, create an application key
-restricted to the `scratch-indexer` bucket (read + write).
+On startup it downloads `manifest.json` and the snapshot before the
+scrapers start. If B2 returns `403 Class B download cap is exceeded`,
+restore is skipped and the service starts empty; use a new bucket or an
+S3-compatible store such as Cloudflare R2. `S3_*` env aliases are
+supported.
 
-Render service: Docker runtime, health check path `/health`.
-`PORT` is provided by Render automatically.
+## API
 
-## B2 layout
+- `GET /health` — JSON: posts, topics, pps, req/s, queue, workers,
+  phase, WARP, B2, parser and fetch counters
+- `GET /api/posts-count` — `{"count":N}`
+- `GET /api/posts-per-second` — `{"posts_per_second":...,"requests_per_second":...}`
+- `GET /api/stats` — same as `/health`
 
-- `<category-id>.db` — one SQLite DB per category (snapshot via the
-  SQLite backup API, so uploads are consistent while scraping)
-- `manifest.json` — total + per-category post counts (startup pull list)
-- `counter.txt` — plain-text total
+## Env
 
-## Run locally
+| Key | Default | Notes |
+|---|---|---|
+| `PORT` | `10000` | Render sets it |
+| `DB_DIR` | `/tmp/db` | SQLite directory |
+| `SCRAPE_RPS` | `200` | limiter ceiling |
+| `WORKERS` | `32` | scraper threads |
+| `SCRAPE` | `1` | `0` = API only |
+| `STORE_BODIES` | `0` | store post text/HTML |
+| `STORE_HTML` | `0` | store raw post HTML |
+| `STORE_BBCODE` | `0` | reserved |
+| `STORE_TITLE` | `0` | store topic title per post |
+| `SQLITE_SYNC_OFF` | `0` | `1` = faster, less durable |
+| `QUEUE_GATE` | `4000` | max queued topics |
+| `REINDEX_SECONDS` | `60` | reindex cycle |
+| `REINDEX_PAGES` | `1` | pages scanned per reindexed topic |
+| `REINDEX_TOPICS_PER_CATEGORY` | `25` | topics per category per cycle |
+| `DIRECT_SAMPLE` | `1` | sample direct 1/20 |
+| `HEDGE_MS` | `0` | hedge delay; 0 = off |
+| `WARP` | `1` | Cloudflare WARP via wireproxy |
+| `WARP_TUNNELS` | `1` | parallel WARP tunnels |
+| `WARP_ROTATE_FAILS` | `30` | failures before rotation |
+| `WARP_MIN_ROTATE_S` | `60` | minimum spacing between registrations |
+| `PROXIES` | `0` | free-proxy pool off |
+| `B2_BUCKET` | `scratch-indexer` | |
+| `B2_ENDPOINT` | `https://s3.us-east-005.backblazeb2.com` | scheme optional |
+| `B2_REGION` | `us-east-005` | |
+| `B2_KEY_ID` | — | secret |
+| `B2_APPLICATION_KEY` | — | secret |
+| `B2_SYNC_SECONDS` | `300` | snapshot interval |
+| `B2_RETRIES` | `4` | transient retries |
+| `B2_UNSIGNED_PAYLOAD` | `0` | S3 unsigned payload |
+
+`render.yaml` declares the non-secret values. Set `B2_KEY_ID` and
+`B2_APPLICATION_KEY` in the Render dashboard only.
+
+## Build and run
 
 ```sh
 docker build -t scratch-forum-index .
 docker run -p 10000:10000 -e B2_KEY_ID=... -e B2_APPLICATION_KEY=... \
   scratch-forum-index
-# or native:
-g++ -O3 -march=x86-64-v3 -flto -std=c++17 -o indexer src/main.cpp \
-  -lcurl -lsqlite3 -lssl -lcrypto -lpthread
+```
+
+Native build (Debian/Ubuntu):
+
+```sh
+g++ -O3 -march=x86-64-v3 -flto -std=c++17 -Isrc -o indexer \
+  $(find src -name '*.cpp') -lcurl -lsqlite3 -lssl -lcrypto -lpthread
 PORT=10000 ./indexer
 ```
+
+WARP uses the pinned `wgcf` and `wireproxy` binaries copied into the
+image. `wireproxy` is userspace WireGuard, so no TUN device or
+`NET_ADMIN` is needed on Render.

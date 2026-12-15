@@ -4,10 +4,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-COPY src/main.cpp .
+COPY src/ ./src/
 # x86-64-v3 = AVX2/FMA/BMI2 (Render x86_64); LTO + O3 for the hot parser.
-RUN g++ -O3 -march=x86-64-v3 -flto -std=c++17 -Wall -Wextra \
-      -o indexer main.cpp -lcurl -lsqlite3 -lssl -lcrypto -lpthread \
+RUN g++ -O3 -march=x86-64-v3 -flto -std=c++17 -Wall -Wextra -Isrc \
+      -o indexer $(find src -name '*.cpp') \
+      -lcurl -lsqlite3 -lssl -lcrypto -lpthread \
     && strip indexer
 # Cloudflare WARP route: wgcf (unauthenticated free registration ->
 # WireGuard profile) + wireproxy (userspace WireGuard -> local SOCKS5,
@@ -34,5 +35,6 @@ COPY --from=build /build/indexer /app/indexer
 COPY --from=build /build/wgcf /app/wgcf
 COPY --from=build /build/wireproxy /app/wireproxy
 COPY main.py /app/main.py
-ENV DB_DIR=/tmp/db SCRAPE_RPS=100 WORKERS=16 WARP=1 PROXIES=0
+ENV DB_DIR=/tmp/db SCRAPE_RPS=200 WORKERS=32 WARP=1 PROXIES=0 \
+    STORE_BODIES=0 B2_SYNC_SECONDS=300 QUEUE_GATE=4000
 CMD ["python3", "main.py"]
