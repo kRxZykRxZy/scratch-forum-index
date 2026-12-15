@@ -1789,13 +1789,6 @@ static Response b2_request(const std::string& method,
     }
     return r;
 }
-static bool read_file(const std::string& path, std::string& out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    out.assign(std::istreambuf_iterator<char>(f),
-               std::istreambuf_iterator<char>());
-    return true;
-}
 static bool b2_put_file(const std::string& key, const std::string& path) {
     Response r = b2_request("PUT", key, nullptr, nullptr, &path);
     if (r.status != 200)
@@ -2460,6 +2453,16 @@ static int b2_pull() {
     fs::create_directories(CFG.db_dir);
     Response m = b2_request("GET", "manifest.json");
     if (m.status != 200) {
+        // Backblaze can reject downloads after the bucket's Class B cap is
+        // reached while still allowing PUTs. Skip restore for this run but
+        // keep periodic uploads enabled so newly scraped data can persist.
+        if (m.status == 403 &&
+            (m.body.find("Class B") != std::string::npos ||
+             m.body.find("download bandwidth") != std::string::npos)) {
+            LOG("b2: restore skipped because Class B download cap is exceeded; "
+                "continuing with local DB and keeping uploads enabled");
+            return 0;
+        }
         LOG("b2: manifest GET %ld curl(%ld): %s", m.status,
             m.curl_code, m.error.c_str());
         return m.status == 404 ? 0 : -1;  // 404 = fresh bucket
