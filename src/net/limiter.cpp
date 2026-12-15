@@ -22,8 +22,13 @@ void Limiter::set_rate(double rps) {
 
 void Limiter::feedback(bool good, bool bad) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (good) cur_ = std::min(clamp_rate(CFG.rps), cur_ + 0.5);
-    else if (bad) cur_ = std::max(5.0, cur_ * 0.96);
+    if (good) {
+        // Aggressive scale-up: climb faster when Scratch is healthy.
+        cur_ = std::min(clamp_rate(CFG.rps), cur_ + 1.0);
+    } else if (bad) {
+        // Aggressive scale-down: cut faster on errors/blocks.
+        cur_ = std::max(2.0, cur_ * 0.85);
+    }
 }
 
 void Limiter::wait() {

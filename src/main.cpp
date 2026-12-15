@@ -8,7 +8,7 @@
 #include "scrape/producer.h"
 #include "scrape/queue.h"
 #include "scrape/scraper.h"
-#include "store/db.h"
+#include "store/file_store.h"
 
 #include <curl/curl.h>
 #include <sqlite3.h>
@@ -22,18 +22,15 @@
 static void telemetry_loop() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(15));
-        LOG("progress phase=%s posts=%lld pps=%.2f rps=%.2f requests=%lld "
-            "errors=%lld queue=%d inflight=%lld pending=%lld workers=%d "
-            "warp=%d b2_ok_ago=%lld",
-            STATS.get_phase().c_str(), DB.posts.load(), STATS.rate(true),
+        STATS.sample_pps();
+        LOG("progress phase=%s posts=%lld pps=%.2f pps_p50=%.2f pps_p95=%.2f "
+            "rps=%.2f requests=%lld errors=%lld queue=%d inflight=%lld "
+            "workers=%d files_written=%lld files_synced=%lld",
+            STATS.get_phase().c_str(), FILE_STORE.post_count(),
+            STATS.rate(true), STATS.pps_p50(), STATS.pps_p95(),
             STATS.rate(false), STATS.requests.load(), STATS.errors.load(),
-            QUEUE.size(), STATS.inflight.load(), DB.pending.load(),
-            STATS.workers.load(), STATS.warp_up.load() ? 1 : 0,
-            DB.last_sync_ok_ms.load()
-                ? (long long)((std::chrono::duration_cast<
-                       std::chrono::milliseconds>(Clock::now().time_since_epoch())
-                       .count() - DB.last_sync_ok_ms.load()) / 1000)
-                : -1);
+            QUEUE.size(), STATS.inflight.load(), STATS.workers.load(),
+            STATS.files_written.load(), STATS.files_synced.load());
     }
 }
 
@@ -43,23 +40,20 @@ int main() {
     curl_global_init(CURL_GLOBAL_ALL);
     sqlite3_initialize();
 
-    std::error_code ec;
-    std::filesystem::create_directories(CFG.db_dir, ec);
-    DB.id = 0;
-    DB.path = CFG.db_dir + "/all.sqlite";
-    if (!DB.open(DB.path)) {
-        LOG("cannot open %s", DB.path.c_str());
+    // --- File store (replaces SQLite CatDb) ---
+    if (!FILE_STORE.open(CFG.db_dir)) {
+        LOG("cannot open file store at %s", CFG.db_dir.c_str());
         return 1;
     }
-    STATS.total = DB.posts.load();
-    STATS.topics_done = DB.done.load();
+    STATS.total = FILE_STORE.post_count();
+
     LIMITER.set_rate(CFG.rps);
     QUEUE.set_gate(int(CFG.queue_gate));
 
-    LOG("scratch-forum-index C++ | rps=%ld workers=%d db=%s b2=%s/%s "
-        "bodies=%d queue_gate=%ld",
-        CFG.rps, CFG.workers, DB.path.c_str(), CFG.b2_bucket.c_str(),
-        CFG.b2_endpoint.c_str(), CFG.store_bodies ? 1 : 0, CFG.queue_gate);
+    LOG("scratch-forum-index C++ (file-store) | rps=%ld workers=%d "
+        "db_dir=%s b2=%s/%s sync_seconds=%ld",
+        CFG.rps, CFG.workers, CFG.db_dir.c_str(), CFG.b2_bucket.c_str(),
+        CFG.b2_endpoint.c_str(), CFG.file_sync_seconds);
 #if defined(__AVX2__)
     LOG("simd: AVX2 %s", __builtin_cpu_supports("avx2") ? "on" : "off");
 #endif
@@ -76,12 +70,16 @@ int main() {
             STATS.warp_up ? "up" : "not up yet (direct fallback)");
     }
 
-    if (CFG.scrape) {
+    // Start background file syncer (S3 upload every N seconds).
+    start_file_syncer();
+
+    if (CFG.scrape && CFG.coordinator_enabled) {
         start_scrapers();
-        start_producer();
+        // Legacy producer not used in file-store mode; topics are
+        // discovered via sequential post ID scraping.
     } else {
         STATS.set_phase("idle");
-        LOG("SCRAPE=0, API only");
+        LOG("SCRAPE=0 or coordinator disabled, API only");
     }
 
     for (;;) std::this_thread::sleep_for(std::chrono::hours(1));

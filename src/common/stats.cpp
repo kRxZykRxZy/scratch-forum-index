@@ -29,6 +29,48 @@ void Stats::bump_posts(long long count) {
     post_bucket[i] += count;
 }
 
+void Stats::record_cat_posts(int cat, long long count) {
+    if (count <= 0) return;
+    std::lock_guard<std::mutex> lk(cat_posts_mu);
+    cat_posts[cat] += count;
+}
+
+void Stats::sample_pps() {
+    auto now = Clock::now();
+    std::lock_guard<std::mutex> lk(pps_mu);
+    double elapsed = std::chrono::duration<double>(now - pps_last_sample).count();
+    if (elapsed <= 0.0) return;
+    long long cur_posts = total.load();
+    double pps = double(cur_posts - pps_last_posts) / elapsed;
+    pps_samples.push_back(pps);
+    if (pps_samples.size() > 3600) pps_samples.erase(pps_samples.begin());
+    pps_last_sample = now;
+    pps_last_posts = cur_posts;
+}
+
+double Stats::pps_p50() const {
+    std::lock_guard<std::mutex> lk(pps_mu);
+    if (pps_samples.empty()) return 0.0;
+    std::vector<double> s = pps_samples;
+    std::sort(s.begin(), s.end());
+    size_t idx = size_t(s.size() * 0.50);
+    return s[idx];
+}
+
+double Stats::pps_p95() const {
+    std::lock_guard<std::mutex> lk(pps_mu);
+    if (pps_samples.empty()) return 0.0;
+    std::vector<double> s = pps_samples;
+    std::sort(s.begin(), s.end());
+    size_t idx = size_t(s.size() * 0.95);
+    return s[idx];
+}
+
+std::unordered_map<int, long long> Stats::cat_posts_copy() const {
+    std::lock_guard<std::mutex> lk(cat_posts_mu);
+    return cat_posts;
+}
+
 double Stats::rate(bool post, int window) {
     long long sec = std::chrono::duration_cast<std::chrono::seconds>(
                         Clock::now() - started).count();

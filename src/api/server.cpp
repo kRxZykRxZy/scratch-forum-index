@@ -6,7 +6,7 @@
 #include "net/limiter.h"
 #include "net/proxy.h"
 #include "scrape/queue.h"
-#include "store/db.h"
+#include "store/file_store.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -79,16 +79,19 @@ static std::string health_json() {
     };
 
     addb("ok", true);
-    addn("posts", DB.posts);
-    addn("topics", DB.topics);
-    addn("topics_done", DB.done);
-    addn("pending_topics", DB.pending);
-    addn("known", DB.known);
-    addn("max_post", DB.max_post);
-    addn("max_topic", DB.max_topic);
-    addn("last_post_at", DB.last_post_at);
-    addn("last_topic_at", DB.last_topic_at);
+    // File-store: posts come from FILE_STORE.post_count() (atomic file count).
+    addn("posts", FILE_STORE.post_count());
+    addn("topics", 0); // not tracked in file-store mode
+    addn("topics_done", 0);
+    addn("pending_topics", 0);
+    addn("known", 0);
+    addn("max_post", 0);
+    addn("max_topic", 0);
+    addn("last_post_at", 0);
+    addn("last_topic_at", 0);
     addd("posts_per_second", STATS.rate(true));
+    addd("pps_p50", STATS.pps_p50());
+    addd("pps_p95", STATS.pps_p95());
     addd("requests_per_second", STATS.rate(false));
     addn("requests", STATS.requests);
     addn("errors", STATS.errors);
@@ -131,7 +134,8 @@ static std::string health_json() {
     addn("hedge_ms", CFG.hedge_ms);
     addn("reindex_pages", CFG.reindex_pages);
     addn("reindex_seconds", CFG.reindex_seconds);
-    addn("reindex_topics_per_category", CFG.reindex_topics_per_category);
+    addn("reindex_topics_per_category",
+         CFG.reindex_topics_per_category);
     addb("b2_enabled", b2_enabled());
     adds("b2_bucket", CFG.b2_bucket);
     adds("b2_endpoint", CFG.b2_endpoint);
@@ -140,45 +144,10 @@ static std::string health_json() {
     addn("b2_meta_sync_seconds", CFG.b2_meta_sync_seconds);
     addn("b2_max_categories", CFG.b2_max_categories);
     addb("b2_unsigned_payload", CFG.b2_unsigned_payload);
-    addb("b2_snapshot_ok", DB.snapshot_ok);
-    addn("b2_last_ok_ago_s", ago_s(DB.last_sync_ok_ms));
-    addn("b2_last_error_ago_s", ago_s(DB.last_sync_error_ms));
-    adds("b2_last_error", DB.get_last_sync_error());
-    addn("b2_sync_ms", DB.last_sync_ms_taken);
-    addn("b2_sync_bytes", DB.last_sync_bytes);
-    addn("b2_sync_posts", DB.last_sync_posts);
-    addn("b2_sync_topics", DB.last_sync_topics);
-    addn("b2_restore_ok_ago_s", ago_s(DB.last_restore_ok_ms));
-    addn("b2_restore_error_ago_s", ago_s(DB.last_restore_error_ms));
-    adds("b2_restore_error", DB.get_last_restore_error());
-    addn("b2_restore_ms", DB.last_restore_ms_taken);
-    addn("b2_restore_bytes", DB.last_restore_bytes);
-    addn("b2_restore_posts", DB.last_restore_posts);
-    addn("b2_restore_topics", DB.last_restore_topics);
-    addn("b2_snapshot_ok_ago_s", ago_s(DB.last_snapshot_ok_ms));
-    addn("b2_snapshot_error_ago_s", ago_s(DB.last_snapshot_error_ms));
-    adds("b2_snapshot_error", DB.get_last_snapshot_error());
-    addn("b2_snapshot_ms", DB.last_snapshot_ms_taken);
-    addn("b2_snapshot_bytes", DB.last_snapshot_bytes);
-    addn("b2_upload_ok_ago_s", ago_s(DB.last_upload_ok_ms));
-    addn("b2_upload_error_ago_s", ago_s(DB.last_upload_error_ms));
-    adds("b2_upload_error", DB.get_last_upload_error());
-    addn("b2_upload_ms", DB.last_upload_ms_taken);
-    addn("b2_upload_bytes", DB.last_upload_bytes);
-    addn("b2_manifest_ok_ago_s", ago_s(DB.last_manifest_ok_ms));
-    addn("b2_manifest_error_ago_s", ago_s(DB.last_manifest_error_ms));
-    adds("b2_manifest_error", DB.get_last_manifest_error());
-    addn("b2_manifest_ms", DB.last_manifest_ms_taken);
-    addn("b2_manifest_bytes", DB.last_manifest_bytes);
-    addn("b2_backup_ok_ago_s", ago_s(DB.last_backup_ok_ms));
-    addn("b2_backup_error_ago_s", ago_s(DB.last_backup_error_ms));
-    adds("b2_backup_error", DB.get_last_backup_error());
-    addn("b2_backup_ms", DB.last_backup_ms_taken);
-    addn("b2_backup_bytes", DB.last_backup_bytes);
-    addn("b2_last_attempt_ago_s", ago_s(DB.last_attempt_ms));
-    addn("b2_last_ok_ago_s", ago_s(DB.last_ok_ms));
-    addn("b2_last_error_ago_s", ago_s(DB.last_error_ms));
-    adds("b2_last_error", DB.get_last_error(), false);
+    addn("files_written", STATS.files_written);
+    addn("files_synced", STATS.files_synced);
+    addn("files_deleted", STATS.files_deleted);
+    addn("sync_errors", STATS.sync_errors);
     j += "}";
     return j;
 }
@@ -216,19 +185,21 @@ static void handle_client(int fd) {
     if (path == "/health" || path == "/api/stats") {
         body = health_json();
     } else if (path == "/api/posts-count") {
-        body = "{\"count\":" + std::to_string(DB.posts.load()) + "}";
+        // Pure text: just the post count number.
+        body = std::to_string(FILE_STORE.post_count());
     } else if (path == "/api/posts-per-second") {
-        body = "{\"posts_per_second\":" +
-               std::to_string(STATS.rate(true)) +
-               ",\"requests_per_second\":" +
-               std::to_string(STATS.rate(false)) + "}";
+        // Pure text: just the posts-per-second number.
+        body = std::to_string((long long)STATS.rate(true));
     } else if (path == "/") {
         body = "{\"ok\":true,\"service\":\"scratch-forum-index\"}";
     } else {
         code = 404;
         body = "{\"error\":\"not found\"}";
     }
-    std::string resp = http_response(code, body, "application/json");
+    const char* ctype = (path == "/api/posts-count" ||
+                         path == "/api/posts-per-second")
+        ? "text/plain; charset=utf-8" : "application/json";
+    std::string resp = http_response(code, body, ctype);
     send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
     close(fd);
 }

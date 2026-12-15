@@ -48,6 +48,18 @@ struct Config {
     long reindex_topics_per_category;
     bool direct_sample;
 
+    // --- File-based storage architecture ---
+    // Sync local JSONL files to S3/B2 every N seconds (default 60).
+    long file_sync_seconds;
+    // After a successful S3 sync, delete local JSONL files.
+    bool file_delete_after_sync;
+    // Central coordinator assigns sequential post IDs to workers.
+    bool coordinator_enabled;
+    // Start scraping from this post ID (1 = from the beginning).
+    long long start_post_id;
+    // Maximum post ID to scrape (0 = unlimited).
+    long long max_post_id;
+
     Config();
 };
 
@@ -73,12 +85,25 @@ struct Stats {
     std::atomic<int> workers{0};
     std::atomic<long long> pending_topics{0};
     std::atomic<bool> running{false};
-    std::atomic<bool> warp_up{false};
+    std::atomic<bool> warp_up{false>;
+    // Per-category post counts for PPS breakdown
+    std::mutex cat_posts_mu;
+    std::unordered_map<int, long long> cat_posts;
+    // Rolling PPS samples for percentile tracking
+    std::mutex pps_mu;
+    std::vector<double> pps_samples;
+    Clock::time_point pps_last_sample = Clock::now();
+    long long pps_last_posts = 0;
     std::atomic<long long> warp_rotations{0};
     std::atomic<long long> warp_fail_streak{0};
     std::atomic<long long> warp_ok{0};
     std::atomic<long long> warp_fail{0};
     std::atomic<long long> hedge_wins{0};
+    // File store stats
+    std::atomic<long long> files_written{0};
+    std::atomic<long long> files_synced{0};
+    std::atomic<long long> files_deleted{0};
+    std::atomic<long long> sync_errors{0};
 
     std::mutex warp_mu;
     std::string warp_ip;
@@ -96,6 +121,11 @@ struct Stats {
     void bump(bool post);
     void bump_posts(long long count);
     double rate(bool post, int window = 30);
+    void record_cat_posts(int cat, long long count);
+    void sample_pps();
+    double pps_p50() const;
+    double pps_p95() const;
+    std::unordered_map<int, long long> cat_posts_copy() const;
     void set_phase(const std::string& p);
     std::string get_phase();
     void set_warp_ip(const std::string& ip);
@@ -141,13 +171,13 @@ struct Proxy {
     double score() const;
 };
 
+// A single post-scrape job. Workers pull these from the central
+// coordinator which assigns sequential post IDs.
 struct Job {
     int category = 0;
     long long topic = 0;
-    bool force = false;
-    int pages = 0;
-    long long replies = 0;
-    long long views = 0;
+    long long post_id = 0;
+    int page = 0;
     int attempts = 0;
 };
 
@@ -158,3 +188,42 @@ struct TopicRef {
     std::string title;
     std::string last_post_at;
 };
+
+// Central coordinator: assigns the next post ID to each worker.
+// Runs as a single thread; workers request work via next_job().
+class Coordinator {
+public:
+    Coordinator();
+    ~Coordinator();
+
+    bool start();
+    void stop();
+
+    // Worker calls this to get the next post to scrape.
+    // Returns false when no more work (max_post_id reached or stopped).
+    bool next_job(Job& job);
+
+    // Called by a worker after successfully writing a post.
+    void report_done(long long post_id, int category, long long topic);
+
+    // Called by a worker after a failed scrape (post will be retried).
+    void report_fail(long long post_id);
+
+    long long next_post_id() const;
+    bool is_running() const;
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool running_ = false;
+    bool stopped_ = false;
+    long long next_id_ = 1;
+    long long max_id_ = 0;  // 0 = unlimited
+    int current_category_ = 1;
+    long long current_topic_ = 0;
+    // Posts currently in flight (post_id -> true) to avoid duplicates.
+    std::unordered_map<long long, bool> in_flight_;
+};
+
+// Global coordinator instance.
+extern Coordinator COORDINATOR;

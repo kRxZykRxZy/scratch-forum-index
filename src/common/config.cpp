@@ -55,4 +55,16 @@ Config::Config() {
     reindex_topics_per_category = std::max(
         1L, std::min(envl("REINDEX_TOPICS_PER_CATEGORY", 25), 200L));
     direct_sample = envb("DIRECT_SAMPLE", true);
+
+    // --- File-based storage architecture ---
+    // Sync local JSONL files to S3/B2 every N seconds (default 60).
+    file_sync_seconds = std::max(10L, envl("FILE_SYNC_SECONDS", 60));
+    // After a successful S3 sync, delete local JSONL files.
+    file_delete_after_sync = envb("FILE_DELETE_AFTER_SYNC", true);
+    // Central coordinator assigns sequential post IDs to workers.
+    coordinator_enabled = envb("COORDINATOR_ENABLED", true);
+    // Start scraping from this post ID (1 = from the beginning).
+    start_post_id = std::max(1LL, envl("START_POST_ID", 1));
+    // Maximum post ID to scrape (0 = unlimited).
+    max_post_id = std::max(0LL, envl("MAX_POST_ID", 0));
 }

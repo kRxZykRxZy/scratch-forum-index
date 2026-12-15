@@ -441,6 +441,12 @@ long long CatDb::insert_posts(const std::vector<Post>& posts_in) {
         STATS.total += inserted;
         max_post = max_id;
         if (max_created > 0) last_post_at = max_created;
+        // Record per-category post counts for PPS breakdown
+        std::unordered_map<int, long long> per_cat;
+        for (const auto& p : posts_in)
+            per_cat[p.category_id] += 1;
+        for (auto& kv : per_cat)
+            STATS.record_cat_posts(kv.first, kv.second);
         post_dirty = true;
         dirty = true;
     }

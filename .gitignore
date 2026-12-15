@@ -1,8 +1,8 @@
-indexer
-*.db
-*.db-wal
-*.db-shm
-*.db.upload
-db/
-.env
+frontend/dist/
+frontend/node_modules/
+*.tmp
+*.temp
+.DS_Store
 __pycache__/
+*.pyc
+.env

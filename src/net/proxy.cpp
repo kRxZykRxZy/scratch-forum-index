@@ -177,6 +177,9 @@ void ProxyPool::report(const std::string& url, bool good, long status,
             int secs = p.kind == "direct" ? (blocked ? 90 : 10)
                        : p.kind == "warp" ? (blocked ? 15 : 3)
                                           : (blocked ? 300 : 45);
+            // Jitter cooldown to prevent thundering herds when many
+            // proxies expire simultaneously.
+            secs += (int)(p.url.size() % 7);
             p.cooldown_until = Clock::now() + std::chrono::seconds(secs);
             if (p.kind != "direct" && p.kind != "manual" &&
                 p.kind != "corslol" && p.kind != "warp" &&

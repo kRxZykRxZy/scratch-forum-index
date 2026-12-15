@@ -1,0 +1,85 @@
+#include "common/types.h"
+#include "store/file_store.h"
+
+#include <chrono>
+#include <thread>
+
+Coordinator::Coordinator() = default;
+
+Coordinator::~Coordinator() {
+    stop();
+}
+
+bool Coordinator::start() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (running_) return true;
+    running_ = true;
+    stopped_ = false;
+    next_id_ = CFG.start_post_id > 0 ? CFG.start_post_id : 1;
+    max_id_ = CFG.max_post_id;
+    current_category_ = 1;
+    current_topic_ = 0;
+    in_flight_.clear();
+    LOG("coordinator: started next_id=%lld max_id=%lld", next_id_, max_id_);
+    return true;
+}
+
+void Coordinator::stop() {
+    std::lock_guard<std::mutex> lk(mu_);
+    running_ = false;
+    stopped_ = true;
+    cv_.notify_all();
+}
+
+bool Coordinator::next_job(Job& job) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return stopped_ || (!in_flight_.empty() == false); });
+    if (stopped_) return false;
+
+    // Check max post id limit.
+    if (max_id_ > 0 && next_id_ > max_id_) {
+        stopped_ = true;
+        running_ = false;
+        return false;
+    }
+
+    job.category = current_category_;
+    job.topic = current_topic_;
+    job.post_id = next_id_;
+    job.page = 1;
+    job.attempts = 0;
+
+    in_flight_[job.post_id] = true;
+    next_id_++;
+    return true;
+}
+
+void Coordinator::report_done(long long post_id, int category,
+                              long long topic) {
+    std::lock_guard<std::mutex> lk(mu_);
+    in_flight_.erase(post_id);
+    current_category_ = category;
+    current_topic_ = topic;
+    FILE_STORE.set_current_position(category, topic);
+    cv_.notify_all();
+}
+
+void Coordinator::report_fail(long long post_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    in_flight_.erase(post_id);
+    // Re-queue: put it back as the next ID to try.
+    if (post_id < next_id_) next_id_ = post_id;
+    cv_.notify_all();
+}
+
+long long Coordinator::next_post_id() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return next_id_;
+}
+
+bool Coordinator::is_running() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return running_;
+}
+
+Coordinator COORDINATOR;

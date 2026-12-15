@@ -36,18 +36,19 @@ static CURL* get_curl() {
         curl_easy_setopt(tl_curl.handle, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_ACCEPT_ENCODING,
-                         "gzip, deflate");
+                         "gzip, deflate, br");
         curl_easy_setopt(tl_curl.handle, CURLOPT_DNS_CACHE_TIMEOUT, 3600L);
-        curl_easy_setopt(tl_curl.handle, CURLOPT_MAXCONNECTS, 4L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_MAXCONNECTS, 16L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_TCP_FASTOPEN, 1L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_TIMEOUT, 25L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_IPRESOLVE,
                          CURL_IPRESOLVE_V4);
         curl_easy_setopt(tl_curl.handle, CURLOPT_HTTP_VERSION,
-                         CURL_HTTP_VERSION_1_1);
+                         CURL_HTTP_VERSION_2TLS);
         curl_easy_setopt(tl_curl.handle, CURLOPT_USERAGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");

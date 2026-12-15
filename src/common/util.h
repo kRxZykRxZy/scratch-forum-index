@@ -21,3 +21,8 @@ std::string html_unescape(std::string s);
 std::string url_encode(const std::string& s);
 std::string normalize_b2_endpoint(std::string e);
 std::string normalize_b2_bucket(std::string b);
+
+std::string json_escape(const std::string& s);
+
+// Current time in milliseconds since epoch.
+long long now_ms();

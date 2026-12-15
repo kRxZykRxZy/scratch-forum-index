@@ -15,10 +15,16 @@ static std::string strip_tags(const std::string& s) {
     std::string out;
     out.reserve(s.size());
     bool in_tag = false;
-    for (char c : s) {
-        if (c == '<') { in_tag = true; continue; }
-        if (c == '>') { in_tag = false; continue; }
-        if (!in_tag) out += c;
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '<') { in_tag = true; ++i; continue; }
+        if (s[i] == '>') { in_tag = false; ++i; continue; }
+        if (!in_tag) {
+            size_t start = i;
+            while (i < s.size() && s[i] != '<' && s[i] != '>') ++i;
+            out.append(s, start, i - start);
+            continue;
+        }
+        ++i;
     }
     return html_unescape(trim(out));
 }

@@ -1,220 +1,193 @@
 #include "scrape/scraper.h"
 
 #include "common/util.h"
+#include "net/b2.h"
 #include "net/fetch.h"
 #include "scrape/parser.h"
-#include "scrape/queue.h"
+#include "store/file_store.h"
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
-#include <vector>
 
-static std::string topic_url(long long id, int page) {
-    return "https://scratch.mit.edu/discuss/topic/" + std::to_string(id) +
-           "/?page=" + std::to_string(page);
-}
+namespace fs = std::filesystem;
 
-static Response get_page(long long id, int page) {
-    const std::string url = topic_url(id, page);
-    return CFG.hedge_ms > 0 ? fetch_hedged(url, 2) : fetch(url, 2);
-}
+static std::atomic<bool> g_sync_stop{false};
+static std::thread g_sync_thread;
 
-static bool all_known(CatDb& db, const std::vector<Post>& posts) {
-    if (posts.empty()) return false;
-    for (const auto& p : posts)
-        if (!db.has_post(p.id)) return false;
-    return true;
-}
-
-ScrapeResult scrape_topic(CatDb& db, const Job& job) {
+// Fetch the individual post page and extract the post data.
+static ScrapeResult scrape_post_page(long long post_id) {
     ScrapeResult result;
-    int pages = job.pages;
-    if (pages <= 0) pages = int(db.topic_page_count(job.topic));
+    std::string url = "https://scratch.mit.edu/discuss/post/" +
+                      std::to_string(post_id) + "/";
 
-    // New topic: one request gives the page count, the posts and the title.
-    if (pages <= 0) {
-        Response r = get_page(job.topic, 1);
-        result.status = int(r.status);
-        result.fetched = 1;
-        if (r.status != 200) {
-            result.error = "topic " + std::to_string(job.topic) +
-                           " page 1 status " + std::to_string(r.status) +
-                           " " + r.error;
-            return result;
-        }
-        TopicPage page = parse_topic_page(r.body, job.topic, job.category);
-        if (page.posts.empty()) {
-            // A 200 with no post blocks is usually a challenge/login page.
-            // Do not mark the topic done; the worker will retry it.
-            result.zero = true;
-            result.error = "topic " + std::to_string(job.topic) +
-                           " page 1 had no posts";
-            STATS.parse_zero++;
-            return result;
-        }
-        pages = std::max(1, page.pages);
-        result.pages = pages;
-        result.partial = page.posts.size() < 20 && pages > 1;
-        db.set_topic_meta(job.topic, job.replies ? job.replies : page.replies,
-                          job.views ? job.views : page.views, page.title,
-                          page.last_post_at);
-        result.new_posts = int(db.insert_posts(page.posts));
-        db.mark_topic_done(job.topic, pages,
-                           job.replies ? job.replies : page.replies);
-        result.ok = true;
-        STATS.bump_posts(result.new_posts);
-        if (result.partial) STATS.parse_partial++;
+    Response r = fetch(url, 2);
+    result.fetched = 1;
+    result.status = int(r.status);
+
+    if (r.status == 404) {
+        result.error = "post " + std::to_string(post_id) + " not found (404)";
+        return result;
+    }
+    if (r.status != 200) {
+        result.error = "post " + std::to_string(post_id) +
+                       " status " + std::to_string(r.status) + " " + r.error;
         return result;
     }
 
-    // Reindex: fetch the last page first. If every post there is already
-    // stored, stop after one request instead of walking the whole topic.
-    if (job.force && pages > 1) {
-        Response last = get_page(job.topic, pages);
-        result.fetched++;
-        result.status = int(last.status);
-        if (last.status == 200) {
-            TopicPage page = parse_topic_page(last.body, job.topic, job.category);
-            if (page.pages > pages) {
-                pages = page.pages;
-                last = get_page(job.topic, pages);
-                result.fetched++;
-                if (last.status != 200) {
-                    result.error = "topic " + std::to_string(job.topic) +
-                                   " new last page status " +
-                                   std::to_string(last.status);
-                    return result;
-                }
-                page = parse_topic_page(last.body, job.topic, job.category);
-            }
-            if (page.posts.empty()) {
-                result.zero = true;
-                result.error = "topic " + std::to_string(job.topic) +
-                               " last page had no posts";
-                STATS.parse_zero++;
-                return result;
-            }
-            db.set_topic_meta(job.topic, job.replies ? job.replies : page.replies,
-                              job.views ? job.views : page.views, page.title,
-                              page.last_post_at);
-            if (all_known(db, page.posts)) {
-                db.mark_topic_done(job.topic, pages,
-                                   job.replies ? job.replies : page.replies);
-                result.pages = pages;
-                result.ok = true;
-                return result;
-            }
-            result.new_posts += int(db.insert_posts(page.posts));
-            int scanned = 1;
-            for (int p = pages - 1;
-                 p >= 1 && scanned < CFG.reindex_pages; --p, ++scanned) {
-                Response r = get_page(job.topic, p);
-                result.fetched++;
-                if (r.status != 200) break;
-                TopicPage prev = parse_topic_page(r.body, job.topic, job.category);
-                if (prev.posts.empty()) break;
-                bool known = all_known(db, prev.posts);
-                result.new_posts += int(db.insert_posts(prev.posts));
-                if (known) break;
-            }
-            db.mark_topic_done(job.topic, pages,
-                               job.replies ? job.replies : page.replies);
-            result.pages = pages;
-            result.ok = true;
-            STATS.bump_posts(result.new_posts);
-            return result;
-        }
-        if (last.status == 404) {
-            db.mark_topic_done(job.topic, pages, job.replies);
-            result.pages = pages;
-            result.ok = true;
-            return result;
-        }
-        result.error = "topic " + std::to_string(job.topic) +
-                       " last page status " + std::to_string(last.status) +
-                       " " + last.error;
+    // Parse the post page. It may be a standalone post page or a redirect
+    // to a topic page; either way parse_topic_page extracts post blocks.
+    // We use topic_id=0 as unknown; the parser fills it from the page.
+    TopicPage page = parse_topic_page(r.body, 0, 0);
+
+    if (page.posts.empty()) {
+        result.zero = true;
+        result.error = "post " + std::to_string(post_id) + " page empty";
+        STATS.parse_zero++;
         return result;
     }
 
-    long long replies = job.replies;
-    std::string title;
-    std::string last_post_at;
-    for (int p = 1; p <= pages; ++p) {
-        Response r = get_page(job.topic, p);
-        result.fetched++;
-        result.status = int(r.status);
-        if (r.status == 404) break;
-        if (r.status != 200) {
-            result.error = "topic " + std::to_string(job.topic) + " page " +
-                           std::to_string(p) + " status " +
-                           std::to_string(r.status) + " " + r.error;
+    // Find the post matching our requested ID.
+    for (const auto& p : page.posts) {
+        if (p.id == post_id) {
+            result.ok = true;
+            result.new_posts = 1;
+            FILE_STORE.write_post(p);
+            STATS.bump_posts(1);
+            STATS.record_cat_posts(p.category_id, 1);
+            STATS.files_written++;
+            LOG("scraper: wrote post %lld (topic=%lld cat=%d)", post_id,
+                p.topic_id, p.category_id);
             return result;
         }
-        TopicPage page = parse_topic_page(r.body, job.topic, job.category);
-        if (p == 1) {
-            if (page.posts.empty()) {
-                result.zero = true;
-                result.error = "topic " + std::to_string(job.topic) +
-                               " page 1 had no posts";
-                STATS.parse_zero++;
-                return result;
-            }
-            if (page.pages > pages) pages = page.pages;
-            title = page.title;
-            last_post_at = page.last_post_at;
-            if (page.replies > 0) replies = page.replies;
-            db.set_topic_meta(job.topic, replies,
-                              job.views ? job.views : page.views, title,
-                              last_post_at);
-        }
-        if (page.posts.empty()) {
-            result.zero = true;
-            break;
-        }
-        result.new_posts += int(db.insert_posts(page.posts));
-        if (page.posts.size() < 20 && p < pages) {
-            result.partial = true;
-            break;
-        }
     }
-    db.mark_topic_done(job.topic, pages, replies);
-    result.pages = pages;
-    result.ok = true;
-    STATS.bump_posts(result.new_posts);
-    if (result.zero) STATS.parse_zero++;
-    if (result.partial) STATS.parse_partial++;
+
+    result.error = "post " + std::to_string(post_id) +
+                   " not in parsed page";
     return result;
 }
 
 void scraper_loop(int worker_id) {
     STATS.workers++;
-    for (;;) {
+    LOG("scraper worker %d started", worker_id);
+
+    while (COORDINATOR.is_running()) {
         Job job;
-        QUEUE.pop(job);
+        if (!COORDINATOR.next_job(job)) {
+            break;
+        }
+
         STATS.inflight++;
-        ScrapeResult r = scrape_topic(DB, job);
+        ScrapeResult r = scrape_post_page(job.post_id);
         STATS.inflight--;
-        STATS.queue_depth = QUEUE.size();
-        if (!r.ok) {
-            DB.set_last_error(r.error);
-            if (job.attempts < 2) {
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(500 * (job.attempts + 1)));
-                job.attempts++;
-                QUEUE.push(job);
-            } else {
-                LOG("worker %d gave up on topic %lld: %.180s", worker_id,
-                    job.topic, r.error.c_str());
-            }
+
+        if (r.ok) {
+            COORDINATOR.report_done(job.post_id, job.category, job.topic);
+        } else {
+            LOG("worker %d: post %lld failed: %.200s", worker_id,
+                job.post_id, r.error.c_str());
+            COORDINATOR.report_fail(job.post_id);
+            STATS.errors++;
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(500 * (job.attempts + 1)));
         }
     }
+
+    LOG("scraper worker %d stopped", worker_id);
+}
+
+// Kept for API compatibility; the coordinator now drives scraping.
+ScrapeResult scrape_post(const Job& job, Post& out) {
+    ScrapeResult result = scrape_post_page(job.post_id);
+    // The post data was already written to the file store inside
+    // scrape_post_page. We return a minimal result.
+    return result;
 }
 
 void start_scrapers() {
     STATS.workers = 0;
     STATS.running = true;
+    COORDINATOR.start();
     for (int i = 0; i < CFG.workers; ++i)
         std::thread(scraper_loop, i).detach();
+}
+
+// --- Background file syncer ---
+
+static std::string jsonl_s3_key(int category, long long topic_id,
+                                long long post_id) {
+    return "db/" + std::to_string(category) + "/" +
+           std::to_string(topic_id) + "/" + std::to_string(post_id) +
+           ".jsonl";
+}
+
+void sync_files_to_s3() {
+    if (!b2_enabled()) return;
+
+    const long long t0 = now_ms();
+    std::string db_dir = CFG.db_dir;
+    int uploaded = 0;
+    std::error_code ec;
+
+    for (auto& entry :
+         fs::recursive_directory_iterator(db_dir, ec)) {
+        if (ec || !entry.is_regular_file()) continue;
+        std::string path = entry.path().string();
+        if (path.size() < 6 || path.substr(path.size() - 6) != ".jsonl")
+            continue;
+
+        std::ifstream in(path, std::ios::binary);
+        if (!in) continue;
+        std::string body((std::istreambuf_iterator<char>(in)),
+                         (std::istreambuf_iterator<char>()));
+        in.close();
+
+        std::string key = path;
+        if (key.rfind(db_dir, 0) == 0)
+            key = key.substr(db_dir.size());
+        if (!key.empty() && key[0] == '/') key = key.substr(1);
+
+        if (s3_put(key, body, "application/x-jsonlines")) {
+            uploaded++;
+            STATS.files_synced++;
+            if (CFG.file_delete_after_sync) {
+                std::error_code rm_ec;
+                fs::remove(path, rm_ec);
+                if (!rm_ec) STATS.files_deleted++;
+            }
+        } else {
+            STATS.sync_errors++;
+            LOG("file-syncer: failed to upload %s", path.c_str());
+        }
+    }
+
+    long long ms = now_ms() - t0;
+    LOG("file-syncer: uploaded %d files in %lld ms", uploaded, ms);
+}
+
+void file_syncer_loop() {
+    while (!g_sync_stop) {
+        for (long i = 0; i < CFG.file_sync_seconds && !g_sync_stop; ++i)
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (g_sync_stop) break;
+        try {
+            sync_files_to_s3();
+        } catch (const std::exception& e) {
+            LOG("file-syncer error: %s", e.what());
+            STATS.sync_errors++;
+        }
+    }
+}
+
+void start_file_syncer() {
+    g_sync_stop = false;
+    g_sync_thread = std::thread(file_syncer_loop);
+}
+
+void stop_file_syncer() {
+    g_sync_stop = true;
+    if (g_sync_thread.joinable()) g_sync_thread.join();
 }
