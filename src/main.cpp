@@ -125,6 +125,7 @@ static std::string trim(const std::string& s) {
     return a == std::string::npos ? "" : s.substr(a, b - a + 1);
 }
 static std::string html_unescape(std::string s) {
+    if (s.find('&') == std::string::npos) return s;
     static const std::pair<const char*, const char*> ents[] = {
         {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""},
         {"&#39;", "'"}, {"&apos;", "'"}, {"&nbsp;", " "}};
@@ -1317,20 +1318,6 @@ static long long insert_posts(int cat, const std::vector<Post>& posts) {
     }
     return added;
 }
-static long long topic_post_count(int cat, long long topic) {
-    CatDb* c = open_cat(cat);
-    if (!c) return 0;
-    std::lock_guard<std::mutex> lk(c->mu);
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(c->db,
-        "SELECT COUNT(*) FROM posts WHERE topic_id=?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, topic);
-    long long n = (st && sqlite3_step(st) == SQLITE_ROW)
-                      ? sqlite3_column_int64(st, 0) : 0;
-    sqlite3_finalize(st);
-    return n;
-}
-
 static long long topic_page_count(int cat, long long topic, int page) {
     CatDb* c = open_cat(cat);
     if (!c) return 0;
@@ -2105,7 +2092,6 @@ static void batch_posts(int cat, std::vector<Post>&& posts) {
 // already done). False leaves it pending in SQLite for a later retry
 // instead of silently dropping it, which is how backfill stalled.
 static bool scrape_topic(int cat, long long topic, bool force = false) {
-    if (!force && topic_is_done(cat, topic)) return true;
     std::string url = std::string(BASE) + "/discuss/topic/" +
                       std::to_string(topic) + "/";
     int known = force ? 0 : topic_known_pages(cat, topic);
@@ -2131,7 +2117,6 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
     std::string title = parse_title(first.body);
     int pages = max_page(first.body);
     topic_set_pages(cat, topic, pages);
-    long long have = topic_post_count(cat, topic);
     std::vector<Post> first_posts =
         parse_posts(first.body, topic, cat, 1, title);
     if (first_posts.empty()) {
@@ -2147,11 +2132,6 @@ static bool scrape_topic(int cat, long long topic, bool force = false) {
                 topic, cat, first.body.size());
         }
         return false;
-    }
-    if (have >= (long long)pages * 20) {  // complete already
-        mark_topic_done(cat, topic);
-        STATS.topics_done++;
-        return true;
     }
     batch_posts(cat, std::move(first_posts));
     bool complete = true;
@@ -2606,10 +2586,9 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // Use up to 16 persistent workers. The former memory growth came from
-    // detached per-request threads and leaked thread-local CURL handles;
-    // both are gone, so bounded I/O concurrency can be used safely.
-    int workers = std::max(1, std::min(CFG.workers, 16));
+    // Long-lived workers share a strict request limiter; 24 keeps network
+    // waits overlapped while avoiding detached per-request thread churn.
+    int workers = std::max(1, std::min(CFG.workers, 24));
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render Free resource limits",
             CFG.workers, workers);
