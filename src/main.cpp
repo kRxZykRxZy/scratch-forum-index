@@ -202,10 +202,10 @@ static std::string normalize_b2_bucket(std::string b) {
 // ------------------------------------------------------------------ config
 struct Config {
     int port = (int)envl("PORT", 10000);
-    std::string db_dir = envs("DB_DIR", "/tmp/db");
+    std::string db_dir = envs("DB_DIR", "");
     long rps = envl("SCRAPE_RPS", 120);
     int workers = (int)envl("WORKERS", 36);
-    long b2_sync_seconds = envl("B2_SYNC_SECONDS", 300);
+    long b2_sync_seconds = envl("B2_SYNC_SECONDS", 60);
     std::string b2_bucket =
         normalize_b2_bucket(envs("B2_BUCKET", "scratch-indexer"));
     std::string b2_endpoint = normalize_b2_endpoint(
@@ -2532,10 +2532,8 @@ static void telemetry_loop() {
 int main() {
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
     curl_global_init(CURL_GLOBAL_ALL);
-    sqlite3_initialize();
-    LOG("scratch-forum-index C++ | rps=%ld workers=%d db=%s b2=%s/%s",
-        CFG.rps, CFG.workers, CFG.db_dir.c_str(), CFG.b2_bucket.c_str(),
-        CFG.b2_endpoint.c_str());
+    LOG("scratch-forum-index C++ | topic-ID mode rps=%ld workers=%d b2=%s/%s",
+        CFG.rps, CFG.workers, CFG.b2_bucket.c_str(), CFG.b2_endpoint.c_str());
 #if defined(__AVX2__)
     LOG("simd: AVX2 %s", __builtin_cpu_supports("avx2") ? "on" : "off");
 #endif
@@ -2558,21 +2556,7 @@ int main() {
         PROXIES.add("corslol", "corslol");
     if (!CFG.geonix) LOG("free proxies off (PROXIES=1 to enable); WARP %s, direct fallback", CFG.warp ? "on" : "off");
 
-    fs::create_directories(CFG.db_dir);
-    // A prior interrupted upload/download is never a source of truth.
-    // Remove only temporary transfer files; keep any local SQLite DBs.
-    for (const auto& entry : fs::directory_iterator(CFG.db_dir)) {
-        if (!entry.is_regular_file()) continue;
-        const std::string name = entry.path().filename().string();
-        const bool upload_tmp = name.size() >= 7 &&
-            name.compare(name.size() - 7, 7, ".upload") == 0;
-        const bool download_tmp = name.size() >= 9 &&
-            name.compare(name.size() - 9, 9, ".download") == 0;
-        if (upload_tmp || download_tmp) {
-            std::error_code ec;
-            fs::remove(entry.path(), ec);
-        }
-    }
+    // No /tmp database directory is created, mounted, or restored.
     std::thread(server_loop).detach();
     std::thread(telemetry_loop).detach();
     for (int i = 0;; ++i) {
@@ -2618,7 +2602,7 @@ int main() {
                 std::this_thread::sleep_for(
                     std::chrono::seconds(CFG.b2_sync_seconds));
                 if (!g_b2_sync_disabled.load())
-                    b2_sync_all(categories_snapshot());
+                    b2_sync_all({});
             }
         }).detach();
     }
@@ -2634,14 +2618,6 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // A moderate persistent pool overlaps remote TTFB without overwhelming
-    // the single WARP tunnel or the 0.15-vCPU Render Free allocation.
-    int workers = std::max(1, std::min(CFG.workers, 40));
-    if (workers != CFG.workers)
-        LOG("workers capped %d -> %d for Render Free resource limits",
-            CFG.workers, workers);
-    for (int i = 0; i < workers; ++i)
-        std::thread(worker_loop).detach();
     producer_loop();
     return 0;
 }
