@@ -244,6 +244,20 @@ struct Stats {
         }
         (post ? post_bucket[i] : req_bucket[i])++;
     }
+    // Bulk post-count update: insert_posts() commits a whole SQLite
+    // transaction at once, so take bucket_mu once for the batch instead
+    // of once per inserted row.
+    void bump_posts(long long count) {
+        if (count <= 0) return;
+        long long sec = std::chrono::duration_cast<std::chrono::seconds>(
+                            Clock::now() - started).count();
+        std::lock_guard<std::mutex> lk(bucket_mu);
+        int i = int(sec % 180);
+        if (bucket_epoch[i] != sec) {
+            bucket_epoch[i] = sec; post_bucket[i] = 0; req_bucket[i] = 0;
+        }
+        post_bucket[i] += count;
+    }
     double rate(bool post, int window = 30) {
         long long sec = std::chrono::duration_cast<std::chrono::seconds>(
                             Clock::now() - started).count();
@@ -1293,7 +1307,7 @@ static long long insert_posts(int cat, const std::vector<Post>& posts) {
         c->count += added;
         c->dirty = true;
         STATS.total += added;
-        for (long long i = 0; i < added; ++i) STATS.bump(true);
+        STATS.bump_posts(added);
     }
     return added;
 }
