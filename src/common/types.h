@@ -85,7 +85,7 @@ struct Stats {
     std::atomic<int> workers{0};
     std::atomic<long long> pending_topics{0};
     std::atomic<bool> running{false};
-    std::atomic<bool> warp_up{false>;
+    std::atomic<bool> warp_up{false};
     // Per-category post counts for PPS breakdown
     std::mutex cat_posts_mu;
     std::unordered_map<int, long long> cat_posts;
