@@ -1,11 +1,7 @@
-// Scratch Forum Index — single-binary C++ scraper + API server.
-// Render: serves /health, /api/posts-count, /api/posts-per-second while
-// scraping Scratch forums at up to SCRAPE_RPS (default 120) req/s into
-// one SQLite file per category, periodically pushed to Backblaze B2.
-// Startup downloads only the small manifest/counter metadata from B2;
-// category databases are deliberately NOT downloaded, avoiding large
-// restore traffic and the Render 2 GB temporary-volume limit. Each new
-// instance rebuilds its local index from the forum source.
+// Scratch Forum Index — C++ topic-ID crawler + API server.
+// Crawls /discuss/topic/1/, /2/, /3/ ... and every ?page=N within each topic.
+// B2 stores only manifest.json + counter.txt; no local or remote DB files.
+// The topic cursor advances only across a contiguous completed ID range.
 // Scratch fetches go through an unauthenticated
 // Cloudflare WARP WireGuard tunnel (wgcf registration + userspace
 // wireproxy SOCKS5 on localhost, no TUN/root needed) with direct as
@@ -2477,10 +2473,8 @@ static void complete_topic_id(long long topic, long long posts) {
         const long long added = it->second;
         g_completed_topic_posts.erase(it);
         ++cursor;
-        if (added > 0) {
+        if (added > 0)
             STATS.total.fetch_add(added);
-            STATS.bump_posts(added);
-        }
         STATS.topics_done.fetch_add(1);
     }
     g_topic_cursor.store(cursor);
@@ -2495,6 +2489,7 @@ static void topic_worker_loop() {
             STATS.errors.fetch_add(1);
             std::this_thread::sleep_for(std::chrono::seconds(3));
         }
+        if (posts > 0) STATS.bump_posts(posts);
         complete_topic_id(topic, posts);
     }
 }
