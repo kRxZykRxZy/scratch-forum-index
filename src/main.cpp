@@ -366,42 +366,50 @@ struct ProxyPool {
     // (top 12) so load spreads instead of hammering one exit IP.
     // Direct is sampled 1/20 (Render IP is Scratch-blocked/slow);
     // a blocked route cools down alone, never the whole pool.
-    Proxy pick(const std::unordered_set<std::string>& exclude) {
-        std::lock_guard<std::mutex> lk(mu);
-        auto now = Clock::now();
-        std::vector<Proxy*> avail;
-        Proxy* direct = nullptr;
-        for (auto& p : pool) {
-            if (now < p.cooldown_until || exclude.count(p.url)) continue;
-            if (p.url.empty()) direct = &p;
-            else avail.push_back(&p);
+    Proxy pick() {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu);
+            const auto now = Clock::now();
+            std::vector<Proxy*> avail;
+            Proxy* direct = nullptr;
+            for (auto& p : pool) {
+                if (now < p.cooldown_until) continue;
+                if (p.url.empty()) direct = &p;
+                else avail.push_back(&p);
+            }
+            const size_t turn = rr.fetch_add(1);
+            // Prefer a verified WARP route; direct is only a fallback.
+            for (auto* p : avail) {
+                if (p->kind == "warp") return *p;
+            }
+            if (!avail.empty()) {
+                std::sort(avail.begin(), avail.end(),
+                          [](const Proxy* a, const Proxy* b) {
+                              return a->score() < b->score();
+                          });
+                const size_t top = std::min<size_t>(avail.size(), 12);
+                const size_t idx = (turn % top + turn / top % top) / 2 % top;
+                return *avail[idx];
+            }
+            if (direct) return *direct;
+
+            // Every route is in its circuit-breaker cooldown. Do not
+            // ignore cooldowns and immediately hammer the same failed
+            // route; sleep briefly, then re-evaluate in case WARP recovered.
+            if (pool.empty()) return Proxy{};
+            auto next = std::min_element(pool.begin(), pool.end(),
+                [](const Proxy& a, const Proxy& b) {
+                    return a.cooldown_until < b.cooldown_until;
+                });
+            const auto wake = next->cooldown_until;
+            lk.unlock();
+            if (wake > Clock::now()) {
+                std::this_thread::sleep_for(std::min(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        wake - Clock::now()),
+                    std::chrono::milliseconds(1000)));
+            }
         }
-        size_t turn = rr.fetch_add(1);
-        // WARP primary, direct fallback. But if WARP is mostly
-        // failing, direct becomes primary and WARP is sampled 1/10
-        // (still enough to trigger rotation / notice recovery).
-        for (auto* p : avail) if (p->kind == "warp") {
-            long long ok = STATS.warp_ok.load();
-            long long fail = STATS.warp_fail.load();
-            if (direct && ok + fail >= 20 && fail > ok * 2 &&
-                turn % 10 != 0)
-                return *direct;
-            return *p;
-        }
-        if (!avail.empty() && !(direct && direct->ok > 0 && turn % 50 == 0)) {
-            std::sort(avail.begin(), avail.end(),
-                      [](const Proxy* a, const Proxy* b) {
-                          return a->score() < b->score();
-                      });
-            size_t top = std::min<size_t>(avail.size(), 12);
-            // Triangular-ish spread: mostly the fastest few.
-            size_t idx = (turn % top + turn / top % top) / 2 % top;
-            return *avail[idx];
-        }
-        if (direct) return *direct;
-        if (!avail.empty()) return *avail[0];
-        for (auto& p : pool) if (p.url.empty()) return p;
-        return pool[0];
     }
     void report(const std::string& url, bool good, long status = 0,
                 double elapsed_ms = 0) {
@@ -411,15 +419,15 @@ struct ProxyPool {
         // disconnect, re-register (new device) and reconnect (new IP).
         if (url == warp_url()) {
             if (good) {
-                STATS.warp_ok++; STATS.warp_fail_streak = 0;
+                STATS.warp_ok++;
+                STATS.warp_fail_streak = 0;
             } else if (status != 404) {
+                // Upstream 403/429/timeouts are handled by cooldown and
+                // the adaptive limiter. Never rotate egress to evade a
+                // source-side rate limit; the manager reconnects only
+                // when the WARP tunnel itself fails its process/trace checks.
                 STATS.warp_fail++;
-                long long streak = ++STATS.warp_fail_streak;
-                if (STATS.warp_up.load() &&
-                    streak >= CFG.warp_rotate_fails &&
-                    !g_warp_rotate.exchange(true))
-                    LOG("warp: %lld consecutive failures (last %ld), "
-                        "rotating registration/IP", streak, status);
+                ++STATS.warp_fail_streak;
             }
         }
         std::lock_guard<std::mutex> lk(mu);
@@ -451,9 +459,6 @@ struct ProxyPool {
                                               : (blocked ? 300 : 45);
                 p.cooldown_until = Clock::now() +
                                    std::chrono::seconds(secs);
-                if (p.kind == "direct")
-                    LOG("direct route failed (%ld), cooling %ds, "
-                        "proxies continue", status, secs);
                 // Drop dead free proxies outright; refresh re-adds
                 // anything that comes back to life.
                 if (p.kind != "direct" && p.kind != "manual" &&
@@ -524,30 +529,36 @@ struct Response {
     double elapsed_ms = 0;
     std::string route;        // proxy url that produced this response
 };
-static thread_local CURL* tl_curl = nullptr;
+struct ThreadCurl {
+    CURL* handle = nullptr;
+    ~ThreadCurl() {
+        if (handle) curl_easy_cleanup(handle);
+    }
+};
+static thread_local ThreadCurl tl_curl;
 static CURL* get_curl() {
-    if (!tl_curl) {
-        tl_curl = curl_easy_init();
-        curl_easy_setopt(tl_curl, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(tl_curl, CURLOPT_MAXREDIRS, 5L);
-        curl_easy_setopt(tl_curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
-        curl_easy_setopt(tl_curl, CURLOPT_DNS_CACHE_TIMEOUT, 3600L);
-        curl_easy_setopt(tl_curl, CURLOPT_MAXCONNECTS, 4L);
-        curl_easy_setopt(tl_curl, CURLOPT_TCP_NODELAY, 1L);
-        curl_easy_setopt(tl_curl, CURLOPT_TCP_KEEPALIVE, 1L);
-        curl_easy_setopt(tl_curl, CURLOPT_CONNECTTIMEOUT, 8L);
-        curl_easy_setopt(tl_curl, CURLOPT_TIMEOUT, 25L);
-        curl_easy_setopt(tl_curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(tl_curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-        // HTTP/1.1 keepalive: HTTP/2 + many easy handles on 0.1 CPU
-        // thrashed and timed out; 1.1 reuses warm TLS per worker.
-        curl_easy_setopt(tl_curl, CURLOPT_HTTP_VERSION,
+    if (!tl_curl.handle) {
+        tl_curl.handle = curl_easy_init();
+        if (!tl_curl.handle) return nullptr;
+        curl_easy_setopt(tl_curl.handle, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_MAXREDIRS, 5L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+        curl_easy_setopt(tl_curl.handle, CURLOPT_DNS_CACHE_TIMEOUT, 3600L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_MAXCONNECTS, 4L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_TCP_NODELAY, 1L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_CONNECTTIMEOUT, 8L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_TIMEOUT, 25L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        // Reuse one warm HTTP/1.1 connection per long-lived worker.
+        curl_easy_setopt(tl_curl.handle, CURLOPT_HTTP_VERSION,
                          CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(tl_curl, CURLOPT_USERAGENT,
+        curl_easy_setopt(tl_curl.handle, CURLOPT_USERAGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     }
-    return tl_curl;
+    return tl_curl.handle;
 }
 // Raw fetch through one route (no limiter/retries). proxy_url "" = direct,
 // "corslol" = api.cors.lol wrapper with X-API-Key header.
@@ -558,6 +569,12 @@ static Response fetch_route(const std::string& url,
                             const std::string* payload = nullptr,
                             long timeout_s = 0) {
     CURL* c = get_curl();
+    if (!c) {
+        Response r;
+        r.error = "curl_easy_init failed";
+        r.curl_code = long(CURLE_FAILED_INIT);
+        return r;
+    }
     std::string target = url;
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Accept: text/html,application/xhtml+xml");
@@ -636,120 +653,49 @@ static bool blocked_status(long s) {
     return s == 401 || s == 403 || s == 407 || s == 429 ||
            (s >= 520 && s <= 524);
 }
-// Rate-limited fetch: sticky fastest proxy first, hedged with a second
-// route if it has not answered within HEDGE_MS (default 1.2s). First 200
-// wins; the loser finishes detached and still reports its latency, so
-// slow proxies get dropped by the pool. Never the same route twice.
-static thread_local std::string tl_sticky;
-static thread_local int tl_sticky_left = 0;
-static std::atomic<int> g_inflight{0};
-static Response fetch(const std::string& url, int retries = 2) {
-    struct Shared {
-        std::mutex mu;
-        std::condition_variable cv;
-        std::vector<Response> done;
-    };
-    std::unordered_set<std::string> tried;
+// Each long-lived scraper worker reuses its own CURL handle. Avoid creating
+// detached OS threads for every request: that churns CPU, fragments memory,
+// and defeats connection reuse on Render's small free instance.
+static std::atomic<long long> g_last_fetch_error_log_ms{0};
+static Response fetch(const std::string& url, int retries = 1) {
     Response last;
-    for (int attempt = 0; attempt < retries; ++attempt) {
-        if (attempt > 0)  // retry spacing, not an instant re-blast
-            std::this_thread::sleep_for(std::chrono::milliseconds(
-                300 * attempt +
-                int(std::hash<std::thread::id>{}(
-                        std::this_thread::get_id()) % 700)));
-        auto shared = std::make_shared<Shared>();
-        int launched = 0;
-        auto launch = [&](const std::string& route) {
-            launched++;
-            tried.insert(route);
-            std::thread([shared, url, route] {
-                // Cap concurrent fetches: detached hedge/retry threads
-                // otherwise pile past the worker count and thrash TLS.
-                while (g_inflight.load() >= 20)
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(50));
-                g_inflight++;
-                struct Guard { ~Guard() { g_inflight--; } } guard;
-                LIMITER.wait();
-                STATS.requests++; STATS.bump(false);
-                Response r = fetch_route(url, route);
-                bool good = r.status == 200;
-                LIMITER.feedback(good, r.status == 0 ||
-                                       blocked_status(r.status));
-                PROXIES.report(route, good, r.status, r.elapsed_ms);
-                if (!good) {
-                    STATS.errors++;
-                    if (blocked_status(r.status)) STATS.err_blocked++;
-                    else if (r.status == 0) STATS.err_timeout++;
-                    else STATS.err_other++;
-                }
-                {
-                    std::lock_guard<std::mutex> lk(shared->mu);
-                    shared->done.push_back(std::move(r));
-                }
-                shared->cv.notify_all();
-            }).detach();
-        };
-        // Primary: sticky (warm TLS connection to a proven-fast proxy).
-        if (attempt == 0 && tl_sticky_left > 0 && !tl_sticky.empty() &&
-            !tried.count(tl_sticky)) {
-            tl_sticky_left--;
-            launch(tl_sticky);
-        } else {
-            launch(PROXIES.pick(tried).url);
+    const int attempts = std::max(1, std::min(retries, 3));
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const Proxy route = PROXIES.pick();
+        LIMITER.wait();
+        STATS.requests++;
+        STATS.bump(false);
+
+        Response r = fetch_route(url, route.url);
+        // A 404 is a valid upstream response (for a deleted topic), not
+        // a failed route. 403/429 and transport errors trigger cooldown.
+        const bool reachable = r.status == 200 || r.status == 404;
+        LIMITER.feedback(reachable, r.status == 0 || blocked_status(r.status));
+        PROXIES.report(route.url, reachable, r.status, r.elapsed_ms);
+
+        if (!reachable) {
+            STATS.errors++;
+            if (blocked_status(r.status)) STATS.err_blocked++;
+            else if (r.status == 0) STATS.err_timeout++;
+            else STATS.err_other++;
+
+            const long long now_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+            long long previous = g_last_fetch_error_log_ms.load();
+            if ((previous == 0 || now_ms - previous >= 15000) &&
+                g_last_fetch_error_log_ms.compare_exchange_strong(
+                    previous, now_ms)) {
+                LOG("fetch route=%s failed status=%ld curl(%ld): %.160s",
+                    route.kind.c_str(), r.status, r.curl_code,
+                    r.error.c_str());
+            }
         }
-        size_t seen = 0;
-        bool hedged = false;
-        for (;;) {
-            Response r;
-            bool have = false;
-            {
-                std::unique_lock<std::mutex> lk(shared->mu);
-                auto wait = hedged ? std::chrono::milliseconds(6000)
-                                   : std::chrono::milliseconds(
-                                         std::max(100L, CFG.hedge_ms));
-                shared->cv.wait_for(lk, wait, [&] {
-                    return shared->done.size() > seen;
-                });
-                if (shared->done.size() > seen) {
-                    r = shared->done[seen++];
-                    have = true;
-                }
-            }
-            if (!have) {
-                if (!hedged && launched < 2 &&
-                    PROXIES.has_available(tried)) {
-                    hedged = true;
-                    launch(PROXIES.pick(tried).url);  // hedge route
-                    continue;
-                }
-                break;  // both routes silent past timeouts: retry round
-            }
-            last = r;
-            if (r.status == 200) {
-                // Sticky fastest: keep this route while it stays fast.
-                if (!r.route.empty() && r.route != "corslol" &&
-                    r.route != PROXIES.warp_url() &&
-                    r.elapsed_ms < 6000) {
-                    tl_sticky = r.route;
-                    tl_sticky_left = 24;
-                } else if (tl_sticky == r.route) {
-                    tl_sticky.clear(); tl_sticky_left = 0;  // went slow
-                }
-                return r;
-            }
-            if (tl_sticky == r.route) {
-                tl_sticky.clear(); tl_sticky_left = 0;
-            }
-            if (r.status == 404) return r;
-            if (!hedged && launched < 2 &&
-                PROXIES.has_available(tried)) {
-                hedged = true;
-                launch(PROXIES.pick(tried).url);  // fail fast -> hedge now
-                continue;
-            }
-            if (seen >= size_t(launched)) break;  // both failed: next round
-        }
+
+        if (r.status == 200 || r.status == 404) return r;
+        last = std::move(r);
+        if (attempt + 1 < attempts)
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     return last;
 }
@@ -1264,7 +1210,7 @@ static CatDb* open_cat(int cat) {
         nullptr, nullptr, nullptr);  // error if exists: fine
     exec_sql(c->db,
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-        "PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;"
+        "PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;"
         "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
         "CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY,"
         " category_id INTEGER, title TEXT DEFAULT '', author TEXT DEFAULT '',"
@@ -2396,11 +2342,9 @@ static void producer_loop() {
     LOG("resumed with %lld posts across %zu categories", total, cats.size());
     STATS.set_phase("backfilling");
     refresh_phase(cats);
-    // Parallel categories: 4 producer threads, cats striped across
-    // them. Each thread stays in backfill for its categories until
-    // enumeration is complete and no pending topics remain; only
-    // then does it reindex. Failed categories retry in backfill.
-    const int P = 4;
+    // Two producer threads keep category discovery moving without
+    // competing excessively with the bounded post workers for 0.15 CPU.
+    const int P = 2;
     std::vector<std::thread> th;
     for (int i = 0; i < P; ++i) {
         th.emplace_back([&, i] {
@@ -2528,11 +2472,13 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // Cap workers: 96 threads + hedge threads on Render free
-    // (0.1 CPU) thrash TLS/handshakes and every fetch times out.
-    int workers = std::min(CFG.workers, 12);
+    // Keep a small, long-lived worker set on Render Free (0.15 CPU /
+    // 512 MiB). Network fetches are synchronous and reuse one CURL handle
+    // per worker, so extra threads only increase contention.
+    int workers = std::max(1, std::min(CFG.workers, 4));
     if (workers != CFG.workers)
-        LOG("workers capped %d -> %d for Render CPU", CFG.workers, workers);
+        LOG("workers capped %d -> %d for Render Free resource limits",
+            CFG.workers, workers);
     for (int i = 0; i < workers; ++i)
         std::thread(worker_loop).detach();
     producer_loop();
