@@ -1836,6 +1836,11 @@ static bool b2_get_file(const std::string& key, const std::string& path) {
     malloc_trim(0);
     return true;
 }
+static std::atomic<long long> g_topic_cursor{0};
+static std::atomic<long long> g_next_topic{1};
+static std::mutex g_topic_progress_mu;
+static std::unordered_map<long long, long long> g_completed_topic_posts;
+
 // Metadata-only checkpoint sync. No SQLite snapshots or database objects are
 // ever uploaded to or downloaded from B2.
 static void b2_sync_all(const std::vector<int>&) {
@@ -2377,239 +2382,135 @@ static void server_loop() {
     }
 }
 
-// ------------------------------------------------------------------ producer
-static std::vector<int> g_categories;
-static std::mutex g_categories_mu;
-static std::vector<int> categories_snapshot() {
-    std::lock_guard<std::mutex> lk(g_categories_mu);
-    return g_categories;
+// ------------------------------------------------------------------ sequential topic-ID crawler
+// B2 stores only the high-water topic ID and total. No local DB is created.
+static long long json_integer(const std::string& json, const char* key,
+                              long long fallback = -1) {
+    const std::string marker = std::string("\"") + key + "\":";
+    size_t p = json.find(marker);
+    if (p == std::string::npos) return fallback;
+    p += marker.size();
+    while (p < json.size() && std::isspace((unsigned char)json[p])) ++p;
+    if (p >= json.size() || !std::isdigit((unsigned char)json[p])) return fallback;
+    long long value = 0;
+    while (p < json.size() && std::isdigit((unsigned char)json[p])) {
+        if (value > LLONG_MAX / 10) return fallback;
+        value = value * 10 + (json[p++] - '0');
+    }
+    return value;
 }
-// Startup is intentionally metadata-only: the category DB objects can be
-// hundreds of MB each and restoring them consumes the B2 download allowance
-// and Render's 2 GB ephemeral volume. The scraper rebuilds local SQLite state
-// from Scratch, using manifest.json only to seed the category list.
+
 static int b2_pull() {
     if (!b2_ready()) {
-        LOG("b2: B2_KEY_ID/B2_APPLICATION_KEY not set, local-only mode");
+        LOG("b2: credentials not set; starting topic scan at ID 1");
+        g_topic_cursor.store(0);
+        g_next_topic.store(1);
+        STATS.total.store(0);
         return 0;
     }
-    fs::create_directories(CFG.db_dir);
     Response m = b2_request("GET", "manifest.json");
-    std::vector<int> cats;
+    long long cursor = -1, total = -1;
     if (m.status == 200) {
-        for (long long id : ids_after(m.body, "\"id\":"))
-            if (id > 0 && id < 1000) cats.push_back(int(id));
-        LOG("b2: metadata manifest has %zu categories", cats.size());
-    } else if (m.status == 403) {
-        LOG("b2: metadata GET denied (likely download cap); skipping B2 "
-            "metadata and discovering categories from Scratch");
-    } else if (m.status == 404) {
-        LOG("b2: no manifest yet; discovering categories from Scratch");
-    } else {
+        cursor = json_integer(m.body, "last_topic_id");
+        total = json_integer(m.body, "total");
+    } else if (m.status != 404 && m.status != 403) {
         LOG("b2: manifest GET %ld curl(%ld): %s", m.status,
             m.curl_code, m.error.c_str());
         return -1;
     }
-
-    // counter.txt is tiny; retain its value for observability only. It is
-    // NOT used as the local post count because none of those DB rows were
-    // downloaded into this instance.
-    Response counter = b2_request("GET", "counter.txt");
-    if (counter.status == 200) {
-        const long long previous = std::max(0LL,
-            std::strtoll(trim(counter.body).c_str(), nullptr, 10));
-        g_b2_previous_total.store(previous);
-        LOG("b2: previous snapshot counter=%lld; local DB rebuild starts at 0",
-            previous);
-    } else {
-        LOG("b2: counter metadata unavailable (HTTP %ld); continuing",
-            counter.status);
+    Response c = b2_request("GET", "counter.txt");
+    if (cursor < 0 || total < 0) {
+        LOG("b2: no v2 topic checkpoint (manifest=%ld counter=%ld); "
+            "legacy counter cannot safely pair with a topic cursor; "
+            "starting clean at topic 1; old DB objects ignored",
+            m.status, c.status);
+        cursor = 0;
+        total = 0;
     }
-
-    {
-        std::lock_guard<std::mutex> lk(g_categories_mu);
-        g_categories = cats;
-    }
-    LOG("b2: metadata-only startup; skipped all %zu category DB downloads",
-        cats.size());
+    g_topic_cursor.store(cursor);
+    g_next_topic.store(cursor + 1);
+    STATS.total.store(total);
+    g_b2_previous_total.store(total);
+    LOG("b2: restored metadata only: last_topic_id=%lld total=%lld; "
+        "no DB files requested", cursor, total);
     return 0;
 }
-// Enumerate one category. Backfill mode resumes from the persisted
-// page checkpoint; topics are inserted into the persistent queue
-// BEFORE the checkpoint advances, so a restart loses nothing.
-// Returns true only when enumeration is complete. A fetch failure
-// returns false and the caller retries the same category later --
-// the old code broke out, flipped to reindex after one failed cycle,
-// and never backfilled again (queue 0, pps 0, phase reindex).
-static bool producer_cat(int cat, bool backfill) {
-    int start_page = 1;
-    if (backfill) {
-        std::string cp = meta_get(cat, "category_page");
-        if (cp == "done") return true;
-        if (!cp.empty()) start_page = std::max(1, std::atoi(cp.c_str()));
+
+// Fetch every page of one topic. 404 is a deleted/nonexistent ID and counts
+// as completed; transient errors and unrecognised HTML are retried.
+static bool scan_one_topic(long long topic, long long& post_count) {
+    const std::string base = std::string(BASE) + "/discuss/topic/" +
+                             std::to_string(topic) + "/";
+    Response first = fetch(base);
+    if (first.status == 404) { post_count = 0; return true; }
+    if (first.status != 200) return false;
+    const std::string title = parse_title(first.body);
+    std::vector<Post> posts = parse_posts(first.body, topic, 0, 1, title);
+    if (posts.empty()) {
+        LOG("topic %lld returned HTTP 200 with no parsed posts (body=%zu); retrying",
+            topic, first.body.size());
+        return false;
     }
-    int last_page = backfill ? INT_MAX : 5;
-    for (int page = start_page; page <= last_page; ++page) {
-        while (QUEUE.size() > 600)
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-        STATS.category = cat;
-        STATS.page = page;
-        std::string url = std::string(BASE) + "/discuss/" +
-                          std::to_string(cat) + "/?page=" +
-                          std::to_string(page);
-        Response r;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            r = fetch(url);
-            if (r.status == 200) break;
-            std::this_thread::sleep_for(
-                std::chrono::seconds(3 * (attempt + 1)));
-        }
-        if (r.status != 200) {
-            if (backfill)
-                meta_set(cat, "category_page", std::to_string(page));
-            LOG("category %d page %d fetch failed (%ld), will retry "
-                "backfill later", cat, page, r.status);
-            return false;
-        }
-            std::vector<long long> topics = ids_after(r.body, "/discuss/topic/");
-        if (topics.empty()) {
-            if (page == 1) {
-                const long long now_ms =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        Clock::now().time_since_epoch()).count();
-                long long previous = g_last_parse_error_log_ms.load();
-                if ((previous == 0 || now_ms - previous >= 15000) &&
-                    g_last_parse_error_log_ms.compare_exchange_strong(
-                        previous, now_ms)) {
-                    LOG("category %d page 1 returned HTTP 200 but no topic IDs "
-                        "(body=%zu bytes); challenge/HTML layout suspected",
-                        cat, r.body.size());
-                }
-                return false;
-            }
-            if (backfill) meta_set(cat, "category_page", "done");
-            return true;
-        }
-        insert_topics_pending(cat, topics);
-        for (long long t : topics) {
-            if (backfill && topic_is_done(cat, t)) continue;
-            enqueue_job(cat, t, !backfill);  // reindex forces re-scrape
-        }
-        if (backfill)
-            meta_set(cat, "category_page", std::to_string(page + 1));
-        if (page >= max_page(r.body)) {
-            if (backfill) meta_set(cat, "category_page", "done");
-            LOG("category %d enumerated, total %lld, queue %zu, "
-                "pending %lld", cat, STATS.total.load(), QUEUE.size(),
-                pending_count(cat));
-            return true;
-        }
+    long long found = (long long)posts.size();
+    const int pages = std::max(1, max_page(first.body));
+    for (int page = 2; page <= pages; ++page) {
+        STATS.page.store(page);
+        Response r = fetch(base + "?page=" + std::to_string(page));
+        if (r.status != 200) return false;
+        auto page_posts = parse_posts(r.body, topic, 0, page, title);
+        if (page_posts.empty()) return false;
+        found += (long long)page_posts.size();
     }
-    return true;  // reindex: first 5 pages done
+    post_count = found;
+    return true;
 }
 
-// Phase is derived, never assumed: backfilling until every category
-// is enumerated AND its persistent topic queue is empty.
-static void refresh_phase(const std::vector<int>& cats) {
-    long long pending = 0;
-    bool all_done = true;
-    for (int cat : cats) {
-        pending += pending_count(cat);
-        if (meta_get(cat, "category_page") != "done") all_done = false;
+// Advance only through contiguous completed IDs. Counts and cursor therefore
+// describe the same completed prefix if the service restarts mid-scan.
+static void complete_topic_id(long long topic, long long posts) {
+    std::lock_guard<std::mutex> lk(g_topic_progress_mu);
+    g_completed_topic_posts.emplace(topic, posts);
+    long long cursor = g_topic_cursor.load();
+    for (;;) {
+        auto it = g_completed_topic_posts.find(cursor + 1);
+        if (it == g_completed_topic_posts.end()) break;
+        const long long added = it->second;
+        g_completed_topic_posts.erase(it);
+        ++cursor;
+        if (added > 0) {
+            STATS.total.fetch_add(added);
+            STATS.bump_posts(added);
+        }
+        STATS.topics_done.fetch_add(1);
     }
-    (void)pending;
-    if (STATS.get_phase() != "b2-sync")
-        STATS.set_phase(all_done && pending == 0 ? "reindex"
-                                                 : "backfilling");
+    g_topic_cursor.store(cursor);
+}
+
+static void topic_worker_loop() {
+    for (;;) {
+        const long long topic = g_next_topic.fetch_add(1);
+        STATS.category.store((int)(topic % INT_MAX));
+        long long posts = 0;
+        while (!scan_one_topic(topic, posts)) {
+            STATS.errors.fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+        }
+        complete_topic_id(topic, posts);
+    }
 }
 
 static void producer_loop() {
     STATS.running = true;
-    std::vector<int> cats = categories_snapshot();
-    while (cats.empty()) {
-        STATS.set_phase("categories");
-        Response r = fetch(std::string(BASE) + "/discuss/");
-        if (r.status == 200) {
-            for (long long id : ids_after(r.body, "/discuss/"))
-                if (id > 0 && id < 1000) cats.push_back(int(id));
-            std::sort(cats.begin(), cats.end());
-            cats.erase(std::unique(cats.begin(), cats.end()), cats.end());
-        }
-        if (cats.empty()) {
-            LOG("no categories yet (status %ld), retrying", r.status);
-            std::this_thread::sleep_for(std::chrono::seconds(20));
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_categories_mu);
-        g_categories = cats;
-    }
-    long long total = 0;
-    for (int cat : cats) {
-        CatDb* c = open_cat(cat);
-        if (c) total += c->count;
-        // Legacy DBs (pre persistent queue) have category_page
-        // checkpoints/"done" for topics that only ever lived in the
-        // in-memory queue and were lost on restart. Reset enumeration
-        // once; topics already scraped are skipped via topics.done /
-        // post counts, so this re-queues exactly what was lost.
-        if (meta_get(cat, "queue_v2") != "1") {
-            meta_set(cat, "category_page", "1");
-            meta_set(cat, "queue_v2", "1");
-            LOG("category %d: legacy checkpoint reset, re-enumerating "
-                "into persistent queue", cat);
-        }
-    }
-    STATS.total = total;
-    {
-        long long pending = 0;
-        for (int cat : cats) pending += pending_count(cat);
-        STATS.pending_topics = pending;
-    }
-    LOG("resumed with %lld posts across %zu categories", total, cats.size());
-    STATS.set_phase("backfilling");
-    refresh_phase(cats);
-    // Four producers keep category pages flowing into the persistent queue.
-    // Their network waits mostly overlap with post workers.
-    const int P = 4;
-    std::vector<std::thread> th;
-    for (int i = 0; i < P; ++i) {
-        th.emplace_back([&, i] {
-            for (;;) {
-                bool backfill_left = false;
-                for (size_t k = i; k < cats.size(); k += P) {
-                    int cat = cats[k];
-                    // Requeue persisted pending topics (startup /
-                    // failed scrapes). Dedupe makes this safe to
-                    // repeat while workers are busy.
-                    for (long long t : pending_topics(cat, 2000))
-                        enqueue_job(cat, t);
-                    if (meta_get(cat, "category_page") != "done") {
-                        backfill_left = true;
-                        producer_cat(cat, true);
-                    } else if (pending_count(cat) > 0) {
-                        backfill_left = true;
-                    }
-                }
-                refresh_phase(cats);
-                if (backfill_left) {
-                    // Still backfilling: short pause, then retry
-                    // failed categories / requeue failed topics.
-                    // Never fall through to the reindex loop.
-                    std::this_thread::sleep_for(
-                        std::chrono::seconds(QUEUE.size() > 4000 ? 20 : 5));
-                    continue;
-                }
-                // Backfill complete for this stripe: reindex newest
-                // pages for new posts, then re-check.
-                for (size_t k = i; k < cats.size(); k += P)
-                    producer_cat(cats[k], false);
-                refresh_phase(cats);
-                std::this_thread::sleep_for(std::chrono::seconds(60));
-            }
-        });
-    }
-    for (auto& t : th) t.join();
+    STATS.set_phase("topic-id-scan");
+    const int workers = std::max(1, std::min(CFG.workers, 40));
+    LOG("topic-ID crawler starting at %lld with %d workers; "
+        "fetching /discuss/topic/N/ and every ?page=N; no local DB",
+        g_next_topic.load(), workers);
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (int i = 0; i < workers; ++i)
+        threads.emplace_back(topic_worker_loop);
+    for (auto& thread : threads) thread.join();
 }
 
 static void telemetry_loop() {
