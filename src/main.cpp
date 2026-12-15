@@ -114,6 +114,12 @@ static size_t find_from(const std::string& s, const char* needle, size_t from = 
                                needle, std::strlen(needle));
     return p ? size_t(p - s.data()) : std::string::npos;
 }
+static size_t find_from(std::string_view s, const char* needle, size_t from = 0) {
+    if (from >= s.size()) return std::string::npos;
+    const char* p = simd_find(s.data() + from, s.size() - from,
+                               needle, std::strlen(needle));
+    return p ? size_t(p - s.data()) : std::string::npos;
+}
 static std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? "" : s.substr(a, b - a + 1);
@@ -1443,21 +1449,13 @@ static void mark_topic_done(int cat, long long topic) {
     CatDb* c = open_cat(cat);
     if (!c) return;
     std::lock_guard<std::mutex> lk(c->mu);
-    sqlite3_stmt* chk = nullptr;
-    sqlite3_prepare_v2(c->db, "SELECT done FROM topics WHERE id=?",
-                       -1, &chk, nullptr);
-    sqlite3_bind_int64(chk, 1, topic);
-    bool was_pending = chk && sqlite3_step(chk) == SQLITE_ROW &&
-                       sqlite3_column_int(chk, 0) == 0;
-    sqlite3_finalize(chk);
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(c->db,
-        "INSERT INTO topics(id,category_id,done) VALUES(?,?,1) "
-        "ON CONFLICT(id) DO UPDATE SET done=1",
+        "UPDATE topics SET done=1 WHERE id=? AND done=0",
         -1, &st, nullptr);
     sqlite3_bind_int64(st, 1, topic);
-    sqlite3_bind_int(st, 2, cat);
     sqlite3_step(st);
+    bool was_pending = sqlite3_changes(c->db) > 0;
     sqlite3_finalize(st);
     c->dirty = true;
     if (was_pending) STATS.pending_topics--;
@@ -1870,8 +1868,8 @@ static std::string strip_tags(const std::string& html, bool bbcode) {
 static std::vector<Post> parse_posts(const std::string& html, long long topic,
                                      int cat, int page,
                                      const std::string& title) {
-    std::vector<Post> posts;
-    std::vector<size_t> starts;
+    std::vector<Post> posts; posts.reserve(20);
+    std::vector<size_t> starts; starts.reserve(20);
     size_t pos = 0;
     while ((pos = find_from(html, "id=\"p", pos)) != std::string::npos) {
         size_t i = pos + 5;
@@ -1882,9 +1880,9 @@ static std::vector<Post> parse_posts(const std::string& html, long long topic,
     for (size_t s = 0; s < starts.size(); ++s) {
         size_t begin = starts[s];
         size_t end = s + 1 < starts.size() ? starts[s + 1] : html.size();
-        std::string box = html.substr(begin, end - begin);
+        std::string_view box(html.data() + begin, end - begin);
         Post p;
-        p.id = std::atoll(box.c_str() + 5);
+        p.id = std::atoll(box.data() + 5);
         p.topic_id = topic;
         p.category_id = cat;
         p.topic_title = title;
@@ -1895,29 +1893,103 @@ static std::vector<Post> parse_posts(const std::string& html, long long topic,
             size_t gt = box.find('>', u);
             size_t lt = gt == std::string::npos ? gt : box.find('<', gt);
             if (gt != std::string::npos && lt != std::string::npos)
-                p.author = trim(strip_tags(box.substr(gt, lt - gt), false));
+                p.author = trim(strip_tags(std::string(box.substr(gt, lt - gt)), false));
         }
         size_t d = find_from(box, "/discuss/post/");
         if (d != std::string::npos) {
             size_t gt = box.find('>', d);
             size_t lt = gt == std::string::npos ? gt : box.find('<', gt);
             if (gt != std::string::npos && lt != std::string::npos)
-                p.created_at = trim(box.substr(gt + 1, lt - gt - 1));
+                p.created_at = trim(std::string(box.substr(gt + 1, lt - gt - 1)));
         }
         size_t body_at = find_from(box, "postmsg");
         if (body_at == std::string::npos) body_at = find_from(box, "entry-content");
         std::string body_html = body_at == std::string::npos
-                                    ? box : box.substr(body_at);
+                                    ? std::string(box)
+                                    : std::string(box.substr(body_at));
         size_t sig = find_from(body_html, "postsignature");
         if (sig != std::string::npos) body_html = body_html.substr(0, sig);
         size_t gt = body_html.find('>');
         if (gt != std::string::npos) body_html = body_html.substr(gt + 1);
-        p.body_html = body_html;
-        p.body_text = strip_tags(body_html, false);
-        p.body_bbcode = strip_tags(body_html, true);
+        p.body_html = std::move(body_html);
+        auto formats = strip_tags_pair(p.body_html);
+        p.body_text = std::move(formats.first);
+        p.body_bbcode = std::move(formats.second);
         posts.push_back(std::move(p));
     }
     return posts;
+}
+static std::pair<std::string, std::string>
+strip_tags_pair(const std::string& html) {
+    std::string plain, bbcode;
+    plain.reserve(html.size());
+    bbcode.reserve(html.size() + 128);
+    auto both = [&](const char* s) { plain += s; bbcode += s; };
+    auto attr = [](std::string_view tag, std::string_view key) {
+        size_t p = tag.find(key);
+        if (p == std::string_view::npos) return std::string();
+        p = tag.find('"', p);
+        if (p == std::string_view::npos) return std::string();
+        size_t q = tag.find('"', p + 1);
+        return q == std::string_view::npos
+            ? std::string() : std::string(tag.substr(p + 1, q - p - 1));
+    };
+    for (size_t i = 0; i < html.size();) {
+        if (html[i] != '<') {
+            plain += html[i]; bbcode += html[i++]; continue;
+        }
+        size_t end = html.find('>', i);
+        if (end == std::string::npos) break;
+        std::string_view tag(html.data() + i + 1, end - i - 1);
+        bool closing = !tag.empty() && tag.front() == '/';
+        size_t n = closing ? 1 : 0, start = n;
+        while (n < tag.size() &&
+               std::isalnum(static_cast<unsigned char>(tag[n]))) ++n;
+        std::string name;
+        name.reserve(n - start);
+        for (size_t j = start; j < n; ++j)
+            name += char(std::tolower(static_cast<unsigned char>(tag[j])));
+        if (name == "br" || name == "p" || name == "div" || name == "li") {
+            both("\n");
+        } else if (name == "strong" || name == "b") {
+            bbcode += closing ? "[/b]" : "[b]";
+        } else if (name == "em" || name == "i") {
+            bbcode += closing ? "[/i]" : "[i]";
+        } else if (name == "u") {
+            bbcode += closing ? "[/u]" : "[u]";
+        } else if (name == "s") {
+            bbcode += closing ? "[/s]" : "[s]";
+        } else if (name == "code") {
+            bbcode += closing ? "[/code]" : "[code]";
+        } else if (name == "blockquote") {
+            bbcode += closing ? "[/quote]\n" : "[quote]";
+        } else if (name == "a") {
+            if (closing) bbcode += "[/url]";
+            else {
+                std::string href = attr(tag, "href");
+                if (!href.empty() && href[0] == '/') href = BASE + href;
+                bbcode += "[url=" + href + "]";
+            }
+        } else if (name == "img" && !closing) {
+            std::string image = attr(tag, "src");
+            if (image.rfind("//", 0) == 0) image = "https:" + image;
+            else if (!image.empty() && image[0] == '/') image = BASE + image;
+            if (!image.empty()) bbcode += "[img]" + image + "[/img]";
+        }
+        i = end + 1;
+    }
+    auto clean = [](std::string& value) {
+        std::string compact; compact.reserve(value.size());
+        int nl = 0;
+        for (char ch : value) {
+            if (ch == '\n') { if (++nl > 2) continue; }
+            else nl = 0;
+            compact += ch;
+        }
+        value = trim(html_unescape(compact));
+    };
+    clean(plain); clean(bbcode);
+    return {std::move(plain), std::move(bbcode)};
 }
 static std::string parse_title(const std::string& html) {
     size_t h = find_from(html, "<h1");
