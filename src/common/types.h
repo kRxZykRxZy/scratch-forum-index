@@ -15,6 +15,7 @@ struct Config {
     std::string db_dir;
     long rps;
     int workers;
+    int producer_threads;
     long b2_sync_seconds;
     long b2_meta_sync_seconds;
     long b2_max_categories;

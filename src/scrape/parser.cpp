@@ -63,6 +63,23 @@ static std::string extract_div(const std::string& html, size_t open) {
     return html.substr(gt + 1, std::min<size_t>(html.size() - gt - 1, 20000));
 }
 
+int parse_category_pages(const std::string& html) {
+    int pages = 1;
+    size_t pag = find_from(html, "class=\"pagination\"");
+    if (pag != std::string::npos) {
+        size_t end = find_from(html, "</ul>", pag);
+        std::string block = html.substr(
+            pag, end == std::string::npos ? html.size() - pag : end - pag);
+        size_t p = 0;
+        while ((p = find_from(block, "?page=", p)) != std::string::npos) {
+            long long n = digits_after(block, p + 6);
+            if (n > pages) pages = int(n);
+            p += 6;
+        }
+    }
+    return pages;
+}
+
 std::string parse_title(const std::string& html) {
     size_t p = find_from(html, "<title>");
     if (p != std::string::npos) {

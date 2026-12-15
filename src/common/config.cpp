@@ -8,6 +8,8 @@ Config::Config() {
     db_dir = envs("DB_DIR", "/tmp/db");
     rps = std::max(1L, std::min(envl("SCRAPE_RPS", 200), 1000L));
     workers = int(std::max(1L, std::min(envl("WORKERS", 32), 128L)));
+    producer_threads =
+        int(std::max(1L, std::min(envl("PRODUCER_THREADS", 4), 16L)));
     b2_sync_seconds = std::max(30L, envl("B2_SYNC_SECONDS", 300));
     b2_meta_sync_seconds = std::max(60L, envl("B2_META_SYNC_SECONDS", 600));
     b2_max_categories = std::max(1L, std::min(envl("B2_MAX_CATEGORIES", 4), 64L));

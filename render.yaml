@@ -9,6 +9,8 @@ services:
         value: "200"
       - key: WORKERS
         value: "32"
+      - key: PRODUCER_THREADS
+        value: "4"
       - key: DB_DIR
         value: /tmp/db
       - key: B2_BUCKET

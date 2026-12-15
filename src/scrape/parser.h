@@ -19,4 +19,5 @@ struct TopicPage {
 TopicPage parse_topic_page(const std::string& html, long long topic_id,
                            int category_id);
 std::vector<TopicRef> parse_category(const std::string& html);
+int parse_category_pages(const std::string& html);
 std::string parse_title(const std::string& html);
