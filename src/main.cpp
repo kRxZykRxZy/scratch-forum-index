@@ -1507,7 +1507,9 @@ static bool b2_ready() {
 static std::mutex g_b2_mu;
 static std::string g_b2_last_error;
 static long long g_b2_last_ok_epoch = 0;  // unix seconds, 0 = never
+static std::atomic<long> g_b2_last_status{0};
 static void b2_note(bool ok, const std::string& what, const Response& r) {
+    g_b2_last_status.store(r.status);
     std::lock_guard<std::mutex> lk(g_b2_mu);
     if (ok) {
         g_b2_last_ok_epoch = (long long)std::time(nullptr);
@@ -2418,11 +2420,13 @@ int main() {
     for (int i = 0;; ++i) {
         int pulled = b2_pull();
         if (pulled >= 0) break;
-        if (i >= 4) {
-            // Never overwrite B2 with empty local DBs after a failed
-            // pull (403 etc.): disable sync for this instance.
+        const long status = g_b2_last_status.load();
+        // Permanent 4xx errors cannot recover by retrying every 10 seconds.
+        // Keep scraping online in local-only mode; transient errors retry.
+        if ((status >= 400 && status < 500 && status != 429) || i >= 4) {
             g_b2_sync_disabled = true;
-            LOG("b2: pull failed repeatedly, sync disabled this run");
+            LOG("b2: pull unavailable (HTTP %ld), sync disabled this run; "
+                "scraper continuing local-only", status);
             break;
         }
         std::this_thread::sleep_for(std::chrono::seconds(10));
