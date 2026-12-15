@@ -1031,7 +1031,8 @@ static void parse_geonode(const std::string& body,
 static bool b2_ready();
 static Response b2_request(const std::string& method,
                            const std::string& key,
-                           const std::string* payload = nullptr);
+                           const std::string* payload = nullptr,
+                           const std::string* download_path = nullptr);
 static bool geonix_refresh() {
     bool proven_seeded = false;
     // Instant seed from proven proxies saved to B2 last run, so a
@@ -1692,7 +1693,7 @@ static Response b2_request_once(const std::string& method,
 static Response b2_request(const std::string& method,
                            const std::string& key,
                            const std::string* payload,
-                           const std::string* download_path = nullptr) {
+                           const std::string* download_path) {
     long attempts = std::max(1L, std::min(8L, CFG.b2_retries));
     Response r;
     for (long attempt = 1; attempt <= attempts; ++attempt) {
@@ -1778,6 +1779,7 @@ static void b2_sync_all(const std::vector<int>& cats) {
                            std::to_string(STATS.total.load()) +
                            ",\"categories\":[";
     bool first = true;
+    bool snapshots_ok = true;
     for (int cat : cats) {
         CatDb* c = open_cat(cat);
         if (!c) continue;
@@ -1798,15 +1800,41 @@ static void b2_sync_all(const std::vector<int>& cats) {
             // concurrent writers; holding it stalled inserts every sync.
             sqlite3* dest = nullptr;
             std::error_code ec; fs::remove(tmp, ec);
-            if (sqlite3_open(tmp.c_str(), &dest) == SQLITE_OK) {
+            const bool opened =
+                sqlite3_open(tmp.c_str(), &dest) == SQLITE_OK;
+            bool backup_ok = false;
+            if (opened && dest) {
                 sqlite3_backup* bk =
                     sqlite3_backup_init(dest, "main", c->db, "main");
                 if (bk) {
-                    sqlite3_backup_step(bk, -1);
-                    sqlite3_backup_finish(bk);
+                    int step_rc = SQLITE_OK;
+                    const auto deadline = Clock::now() +
+                                          std::chrono::seconds(10);
+                    while (step_rc == SQLITE_OK ||
+                           ((step_rc == SQLITE_BUSY ||
+                             step_rc == SQLITE_LOCKED) &&
+                            Clock::now() < deadline)) {
+                        step_rc = sqlite3_backup_step(bk, 256);
+                        if (step_rc == SQLITE_BUSY ||
+                            step_rc == SQLITE_LOCKED)
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(10));
+                    }
+                    const int finish_rc = sqlite3_backup_finish(bk);
+                    backup_ok = step_rc == SQLITE_DONE &&
+                                finish_rc == SQLITE_OK;
                 }
-                sqlite3_close(dest);
             }
+            if (dest) sqlite3_close(dest);
+            if (!backup_ok) {
+                snapshots_ok = false;
+                LOG("b2: SQLite snapshot %d.db incomplete; leaving it dirty",
+                    cat);
+            }
+        }
+        if (!snapshots_ok) {
+            std::error_code ec; fs::remove(tmp, ec);
+            continue;
         }
         if (b2_put_file(std::to_string(cat) + ".db", tmp)) {
             std::lock_guard<std::mutex> lk(c->mu);
@@ -1814,6 +1842,10 @@ static void b2_sync_all(const std::vector<int>& cats) {
             LOG("b2: pushed %d.db (%lld posts)", cat, count);
         }
         std::error_code ec; fs::remove(tmp, ec);
+    }
+    if (!snapshots_ok) {
+        LOG("b2: manifest not updated because one or more snapshots failed");
+        return;
     }
     manifest += "]}";
     Response rm = b2_request("PUT", "manifest.json", &manifest);
