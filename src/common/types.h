@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -224,6 +225,8 @@ private:
     long long current_topic_ = 0;
     // Posts currently in flight (post_id -> true) to avoid duplicates.
     std::unordered_map<long long, bool> in_flight_;
+    // Retry queue for failed posts (bounded to prevent infinite loops).
+    std::deque<long long> retry_queue_;
 };
 
 // Global coordinator instance.
