@@ -1855,12 +1855,14 @@ static void b2_sync_all(const std::vector<int>&) {
         LOG("b2: metadata manifest push failed (%ld); checkpoint not advanced", m.status);
         return;
     }
-    std::string counter = std::to_string(total) + "\n";
+    // counter.txt is the single startup read: line 1 = total, line 2 = cursor.
+    std::string counter = std::to_string(total) + "\n" +
+                          std::to_string(cursor) + "\n";
     Response c = b2_request("PUT", "counter.txt", &counter);
     if (c.status >= 200 && c.status < 300)
         LOG("b2: metadata checkpoint pushed cursor=%lld total=%lld", cursor, total);
     else
-        LOG("b2: counter push failed (%ld); manifest remains authoritative", c.status);
+        LOG("b2: counter push failed (%ld)", c.status);
 }
 
 static std::vector<long long> ids_after(const std::string& html,
@@ -2409,22 +2411,26 @@ static int b2_pull() {
         STATS.total.store(0);
         return 0;
     }
-    Response m = b2_request("GET", "manifest.json");
+    // One small Class-B GET only. manifest.json is written for inspection,
+    // but counter.txt carries both values needed for restart recovery.
+    Response c = b2_request("GET", "counter.txt");
     long long cursor = -1, total = -1;
-    if (m.status == 200) {
-        cursor = json_integer(m.body, "last_topic_id");
-        total = json_integer(m.body, "total");
-    } else if (m.status != 404 && m.status != 403) {
-        LOG("b2: manifest GET %ld curl(%ld): %s", m.status,
-            m.curl_code, m.error.c_str());
+    if (c.status == 200) {
+        const std::string data = trim(c.body);
+        const size_t nl = data.find('\n');
+        if (nl != std::string::npos) {
+            total = std::max(0LL, std::strtoll(data.substr(0, nl).c_str(), nullptr, 10));
+            cursor = std::max(0LL, std::strtoll(data.substr(nl + 1).c_str(), nullptr, 10));
+        }
+    } else if (c.status != 404 && c.status != 403) {
+        LOG("b2: counter GET %ld curl(%ld): %s", c.status,
+            c.curl_code, c.error.c_str());
         return -1;
     }
-    Response c = b2_request("GET", "counter.txt");
     if (cursor < 0 || total < 0) {
-        LOG("b2: no v2 topic checkpoint (manifest=%ld counter=%ld); "
-            "legacy counter cannot safely pair with a topic cursor; "
-            "starting clean at topic 1; old DB objects ignored",
-            m.status, c.status);
+        LOG("b2: no v2 topic checkpoint (counter HTTP %ld); "
+            "legacy one-line counter cannot identify a topic cursor; "
+            "starting clean at topic 1; old DB objects ignored", c.status);
         cursor = 0;
         total = 0;
     }
@@ -2433,7 +2439,7 @@ static int b2_pull() {
     STATS.total.store(total);
     g_b2_previous_total.store(total);
     LOG("b2: restored metadata only: last_topic_id=%lld total=%lld; "
-        "no DB files requested", cursor, total);
+        "one small file read, no DB files requested", cursor, total);
     return 0;
 }
 
