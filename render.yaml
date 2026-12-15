@@ -6,9 +6,11 @@ services:
     healthCheckPath: /health
     envVars:
       - key: SCRAPE_RPS
-        value: "120"
+        value: "100"
       - key: WORKERS
-        value: "36"
+        value: "16"
+      - key: DB_DIR
+        value: /tmp/db
       - key: B2_BUCKET
         value: scratch-indexer
       - key: B2_ENDPOINT
