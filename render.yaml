@@ -9,8 +9,6 @@ services:
         value: "120"
       - key: WORKERS
         value: "36"
-      - key: DB_DIR
-        value: /tmp/db
       - key: B2_BUCKET
         value: scratch-indexer
       - key: B2_ENDPOINT
@@ -18,7 +16,7 @@ services:
       - key: B2_REGION
         value: us-east-005
       - key: B2_SYNC_SECONDS
-        value: "300"
+        value: "60"
       - key: PROXIES
         value: "0"
       - key: WARP
