@@ -2769,9 +2769,11 @@ int main() {
     for (const auto& entry : fs::directory_iterator(CFG.db_dir)) {
         if (!entry.is_regular_file()) continue;
         const std::string name = entry.path().filename().string();
-        if (name.size() >= 7 &&
-            (name.compare(name.size() - 7, 7, ".upload") == 0 ||
-             name.compare(name.size() - 9, 9, ".download") == 0)) {
+        const bool upload_tmp = name.size() >= 7 &&
+            name.compare(name.size() - 7, 7, ".upload") == 0;
+        const bool download_tmp = name.size() >= 9 &&
+            name.compare(name.size() - 9, 9, ".download") == 0;
+        if (upload_tmp || download_tmp) {
             std::error_code ec;
             fs::remove(entry.path(), ec);
         }
