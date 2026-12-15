@@ -1836,133 +1836,27 @@ static bool b2_get_file(const std::string& key, const std::string& path) {
     malloc_trim(0);
     return true;
 }
-// Snapshot each dirty category DB (sqlite backup API) and push to B2,
-// plus counter.txt + manifest.json. Called periodically + on shutdown.
-static void b2_sync_all(const std::vector<int>& cats) {
-    if (!b2_ready()) return;
-    // No phase change: sync runs every 60s and took most of the
-    // minute, masking "backfilling" in /health. b2_last_ok_ago_s
-    // already shows sync state.
-    std::string manifest = "{\"total\":" +
-                           std::to_string(STATS.total.load()) +
-                           ",\"categories\":[";
-    bool first = true;
-    bool snapshots_ok = true;
-    for (int cat : cats) {
-        CatDb* c = open_cat(cat);
-        if (!c) continue;
-        long long count;
-        bool dirty;
-        {
-            std::lock_guard<std::mutex> lk(c->mu);
-            count = c->count; dirty = c->dirty;
-        }
-        if (!first) manifest += ",";
-        first = false;
-        manifest += "{\"id\":" + std::to_string(cat) +
-                    ",\"posts\":" + std::to_string(count) + "}";
-        if (!dirty) continue;
-        // First fold the WAL into the main database and truncate it.
-        // This limits temporary-volume growth without holding the lock
-        // during the actual snapshot/upload.
-        {
-            std::lock_guard<std::mutex> lk(c->mu);
-            int log_frames = 0, checkpointed = 0;
-            int ck = sqlite3_wal_checkpoint_v2(c->db, "main",
-                SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &checkpointed);
-            if (ck != SQLITE_OK && ck != SQLITE_BUSY)
-                LOG("sqlite: WAL checkpoint %d.db returned %d", cat, ck);
-        }
-        // A SQLite backup temporarily duplicates the category database.
-        // Leave headroom rather than risk Render evicting the whole service.
-        std::error_code space_ec;
-        const auto space = fs::space(CFG.db_dir, space_ec);
-        std::error_code size_ec;
-        const auto source_bytes = fs::file_size(db_path(cat), size_ec);
-        constexpr std::uintmax_t kSnapshotHeadroom = 256ULL * 1024 * 1024;
-        if (!space_ec && !size_ec &&
-            space.available < source_bytes + kSnapshotHeadroom) {
-            snapshots_ok = false;
-            LOG("b2: skipping %d.db snapshot: only %llu bytes free, "
-                "snapshot needs about %llu plus 256 MiB safety headroom",
-                cat, (unsigned long long)space.available,
-                (unsigned long long)source_bytes);
-            continue;
-        }
-        std::string tmp = db_path(cat) + ".upload";
-        {
-            // No c->mu during backup: sqlite backup API is safe against
-            // concurrent writers; holding it stalled inserts every sync.
-            sqlite3* dest = nullptr;
-            std::error_code ec; fs::remove(tmp, ec);
-            const bool opened =
-                sqlite3_open(tmp.c_str(), &dest) == SQLITE_OK;
-            bool backup_ok = false;
-            if (opened && dest) {
-                sqlite3_backup* bk =
-                    sqlite3_backup_init(dest, "main", c->db, "main");
-                if (bk) {
-                    int step_rc = SQLITE_OK;
-                    const auto deadline = Clock::now() +
-                                          std::chrono::seconds(10);
-                    while (step_rc == SQLITE_OK ||
-                           ((step_rc == SQLITE_BUSY ||
-                             step_rc == SQLITE_LOCKED) &&
-                            Clock::now() < deadline)) {
-                        step_rc = sqlite3_backup_step(bk, 256);
-                        if (step_rc == SQLITE_BUSY ||
-                            step_rc == SQLITE_LOCKED)
-                            std::this_thread::sleep_for(
-                                std::chrono::milliseconds(10));
-                    }
-                    const int finish_rc = sqlite3_backup_finish(bk);
-                    backup_ok = step_rc == SQLITE_DONE &&
-                                finish_rc == SQLITE_OK;
-                }
-            }
-            if (dest) sqlite3_close(dest);
-            if (!backup_ok) {
-                snapshots_ok = false;
-                LOG("b2: SQLite snapshot %d.db incomplete; leaving it dirty",
-                    cat);
-            }
-        }
-        if (!snapshots_ok) {
-            std::error_code ec; fs::remove(tmp, ec);
-            continue;
-        }
-        if (b2_put_file(std::to_string(cat) + ".db", tmp)) {
-            std::lock_guard<std::mutex> lk(c->mu);
-            c->dirty = false;
-            LOG("b2: pushed %d.db (%lld posts)", cat, count);
-        }
-        std::error_code ec; fs::remove(tmp, ec);
-        if (g_b2_sync_disabled.load()) break;
-    }
-    if (g_b2_sync_disabled.load()) {
-        LOG("b2: sync stopped because B2 rejected an upload; local scraping continues");
+// Metadata-only checkpoint sync. No SQLite snapshots or database objects are
+// ever uploaded to or downloaded from B2.
+static void b2_sync_all(const std::vector<int>&) {
+    if (!b2_ready() || g_b2_sync_disabled.load()) return;
+    const long long cursor = g_topic_cursor.load();
+    const long long total = STATS.total.load();
+    std::string manifest = "{\"version\":2,\"last_topic_id\":" +
+        std::to_string(cursor) + ",\"total\":" + std::to_string(total) + "}\n";
+    Response m = b2_request("PUT", "manifest.json", &manifest);
+    if (m.status < 200 || m.status >= 300) {
+        LOG("b2: metadata manifest push failed (%ld); checkpoint not advanced", m.status);
         return;
     }
-    if (!snapshots_ok) {
-        LOG("b2: manifest not updated because one or more snapshots failed");
-        return;
-    }
-    manifest += "]}";
-    Response rm = b2_request("PUT", "manifest.json", &manifest);
-    std::string counter = std::to_string(STATS.total.load()) + "\n";
-    Response rc = b2_request("PUT", "counter.txt", &counter);
-    if (rm.status == 200 && rc.status == 200)
-        LOG("b2: sync complete, manifest+counter pushed (total %lld)",
-            STATS.total.load());
+    std::string counter = std::to_string(total) + "\n";
+    Response c = b2_request("PUT", "counter.txt", &counter);
+    if (c.status >= 200 && c.status < 300)
+        LOG("b2: metadata checkpoint pushed cursor=%lld total=%lld", cursor, total);
     else
-        LOG("b2: sync incomplete, manifest -> %ld (%s), counter -> %ld (%s)",
-            rm.status, rm.error.c_str(), rc.status, rc.error.c_str());
-    (void)0;
+        LOG("b2: counter push failed (%ld); manifest remains authoritative", c.status);
 }
 
-// ------------------------------------------------------------------ parser
-static const char* BASE = "https://scratch.mit.edu";
-// All integers following `marker` in html (e.g. /discuss/topic/123/).
 static std::vector<long long> ids_after(const std::string& html,
                                         const char* marker) {
     std::vector<long long> out;
