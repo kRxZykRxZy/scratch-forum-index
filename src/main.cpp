@@ -2534,10 +2534,10 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // Use up to 12 persistent workers. The former memory growth came from
+    // Use up to 16 persistent workers. The former memory growth came from
     // detached per-request threads and leaked thread-local CURL handles;
     // both are gone, so bounded I/O concurrency can be used safely.
-    int workers = std::max(1, std::min(CFG.workers, 12));
+    int workers = std::max(1, std::min(CFG.workers, 16));
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render Free resource limits",
             CFG.workers, workers);
