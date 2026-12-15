@@ -1842,8 +1842,12 @@ static std::unordered_map<long long, long long> g_completed_topic_posts;
 // ever uploaded to or downloaded from B2.
 static void b2_sync_all(const std::vector<int>&) {
     if (!b2_ready() || g_b2_sync_disabled.load()) return;
-    const long long cursor = g_topic_cursor.load();
-    const long long total = STATS.total.load();
+    long long cursor = 0, total = 0;
+    {
+        std::lock_guard<std::mutex> progress_lock(g_topic_progress_mu);
+        cursor = g_topic_cursor.load();
+        total = STATS.total.load();
+    }
     std::string manifest = "{\"version\":2,\"last_topic_id\":" +
         std::to_string(cursor) + ",\"total\":" + std::to_string(total) + "}\n";
     Response m = b2_request("PUT", "manifest.json", &manifest);
@@ -2483,7 +2487,17 @@ static void complete_topic_id(long long topic, long long posts) {
 
 static void topic_worker_loop() {
     for (;;) {
-        const long long topic = g_next_topic.fetch_add(1);
+        long long topic = 0;
+        for (;;) {
+            const long long next = g_next_topic.load();
+            const long long cursor = g_topic_cursor.load();
+            if (next - cursor > 512) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            topic = g_next_topic.fetch_add(1);
+            break;
+        }
         STATS.category.store((int)(topic % INT_MAX));
         long long posts = 0;
         while (!scan_one_topic(topic, posts)) {
