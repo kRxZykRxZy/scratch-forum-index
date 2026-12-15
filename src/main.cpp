@@ -2762,9 +2762,9 @@ int main() {
         LOG("SCRAPE=0, API only");
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
-    // Long-lived workers share one adaptive source request limiter.
-    // Higher overlap helps hide remote forum TTFB without per-request threads.
-    int workers = std::max(1, std::min(CFG.workers, 48));
+    // A moderate persistent pool overlaps remote TTFB without overwhelming
+    // the single WARP tunnel or the 0.15-vCPU Render Free allocation.
+    int workers = std::max(1, std::min(CFG.workers, 32));
     if (workers != CFG.workers)
         LOG("workers capped %d -> %d for Render Free resource limits",
             CFG.workers, workers);
