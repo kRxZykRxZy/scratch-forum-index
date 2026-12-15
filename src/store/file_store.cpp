@@ -39,7 +39,7 @@ bool FileStore::open(const std::string& db_dir) {
     }
 
     LOG("filestore: opened dir=%s next_post_id=%lld", db_dir_.c_str(),
-        next_post_id_.load());
+        next_post_id_);
     return true;
 }
 

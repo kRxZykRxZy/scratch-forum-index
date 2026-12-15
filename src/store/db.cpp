@@ -10,11 +10,6 @@
 #include <ctime>
 #include <string>
 
-static long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               Clock::now().time_since_epoch()).count();
-}
-
 static void set_str(std::mutex& mu, std::string& dst, const std::string& v) {
     std::lock_guard<std::mutex> lk(mu);
     dst = v;
