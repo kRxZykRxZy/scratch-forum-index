@@ -2414,6 +2414,22 @@ static void producer_loop() {
     for (auto& t : th) t.join();
 }
 
+static void telemetry_loop() {
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(15));
+        LOG("progress phase=%s posts=%lld pps=%.2f rps=%.2f requests=%lld "
+            "errors=%lld blocked=%lld timeout=%lld other=%lld queue=%d "
+            "pending=%lld effective_rps=%.1f warp=%d warp_ok=%lld warp_fail=%lld",
+            STATS.get_phase().c_str(), STATS.total.load(),
+            STATS.rate(true), STATS.rate(false), STATS.requests.load(),
+            STATS.errors.load(), STATS.err_blocked.load(),
+            STATS.err_timeout.load(), STATS.err_other.load(),
+            STATS.queue_depth.load(), STATS.pending_topics.load(),
+            LIMITER.rate(), STATS.warp_up.load() ? 1 : 0,
+            STATS.warp_ok.load(), STATS.warp_fail.load());
+    }
+}
+
 int main() {
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
     curl_global_init(CURL_GLOBAL_ALL);
@@ -2444,6 +2460,7 @@ int main() {
     if (!CFG.geonix) LOG("free proxies off (PROXIES=1 to enable); WARP %s, direct fallback", CFG.warp ? "on" : "off");
 
     std::thread(server_loop).detach();
+    std::thread(telemetry_loop).detach();
     for (int i = 0;; ++i) {
         int pulled = b2_pull();
         if (pulled >= 0) break;
