@@ -1865,60 +1865,6 @@ static std::string strip_tags(const std::string& html, bool bbcode) {
     }
     return trim(html_unescape(clean));
 }
-static std::vector<Post> parse_posts(const std::string& html, long long topic,
-                                     int cat, int page,
-                                     const std::string& title) {
-    std::vector<Post> posts; posts.reserve(20);
-    std::vector<size_t> starts; starts.reserve(20);
-    size_t pos = 0;
-    while ((pos = find_from(html, "id=\"p", pos)) != std::string::npos) {
-        size_t i = pos + 5;
-        if (i < html.size() && std::isdigit((unsigned char)html[i]))
-            starts.push_back(pos);
-        pos += 5;
-    }
-    for (size_t s = 0; s < starts.size(); ++s) {
-        size_t begin = starts[s];
-        size_t end = s + 1 < starts.size() ? starts[s + 1] : html.size();
-        std::string_view box(html.data() + begin, end - begin);
-        Post p;
-        p.id = std::atoll(box.data() + 5);
-        p.topic_id = topic;
-        p.category_id = cat;
-        p.topic_title = title;
-        p.position = (page - 1) * 20 + int(s) + 1;
-        if (!p.id) continue;
-        size_t u = find_from(box, "username");
-        if (u != std::string::npos) {
-            size_t gt = box.find('>', u);
-            size_t lt = gt == std::string::npos ? gt : box.find('<', gt);
-            if (gt != std::string::npos && lt != std::string::npos)
-                p.author = trim(strip_tags(std::string(box.substr(gt, lt - gt)), false));
-        }
-        size_t d = find_from(box, "/discuss/post/");
-        if (d != std::string::npos) {
-            size_t gt = box.find('>', d);
-            size_t lt = gt == std::string::npos ? gt : box.find('<', gt);
-            if (gt != std::string::npos && lt != std::string::npos)
-                p.created_at = trim(std::string(box.substr(gt + 1, lt - gt - 1)));
-        }
-        size_t body_at = find_from(box, "postmsg");
-        if (body_at == std::string::npos) body_at = find_from(box, "entry-content");
-        std::string body_html = body_at == std::string::npos
-                                    ? std::string(box)
-                                    : std::string(box.substr(body_at));
-        size_t sig = find_from(body_html, "postsignature");
-        if (sig != std::string::npos) body_html = body_html.substr(0, sig);
-        size_t gt = body_html.find('>');
-        if (gt != std::string::npos) body_html = body_html.substr(gt + 1);
-        p.body_html = std::move(body_html);
-        auto formats = strip_tags_pair(p.body_html);
-        p.body_text = std::move(formats.first);
-        p.body_bbcode = std::move(formats.second);
-        posts.push_back(std::move(p));
-    }
-    return posts;
-}
 static std::pair<std::string, std::string>
 strip_tags_pair(const std::string& html) {
     std::string plain, bbcode;
@@ -1990,6 +1936,60 @@ strip_tags_pair(const std::string& html) {
     };
     clean(plain); clean(bbcode);
     return {std::move(plain), std::move(bbcode)};
+}
+static std::vector<Post> parse_posts(const std::string& html, long long topic,
+                                     int cat, int page,
+                                     const std::string& title) {
+    std::vector<Post> posts; posts.reserve(20);
+    std::vector<size_t> starts; starts.reserve(20);
+    size_t pos = 0;
+    while ((pos = find_from(html, "id=\"p", pos)) != std::string::npos) {
+        size_t i = pos + 5;
+        if (i < html.size() && std::isdigit((unsigned char)html[i]))
+            starts.push_back(pos);
+        pos += 5;
+    }
+    for (size_t s = 0; s < starts.size(); ++s) {
+        size_t begin = starts[s];
+        size_t end = s + 1 < starts.size() ? starts[s + 1] : html.size();
+        std::string_view box(html.data() + begin, end - begin);
+        Post p;
+        p.id = std::atoll(box.data() + 5);
+        p.topic_id = topic;
+        p.category_id = cat;
+        p.topic_title = title;
+        p.position = (page - 1) * 20 + int(s) + 1;
+        if (!p.id) continue;
+        size_t u = find_from(box, "username");
+        if (u != std::string::npos) {
+            size_t gt = box.find('>', u);
+            size_t lt = gt == std::string::npos ? gt : box.find('<', gt);
+            if (gt != std::string::npos && lt != std::string::npos)
+                p.author = trim(strip_tags(std::string(box.substr(gt, lt - gt)), false));
+        }
+        size_t d = find_from(box, "/discuss/post/");
+        if (d != std::string::npos) {
+            size_t gt = box.find('>', d);
+            size_t lt = gt == std::string::npos ? gt : box.find('<', gt);
+            if (gt != std::string::npos && lt != std::string::npos)
+                p.created_at = trim(std::string(box.substr(gt + 1, lt - gt - 1)));
+        }
+        size_t body_at = find_from(box, "postmsg");
+        if (body_at == std::string::npos) body_at = find_from(box, "entry-content");
+        std::string body_html = body_at == std::string::npos
+                                    ? std::string(box)
+                                    : std::string(box.substr(body_at));
+        size_t sig = find_from(body_html, "postsignature");
+        if (sig != std::string::npos) body_html = body_html.substr(0, sig);
+        size_t gt = body_html.find('>');
+        if (gt != std::string::npos) body_html = body_html.substr(gt + 1);
+        p.body_html = std::move(body_html);
+        auto formats = strip_tags_pair(p.body_html);
+        p.body_text = std::move(formats.first);
+        p.body_bbcode = std::move(formats.second);
+        posts.push_back(std::move(p));
+    }
+    return posts;
 }
 static std::string parse_title(const std::string& html) {
     size_t h = find_from(html, "<h1");
