@@ -46,6 +46,7 @@
 #include <curl/curl.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
+#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #if defined(__AVX2__)
@@ -567,6 +568,13 @@ static size_t write_file_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
     file->write(ptr, static_cast<std::streamsize>(bytes));
     return *file ? bytes : 0;
 }
+static size_t read_file_cb(char* buffer, size_t size, size_t nmemb,
+                           void* userdata) {
+    auto* file = static_cast<FILE*>(userdata);
+    const size_t bytes = std::fread(buffer, 1, size * nmemb, file);
+    if (!bytes && std::ferror(file)) return CURL_READFUNC_ABORT;
+    return bytes;
+}
 struct Response {
     long status = 0;          // HTTP status, 0 = no response received
     std::string body;
@@ -1032,7 +1040,8 @@ static bool b2_ready();
 static Response b2_request(const std::string& method,
                            const std::string& key,
                            const std::string* payload = nullptr,
-                           const std::string* download_path = nullptr);
+                           const std::string* download_path = nullptr,
+                           const std::string* upload_path = nullptr);
 static bool geonix_refresh() {
     bool proven_seeded = false;
     // Instant seed from proven proxies saved to B2 last run, so a
@@ -1511,6 +1520,40 @@ static std::string sha256_hex(const std::string& data) {
     for (unsigned char b : h) { o += hex[b >> 4]; o += hex[b & 15]; }
     return o;
 }
+static bool sha256_file_hex(const std::string& path, std::string& out,
+                            curl_off_t& file_size) {
+    FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return false;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx) { std::fclose(file); return false; }
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1;
+    unsigned char buffer[64 * 1024];
+    file_size = 0;
+    while (ok) {
+        const size_t n = std::fread(buffer, 1, sizeof buffer, file);
+        if (n) {
+            ok = EVP_DigestUpdate(ctx, buffer, n) == 1;
+            file_size += static_cast<curl_off_t>(n);
+        }
+        if (n < sizeof buffer) {
+            if (std::ferror(file)) ok = false;
+            break;
+        }
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_len = 0;
+    if (ok) ok = EVP_DigestFinal_ex(ctx, digest, &digest_len) == 1;
+    EVP_MD_CTX_free(ctx);
+    std::fclose(file);
+    if (!ok || digest_len != SHA256_DIGEST_LENGTH) return false;
+    static const char* hex = "0123456789abcdef";
+    out.clear(); out.reserve(digest_len * 2);
+    for (unsigned int i = 0; i < digest_len; ++i) {
+        out += hex[digest[i] >> 4];
+        out += hex[digest[i] & 15];
+    }
+    return true;
+}
 static std::string hmac_sha256(const std::string& key,
                                const std::string& data, bool hex_out) {
     unsigned char h[EVP_MAX_MD_SIZE];
@@ -1556,7 +1599,8 @@ static Response b2_request_once(const std::string& method,
                                 const std::string& key,
                                 const std::string* payload,
                                 bool virtual_host = false,
-                                const std::string* download_path = nullptr) {
+                                const std::string* download_path = nullptr,
+                                const std::string* upload_path = nullptr) {
     // CFG.b2_endpoint is normalized to https://<host> at startup.
     std::string host = CFG.b2_endpoint;
     size_t scheme = host.find("://");
@@ -1574,7 +1618,18 @@ static Response b2_request_once(const std::string& method,
     char date[16], stamp[32];
     std::strftime(date, sizeof date, "%Y%m%d", std::gmtime(&now));
     std::strftime(stamp, sizeof stamp, "%Y%m%dT%H%M%SZ", std::gmtime(&now));
-    std::string payload_hash = sha256_hex(payload ? *payload : "");
+    std::string payload_hash;
+    curl_off_t payload_size = payload
+        ? static_cast<curl_off_t>(payload->size()) : 0;
+    if (upload_path) {
+        if (!sha256_file_hex(*upload_path, payload_hash, payload_size)) {
+            Response failed;
+            failed.error = "cannot hash B2 upload file";
+            return failed;
+        }
+    } else {
+        payload_hash = sha256_hex(payload ? *payload : "");
+    }
     std::string canonical_headers =
         "host:" + host + "\nx-amz-content-sha256:" + payload_hash +
         "\nx-amz-date:" + stamp + "\n";
@@ -1614,8 +1669,7 @@ static Response b2_request_once(const std::string& method,
         headers = curl_slist_append(
             headers, "Content-Type: application/octet-stream");
         headers = curl_slist_append(
-            headers, ("Content-Length: " +
-                      std::to_string(payload ? payload->size() : 0)).c_str());
+            headers, ("Content-Length: " + std::to_string(payload_size)).c_str());
     }
     char errbuf[CURL_ERROR_SIZE] = {};
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
@@ -1656,16 +1710,31 @@ static Response b2_request_once(const std::string& method,
     curl_easy_setopt(c, CURLOPT_NOPROXY, "*");
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    FILE* upload = nullptr;
     if (method == "PUT") {
         curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "PUT");
-        curl_easy_setopt(c, CURLOPT_POSTFIELDS,
-                         payload ? payload->data() : "");
-        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE,
-                         (curl_off_t)(payload ? payload->size() : 0));
+        if (upload_path) {
+            upload = std::fopen(upload_path->c_str(), "rb");
+            if (!upload) {
+                r.error = "cannot open B2 upload file";
+                curl_slist_free_all(headers);
+                curl_easy_cleanup(c);
+                return r;
+            }
+            curl_easy_setopt(c, CURLOPT_UPLOAD, 1L);
+            curl_easy_setopt(c, CURLOPT_READFUNCTION, read_file_cb);
+            curl_easy_setopt(c, CURLOPT_READDATA, upload);
+            curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, payload_size);
+        } else {
+            curl_easy_setopt(c, CURLOPT_POSTFIELDS,
+                             payload ? payload->data() : "");
+            curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE, payload_size);
+        }
     } else {
         curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
     }
     CURLcode rc = curl_easy_perform(c);
+    if (upload) std::fclose(upload);
     if (download.is_open()) {
         download.flush();
         if (!download) {
@@ -1693,12 +1762,14 @@ static Response b2_request_once(const std::string& method,
 static Response b2_request(const std::string& method,
                            const std::string& key,
                            const std::string* payload,
-                           const std::string* download_path) {
+                           const std::string* download_path,
+                           const std::string* upload_path) {
     long attempts = std::max(1L, std::min(8L, CFG.b2_retries));
     Response r;
     for (long attempt = 1; attempt <= attempts; ++attempt) {
         r = b2_request_once(method, key, payload,
-                            attempt % 2 == 0, download_path);  // alternate host style
+                            attempt % 2 == 0, download_path,
+                            upload_path);  // alternate host style
         bool ok = r.status >= 200 && r.status < 300;
         bool transient = r.status == 0 || r.status == 429 || r.status >= 500;
         if (ok) {
@@ -1726,23 +1797,12 @@ static bool read_file(const std::string& path, std::string& out) {
     return true;
 }
 static bool b2_put_file(const std::string& key, const std::string& path) {
-    bool ok = false;
-    {
-        std::string data;
-        if (!read_file(path, data)) {
-            LOG("b2 put %s: cannot read %s", key.c_str(), path.c_str());
-            return false;
-        }
-        Response r = b2_request("PUT", key, &data);
-        if (r.status != 200)
-            LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
-                r.curl_code, r.error.c_str());
-        ok = r.status == 200;
-    }
-    // Large SQLite files are copied into strings for SigV4. Return freed
-    // arenas to the 512 MiB Render container after the transfer completes.
+    Response r = b2_request("PUT", key, nullptr, nullptr, &path);
+    if (r.status != 200)
+        LOG("b2 put %s failed -> %ld curl(%ld): %s", key.c_str(), r.status,
+            r.curl_code, r.error.c_str());
     malloc_trim(0);
-    return ok;
+    return r.status == 200;
 }
 static bool b2_get_file(const std::string& key, const std::string& path) {
     const std::string tmp = path + ".download";
