@@ -53,7 +53,7 @@ static std::string health_json() {
     // File-store: posts come from FILE_STORE.post_count() (atomic file count).
     addn("posts", FILE_STORE.post_count());
     addn("topics", 0); // not tracked in file-store mode
-    addn("topics_done", 0);
+    addn("topics_done", STATS.topics_done);
     addn("pending_topics", 0);
     addn("known", 0);
     addn("max_post", 0);
@@ -76,6 +76,7 @@ static std::string health_json() {
     addn("workers_cfg", CFG.workers);
     addn("rps_cap", (long long)LIMITER.rate());
     addn("rps_cfg", CFG.rps);
+    addb("running", STATS.running.load());
     adds("phase", STATS.get_phase());
     addn("uptime", uptime);
     addb("warp_up", STATS.warp_up);

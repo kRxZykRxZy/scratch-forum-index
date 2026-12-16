@@ -167,16 +167,39 @@ ScrapeResult scrape_topic(const Job& job) {
 }
 
 void scraper_loop(int worker_id) {
-    STATS.workers++;
+    struct WorkerCountGuard {
+        ~WorkerCountGuard() {
+            STATS.workers.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } worker_count_guard;
+
+    STATS.workers.fetch_add(1, std::memory_order_relaxed);
     LOG("topic scraper worker %d started", worker_id);
 
     while (COORDINATOR.is_running()) {
         Job job;
         if (!COORDINATOR.next_job(job)) break;
 
-        ++STATS.inflight;
-        ScrapeResult result = scrape_topic(job);
-        --STATS.inflight;
+        STATS.inflight.fetch_add(1, std::memory_order_relaxed);
+        ScrapeResult result;
+        try {
+            result = scrape_topic(job);
+        } catch (const std::exception& e) {
+            STATS.inflight.fetch_sub(1, std::memory_order_relaxed);
+            ++STATS.errors;
+            LOG("worker %d: exception scraping topic %lld: %.160s",
+                worker_id, job.topic_id, e.what());
+            COORDINATOR.report_fail(job.topic_id, 0);
+            continue;
+        } catch (...) {
+            STATS.inflight.fetch_sub(1, std::memory_order_relaxed);
+            ++STATS.errors;
+            LOG("worker %d: unknown exception scraping topic %lld",
+                worker_id, job.topic_id);
+            COORDINATOR.report_fail(job.topic_id, 0);
+            continue;
+        }
+        STATS.inflight.fetch_sub(1, std::memory_order_relaxed);
 
         if (result.ok || result.status == 404) {
             COORDINATOR.report_done(

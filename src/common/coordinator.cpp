@@ -34,6 +34,7 @@ void Coordinator::stop() {
     std::lock_guard<std::mutex> lk(mu_);
     running_ = false;
     stopped_ = true;
+    STATS.running = false;
     cv_.notify_all();
 }
 
@@ -76,6 +77,8 @@ bool Coordinator::next_job(Job& job) {
         if (!topics_remain && retry_queue_.empty() && in_flight_.empty()) {
             stopped_ = true;
             running_ = false;
+            STATS.running = false;
+            STATS.set_phase("completed");
             cv_.notify_all();
             return false;
         }
@@ -127,6 +130,7 @@ void Coordinator::report_fail(long long topic_id, long status) {
     if (status == 401 || status == 403 || status == 407 || status == 429) {
         running_ = false;
         stopped_ = true;
+        STATS.running = false;
         STATS.set_phase("origin_blocked");
         LOG("coordinator: paused at topic %lld after origin HTTP %ld",
             topic_id, status);
