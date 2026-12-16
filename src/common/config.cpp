@@ -14,8 +14,6 @@ Config::Config() {
     b2_meta_sync_seconds = std::max(60L, envl("B2_META_SYNC_SECONDS", 600));
     b2_max_categories = std::max(1L, std::min(envl("B2_MAX_CATEGORIES", 4), 64L));
 
-    // B2 names stay supported. S3_* aliases let the same binary use
-    // Cloudflare R2 or another S3-compatible store without a rebuild.
     b2_bucket = normalize_b2_bucket(
         envs("B2_BUCKET", envs("S3_BUCKET", "scratch-indexer")));
     b2_endpoint = normalize_b2_endpoint(
@@ -34,15 +32,15 @@ Config::Config() {
 
     warp = envl("WARP", 1) != 0;
     warp_port = std::max(1L, std::min(envl("WARP_PORT", 1080), 65000L));
-    warp_tunnels = int(std::max(1L, std::min(envl("WARP_TUNNELS", 1), 8L)));
+    // Render Free has one small CPU allocation. A single tunnel avoids
+    // parallel wgcf registrations which repeatedly rate-limit each other.
+    warp_tunnels = 1;
     warp_rotate_fails = std::max(1L, envl("WARP_ROTATE_FAILS", 30));
     warp_min_rotate_s = std::max(10L, envl("WARP_MIN_ROTATE_S", 60));
     proxy_urls = envs("PROXY_URLS");
     cors_lol_key = envs("CORS_LOL_KEY", envs("CORS_LOL_API_KEY"));
     scrape = envl("SCRAPE", 1) != 0;
 
-    // Body storage is the largest CPU and disk cost. The live API only
-    // serves counts and health, so the default is metadata-only.
     store_bodies = envb("STORE_BODIES", false);
     store_html = envb("STORE_HTML", false);
     store_bbcode = envb("STORE_BBCODE", false);
@@ -56,15 +54,9 @@ Config::Config() {
         1L, std::min(envl("REINDEX_TOPICS_PER_CATEGORY", 25), 200L));
     direct_sample = envb("DIRECT_SAMPLE", true);
 
-    // --- File-based storage architecture ---
-    // Sync local JSONL files to S3/B2 every N seconds (default 60).
     file_sync_seconds = std::max(10L, envl("FILE_SYNC_SECONDS", 60));
-    // After a successful S3 sync, delete local JSONL files.
     file_delete_after_sync = envb("FILE_DELETE_AFTER_SYNC", true);
-    // Central coordinator assigns sequential post IDs to workers.
     coordinator_enabled = envb("COORDINATOR_ENABLED", true);
-    // Start scraping from this post ID (1 = from the beginning).
     start_post_id = std::max(1LL, (long long)envl("START_POST_ID", 1));
-    // Maximum post ID to scrape (0 = unlimited).
     max_post_id = std::max(0LL, (long long)envl("MAX_POST_ID", 0));
 }

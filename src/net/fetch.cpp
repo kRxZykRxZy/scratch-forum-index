@@ -45,8 +45,7 @@ static CURL* get_curl() {
         curl_easy_setopt(tl_curl.handle, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_TIMEOUT, 25L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(tl_curl.handle, CURLOPT_IPRESOLVE,
-                         CURL_IPRESOLVE_V4);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
         curl_easy_setopt(tl_curl.handle, CURLOPT_HTTP_VERSION,
                          CURL_HTTP_VERSION_2TLS);
         curl_easy_setopt(tl_curl.handle, CURLOPT_USERAGENT,
@@ -96,6 +95,7 @@ Response fetch_route_h(const std::string& url, const std::string& proxy_url,
     }
     for (const auto& h : extra_headers)
         headers = curl_slist_append(headers, h.c_str());
+
     Response r;
     r.body.reserve(65536);
     bool via_proxy = !proxy_url.empty() && proxy_url != "corslol";
@@ -108,28 +108,29 @@ Response fetch_route_h(const std::string& url, const std::string& proxy_url,
                                : (via_warp ? 10L : !via_proxy ? 15L : 7L));
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, timeout_s ? 0L : 1024L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, timeout_s ? 0L : 6L);
-    if (proxy_url.rfind("https://", 0) == 0) {
-        curl_easy_setopt(c, CURLOPT_PROXY_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(c, CURLOPT_PROXY_SSL_VERIFYHOST, 0L);
-    }
+    // Keep libcurl's default TLS verification enabled for HTTPS proxies.
     curl_easy_setopt(c, CURLOPT_URL, target.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
     curl_easy_setopt(c, CURLOPT_PROXY,
                      (proxy_url.empty() || proxy_url == "corslol")
-                         ? ""
-                         : proxy_url.c_str());
-    if (method == "PUT") {
-        curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "PUT");
-        curl_easy_setopt(c, CURLOPT_POSTFIELDS,
-                         payload ? payload->data() : "");
+                         ? "" : proxy_url.c_str());
+    if (method == "PUT" || method == "POST") {
+        if (method == "PUT") curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "PUT");
+        else curl_easy_setopt(c, CURLOPT_POST, 1L);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, payload ? payload->data() : "");
         curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE,
                          (curl_off_t)(payload ? payload->size() : 0));
+    } else if (method == "DELETE") {
+        curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "DELETE");
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, nullptr);
     } else {
         curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, nullptr);
         curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(c, CURLOPT_POST, 0L);
     }
+
     char errbuf[CURL_ERROR_SIZE] = {};
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     auto t0 = Clock::now();
@@ -180,6 +181,12 @@ static void note_result(const Proxy& route, const Response& r) {
     }
 }
 
+static bool should_stop_retrying(long status) {
+    // HTTP access/rate-limit responses are explicit signals from the
+    // origin. Do not immediately retry the same URL through more routes.
+    return status == 401 || status == 403 || status == 407 || status == 429;
+}
+
 Response fetch(const std::string& url, int retries) {
     Response last;
     const int attempts = std::max(1, std::min(retries, 3));
@@ -192,6 +199,7 @@ Response fetch(const std::string& url, int retries) {
         note_result(route, r);
         if (r.status == 200 || r.status == 404) return r;
         last = std::move(r);
+        if (should_stop_retrying(last.status)) return last;
         if (attempt + 1 < attempts)
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -204,7 +212,6 @@ Response fetch_hedged(const std::string& url, int retries) {
     LIMITER.wait();
     STATS.requests++;
     STATS.bump(false);
-    auto started = Clock::now();
     auto task = std::async(std::launch::async, [url, first] {
         return fetch_route(url, first.url);
     });
@@ -212,14 +219,16 @@ Response fetch_hedged(const std::string& url, int retries) {
         std::future_status::ready) {
         Response r = task.get();
         note_result(first, r);
-        if (r.status == 200 || r.status == 404) return r;
+        if (r.status == 200 || r.status == 404 || should_stop_retrying(r.status))
+            return r;
         return fetch(url, retries);
     }
     const Proxy second = PROXIES.pick_excluding(first.url);
     if (second.url.empty() || second.url == first.url) {
         Response r = task.get();
         note_result(first, r);
-        if (r.status == 200 || r.status == 404) return r;
+        if (r.status == 200 || r.status == 404 || should_stop_retrying(r.status))
+            return r;
         return fetch(url, retries);
     }
     LIMITER.wait();
@@ -229,7 +238,7 @@ Response fetch_hedged(const std::string& url, int retries) {
     note_result(second, r2);
     if (r2.status == 200 || r2.status == 404) {
         STATS.hedge_wins++;
-        task.wait();  // let the first route finish and report
+        task.wait();
         Response r1 = task.get();
         note_result(first, r1);
         return r2;
@@ -237,6 +246,6 @@ Response fetch_hedged(const std::string& url, int retries) {
     Response r1 = task.get();
     note_result(first, r1);
     if (r1.status == 200 || r1.status == 404) return r1;
-    (void)started;
+    if (should_stop_retrying(r1.status)) return r1;
     return r2;
 }

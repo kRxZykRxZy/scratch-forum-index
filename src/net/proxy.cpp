@@ -74,14 +74,8 @@ Proxy ProxyPool::pick() {
             }
         }
         const size_t turn = rr_.fetch_add(1);
-
-        // Use a small direct sample. It gives a second route without
-        // sending most traffic from the Render IP.
         if (CFG.direct_sample && direct && turn % 20 == 0) return *direct;
-
-        // Spread load across all healthy WARP tunnels.
         if (!warps.empty()) return *warps[turn % warps.size()];
-
         if (!avail.empty()) {
             std::sort(avail.begin(), avail.end(),
                       [](const Proxy* a, const Proxy* b) {
@@ -91,7 +85,6 @@ Proxy ProxyPool::pick() {
             return *avail[turn % top];
         }
         if (direct) return *direct;
-
         if (pool_.empty()) return Proxy{};
         auto next = std::min_element(pool_.begin(), pool_.end(),
             [](const Proxy& a, const Proxy& b) {
@@ -149,15 +142,19 @@ void ProxyPool::report(const std::string& url, bool good, long status,
     for (size_t i = 0; i < pool_.size(); ++i) {
         Proxy& p = pool_[i];
         if (p.url != url) continue;
+
+        // A 403/429 is an origin response, not a broken WARP tunnel.
+        // Only connection/transport failures should trigger WARP rotation.
         if (p.kind == "warp") {
             if (good) {
                 STATS.warp_ok++;
                 STATS.warp_fail_streak = 0;
-            } else if (status != 404) {
+            } else if (status == 0 || (status >= 520 && status <= 524)) {
                 STATS.warp_fail++;
                 ++STATS.warp_fail_streak;
             }
         }
+
         if (elapsed_ms > 0) {
             p.ewma_ms = p.samples == 0
                 ? elapsed_ms
@@ -172,14 +169,21 @@ void ProxyPool::report(const std::string& url, bool good, long status,
                 p.cooldown_until = Clock::now() + std::chrono::minutes(10);
         } else {
             p.fail++;
-            bool blocked = status == 401 || status == 403 || status == 407 ||
-                           status == 429 || (status >= 520 && status <= 524);
-            int secs = p.kind == "direct" ? (blocked ? 90 : 10)
-                       : p.kind == "warp" ? (blocked ? 15 : 3)
-                                          : (blocked ? 300 : 45);
-            // Jitter cooldown to prevent thundering herds when many
-            // proxies expire simultaneously.
-            secs += (int)(p.url.size() % 7);
+            const bool blocked = status == 401 || status == 403 ||
+                                 status == 407 || status == 429;
+            int secs = 0;
+            if (status == 429) secs = 300;
+            else if (status == 401 || status == 403 || status == 407)
+                secs = 600;
+            else if (p.kind == "direct") secs = 10;
+            else if (p.kind == "warp") secs = 5;
+            else secs = 45;
+            if (blocked) {
+                // Respect explicit origin blocking/rate limits instead of
+                // rapidly trying the same target again through another route.
+                secs += 60;
+            }
+            secs += int(p.url.size() % 7);
             p.cooldown_until = Clock::now() + std::chrono::seconds(secs);
             if (p.kind != "direct" && p.kind != "manual" &&
                 p.kind != "corslol" && p.kind != "warp" &&
