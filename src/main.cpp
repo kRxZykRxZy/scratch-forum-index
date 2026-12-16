@@ -46,8 +46,17 @@ int main() {
     }
 
     // Fetch exactly one small checkpoint. Never download the remote post DB.
-    b2_restore_counter();
+    // A configured but unreachable object store is a fatal startup error:
+    // continuing from ID 1 could overwrite the remote v2 namespace.
+    const int counter_status = b2_restore_counter();
+    if (counter_status < 0) {
+        LOG("B2 checkpoint unavailable; stopping before any scrape or upload");
+        FILE_STORE.close();
+        return 1;
+    }
     STATS.total = FILE_STORE.post_count();
+    STATS.pps_last_posts = STATS.total.load(std::memory_order_relaxed);
+    STATS.pps_last_sample = Clock::now();
 
     LIMITER.set_rate(CFG.rps);
     QUEUE.set_gate(int(CFG.queue_gate));

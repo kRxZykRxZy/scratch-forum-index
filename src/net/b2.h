@@ -5,7 +5,8 @@
 bool b2_enabled();
 void b2_start();
 void b2_stop();
-bool b2_restore_counter();
+// 1 = restored; 0 = new/disabled; -1 = configured storage failure.
+int b2_restore_counter();
 bool b2_sync_counter();
 bool b2_sync_counter(const std::string& checkpoint);
 void b2_restore_all();

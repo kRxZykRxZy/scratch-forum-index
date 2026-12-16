@@ -11,13 +11,26 @@
 #include <chrono>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <string>
 #include <thread>
 
+struct WriteContext {
+    std::string* body;
+    size_t max_bytes;
+};
+
 static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
-    auto* s = static_cast<std::string*>(ud);
-    s->append(ptr, size * nmemb);
-    return size * nmemb;
+    auto* ctx = static_cast<WriteContext*>(ud);
+    if (!ctx || !ctx->body ||
+        (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size))
+        return 0;
+    const size_t bytes = size * nmemb;
+    if (ctx->body->size() > ctx->max_bytes ||
+        bytes > ctx->max_bytes - ctx->body->size())
+        return 0;
+    ctx->body->append(ptr, bytes);
+    return bytes;
 }
 
 struct ThreadCurl {
@@ -34,6 +47,8 @@ static CURL* get_curl() {
         tl_curl.handle = curl_easy_init();
         if (!tl_curl.handle) return nullptr;
         curl_easy_setopt(tl_curl.handle, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(tl_curl.handle, CURLOPT_PROTOCOLS_STR, "https");
+        curl_easy_setopt(tl_curl.handle, CURLOPT_REDIR_PROTOCOLS_STR, "https");
         curl_easy_setopt(tl_curl.handle, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(tl_curl.handle, CURLOPT_ACCEPT_ENCODING,
                          "gzip, deflate, br");
@@ -111,8 +126,9 @@ Response fetch_route_h(const std::string& url, const std::string& proxy_url,
     // Keep libcurl's default TLS verification enabled for HTTPS proxies.
     curl_easy_setopt(c, CURLOPT_URL, target.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    WriteContext write_context{&r.body, 8U * 1024U * 1024U};
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &write_context);
     curl_easy_setopt(c, CURLOPT_PROXY,
                      (proxy_url.empty() || proxy_url == "corslol")
                          ? "" : proxy_url.c_str());

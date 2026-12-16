@@ -7,7 +7,9 @@ Config::Config() {
     port = int(envl("PORT", 10000));
     db_dir = envs("DB_DIR", "/tmp/db");
     rps = std::max(1L, std::min(envl("SCRAPE_RPS", 200), 1000L));
-    workers = int(std::max(1L, std::min(envl("WORKERS", 32), 128L)));
+    // Bound concurrent origin requests on the small Render Free instance.
+    // Bulk topic-page parsing gives each successful request higher yield.
+    workers = int(std::max(1L, std::min(envl("WORKERS", 8), 16L)));
     producer_threads =
         int(std::max(1L, std::min(envl("PRODUCER_THREADS", 4), 16L)));
     b2_sync_seconds = std::max(30L, envl("B2_SYNC_SECONDS", 300));

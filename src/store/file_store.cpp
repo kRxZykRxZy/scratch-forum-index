@@ -218,6 +218,9 @@ bool FileStore::restore_counter(const std::string& json) {
 
 std::string FileStore::counter_json() const {
     std::lock_guard<std::mutex> lk(counter_mu_);
+    // Keep the small local checkpoint in sync with the exact snapshot
+    // published remotely. This never reads or enumerates remote post files.
+    save_counter();
     std::ostringstream out;
     out << "{\n"
         << "  \"next_post_id\": " << next_post_id_ << ",\n"

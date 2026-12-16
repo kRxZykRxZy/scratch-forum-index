@@ -9,8 +9,10 @@
 #include "store/file_store.h"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -21,11 +23,8 @@
 #include <thread>
 
 static std::atomic<int> g_listen_fd{-1};
-
-static long long ago_s(long long ms) {
-    if (ms <= 0) return -1;
-    return (now_ms() - ms) / 1000;
-}
+static std::atomic<int> g_active_clients{0};
+static constexpr int MAX_ACTIVE_API_CLIENTS = 64;
 
 static std::string health_json() {
     const long long uptime = std::chrono::duration_cast<std::chrono::seconds>(
@@ -127,7 +126,9 @@ static std::string health_json() {
 static std::string http_response(int code, const std::string& body,
                                  const std::string& type) {
     const char* reason = code == 200 ? "OK" : code == 404 ? "Not Found"
-                        : code == 400 ? "Bad Request" : "Error";
+                        : code == 400 ? "Bad Request"
+                        : code == 405 ? "Method Not Allowed"
+                        : code == 503 ? "Service Unavailable" : "Error";
     std::string r = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n";
     r += "Content-Type: " + type + "\r\n";
     r += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -138,45 +139,89 @@ static std::string http_response(int code, const std::string& body,
     return r;
 }
 
+
+static void send_all(int fd, const std::string& data) {
+    size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t n = send(fd, data.data() + offset,
+                               data.size() - offset, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        offset += static_cast<size_t>(n);
+    }
+}
+
 static void handle_client(int fd) {
-    char buf[8192];
-    ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
-    if (n <= 0) { close(fd); return; }
-    buf[n] = 0;
-    std::string req(buf, size_t(n));
-    size_t sp1 = req.find(' ');
-    size_t sp2 = sp1 == std::string::npos ? std::string::npos
-                                          : req.find(' ', sp1 + 1);
-    std::string path = (sp1 != std::string::npos && sp2 != std::string::npos)
-        ? req.substr(sp1 + 1, sp2 - sp1 - 1) : "/";
-    size_t q = path.find('?');
-    if (q != std::string::npos) path = path.substr(0, q);
+    struct ClientGuard {
+        int fd;
+        ~ClientGuard() {
+            close(fd);
+            g_active_clients.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } guard{fd};
+
+    timeval timeout{};
+    timeout.tv_sec = 3;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+
+    std::string req;
+    req.reserve(1024);
+    char buf[1024];
+    while (req.size() < 8192 &&
+           req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return;
+        req.append(buf, static_cast<size_t>(n));
+    }
+
+    const size_t line_end = req.find("\r\n");
+    const size_t sp1 = req.find(' ');
+    const size_t sp2 = sp1 == std::string::npos
+        ? std::string::npos : req.find(' ', sp1 + 1);
+    if (line_end == std::string::npos || sp1 == std::string::npos ||
+        sp2 == std::string::npos || sp1 >= line_end || sp2 >= line_end ||
+        req.find("\r\n\r\n") == std::string::npos) {
+        send_all(fd, http_response(400, "{\"error\":\"bad request\"}",
+                                  "application/json"));
+        return;
+    }
+
+    const std::string method = req.substr(0, sp1);
+    if (method != "GET") {
+        send_all(fd, http_response(405, "{\"error\":\"method not allowed\"}",
+                                  "application/json"));
+        return;
+    }
+
+    std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+    const size_t q = path.find('?');
+    if (q != std::string::npos) path.resize(q);
 
     std::string body;
     int code = 200;
     if (path == "/health" || path == "/api/stats") {
         body = health_json();
     } else if (path == "/api/posts-count") {
-        // Pure text: just the post count number.
         body = std::to_string(FILE_STORE.post_count());
     } else if (path == "/api/posts-per-second") {
-        // Pure text: just the posts-per-second number.
-        body = std::to_string((long long)STATS.rate(true));
+        body = std::to_string(static_cast<long long>(STATS.rate(true)));
     } else if (path == "/") {
         body = "{\"ok\":true,\"service\":\"scratch-forum-index\"}";
     } else {
         code = 404;
         body = "{\"error\":\"not found\"}";
     }
-    const char* ctype = (path == "/api/posts-count" ||
-                         path == "/api/posts-per-second")
-        ? "text/plain; charset=utf-8" : "application/json";
-    std::string resp = http_response(code, body, ctype);
-    send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
-    close(fd);
+
+    const char* ctype =
+        (path == "/api/posts-count" || path == "/api/posts-per-second")
+            ? "text/plain; charset=utf-8" : "application/json";
+    send_all(fd, http_response(code, body, ctype));
 }
 
 void start_api() {
+    if (g_listen_fd.load(std::memory_order_relaxed) >= 0) return;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         LOG("api socket failed");
@@ -198,18 +243,41 @@ void start_api() {
         close(fd);
         return;
     }
-    g_listen_fd = fd;
+
+    g_listen_fd.store(fd, std::memory_order_relaxed);
     LOG("api listening on 0.0.0.0:%d", CFG.port);
     std::thread([fd] {
-        for (;;) {
-            int c = accept(fd, nullptr, nullptr);
-            if (c < 0) continue;
-            std::thread(handle_client, c).detach();
+        while (g_listen_fd.load(std::memory_order_relaxed) == fd) {
+            const int client = accept(fd, nullptr, nullptr);
+            if (client < 0) {
+                if (errno == EINTR) continue;
+                if (g_listen_fd.load(std::memory_order_relaxed) != fd ||
+                    errno == EBADF || errno == EINVAL) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+
+            const int active =
+                g_active_clients.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (active > MAX_ACTIVE_API_CLIENTS) {
+                g_active_clients.fetch_sub(1, std::memory_order_relaxed);
+                close(client);
+                continue;
+            }
+            try {
+                std::thread(handle_client, client).detach();
+            } catch (...) {
+                g_active_clients.fetch_sub(1, std::memory_order_relaxed);
+                close(client);
+            }
         }
     }).detach();
 }
 
 void stop_api() {
-    int fd = g_listen_fd.exchange(-1);
-    if (fd >= 0) close(fd);
+    const int fd = g_listen_fd.exchange(-1, std::memory_order_relaxed);
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
 }

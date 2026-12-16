@@ -140,22 +140,24 @@ bool b2_enabled() {
            !CFG.b2_bucket.empty();
 }
 
-static bool s3_get(const std::string& key, std::string& body) {
-    if (!b2_enabled()) return false;
+static long s3_get(const std::string& key, std::string& body) {
+    if (!b2_enabled()) return 0;
     Response last;
     for (int attempt = 0; attempt < CFG.b2_retries; ++attempt) {
         last = s3_request("GET", key, "", "");
         if (last.status == 200) {
             body = std::move(last.body);
-            return true;
+            return 200;
         }
+        // A missing checkpoint is a valid first-run state. Authentication,
+        // permission, and network errors are not.
         if (last.status == 401 || last.status == 403 || last.status == 404)
             break;
         if (attempt + 1 < CFG.b2_retries)
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(500 * (attempt + 1)));
     }
-    return false;
+    return last.status;
 }
 
 bool s3_put(const std::string& key, const std::string& body,
@@ -175,23 +177,31 @@ bool s3_put(const std::string& key, const std::string& body,
     return false;
 }
 
-bool b2_restore_counter() {
+int b2_restore_counter() {
     if (!b2_enabled()) {
         LOG("b2: storage not configured; using local counter only");
-        return false;
+        return 0;
     }
+
     std::string checkpoint;
-    if (!s3_get("v2/counter.json", checkpoint)) {
-        LOG("b2: v2 counter not found or unavailable; starting clean");
-        return false;
+    const long status = s3_get("v2/counter.json", checkpoint);
+    if (status == 404) {
+        LOG("b2: v2 counter does not exist; starting clean namespace");
+        return 0;
+    }
+    if (status != 200) {
+        LOG("b2: counter restore failed with HTTP/status %ld; refusing to "
+            "start to avoid overwriting remote progress", status);
+        return -1;
     }
     if (!FILE_STORE.restore_counter(checkpoint)) {
-        LOG("b2: invalid v2 counter checkpoint; refusing to use it");
-        return false;
+        LOG("b2: invalid v2 counter checkpoint; refusing to start");
+        return -1;
     }
+
     LOG("b2: restored v2 counter next_post_id=%lld",
         FILE_STORE.next_post_id());
-    return true;
+    return 1;
 }
 
 bool b2_sync_counter(const std::string& checkpoint) {
