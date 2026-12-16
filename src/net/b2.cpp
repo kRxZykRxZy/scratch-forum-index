@@ -184,9 +184,9 @@ int b2_restore_counter() {
     }
 
     std::string checkpoint;
-    const long status = s3_get("v2/counter.json", checkpoint);
+    const long status = s3_get("v3/counter.json", checkpoint);
     if (status == 404) {
-        LOG("b2: v2 counter does not exist; starting clean namespace");
+        LOG("b2: v3 counter does not exist; starting clean namespace");
         return 0;
     }
     if (status != 200) {
@@ -195,19 +195,19 @@ int b2_restore_counter() {
         return -1;
     }
     if (!FILE_STORE.restore_counter(checkpoint)) {
-        LOG("b2: invalid v2 counter checkpoint; refusing to start");
+        LOG("b2: invalid v3 counter checkpoint; refusing to start");
         return -1;
     }
 
-    LOG("b2: restored v2 counter next_post_id=%lld",
-        FILE_STORE.next_post_id());
+    LOG("b2: restored v3 counter next_topic_id=%lld",
+        FILE_STORE.next_topic_id());
     return 1;
 }
 
 bool b2_sync_counter(const std::string& checkpoint) {
     if (!b2_enabled() || checkpoint.empty()) return false;
-    if (!s3_put("v2/counter.json", checkpoint, "application/json")) {
-        LOG("b2: failed to sync v2 counter checkpoint");
+    if (!s3_put("v3/counter.json", checkpoint, "application/json")) {
+        LOG("b2: failed to sync v3 counter checkpoint");
         return false;
     }
     return true;

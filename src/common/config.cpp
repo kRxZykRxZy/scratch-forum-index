@@ -7,14 +7,14 @@ Config::Config() {
     port = int(envl("PORT", 10000));
     db_dir = envs("DB_DIR", "/tmp/db");
     rps = std::max(1L, std::min(envl("SCRAPE_RPS", 200), 1000L));
-    // Bound concurrent origin requests on the small Render Free instance.
-    // Bulk topic-page parsing gives each successful request higher yield.
+    // Bound concurrent requests on the small Render Free instance.
     workers = int(std::max(1L, std::min(envl("WORKERS", 8), 16L)));
     producer_threads =
         int(std::max(1L, std::min(envl("PRODUCER_THREADS", 4), 16L)));
     b2_sync_seconds = std::max(30L, envl("B2_SYNC_SECONDS", 300));
     b2_meta_sync_seconds = std::max(60L, envl("B2_META_SYNC_SECONDS", 600));
-    b2_max_categories = std::max(1L, std::min(envl("B2_MAX_CATEGORIES", 4), 64L));
+    b2_max_categories =
+        std::max(1L, std::min(envl("B2_MAX_CATEGORIES", 4), 64L));
 
     b2_bucket = normalize_b2_bucket(
         envs("B2_BUCKET", envs("S3_BUCKET", "scratch-indexer")));
@@ -34,8 +34,6 @@ Config::Config() {
 
     warp = envl("WARP", 1) != 0;
     warp_port = std::max(1L, std::min(envl("WARP_PORT", 1080), 65000L));
-    // Render Free has one small CPU allocation. A single tunnel avoids
-    // parallel wgcf registrations which repeatedly rate-limit each other.
     warp_tunnels = 1;
     warp_rotate_fails = std::max(1L, envl("WARP_ROTATE_FAILS", 30));
     warp_min_rotate_s = std::max(10L, envl("WARP_MIN_ROTATE_S", 60));
@@ -55,10 +53,10 @@ Config::Config() {
     reindex_topics_per_category = std::max(
         1L, std::min(envl("REINDEX_TOPICS_PER_CATEGORY", 25), 200L));
     direct_sample = envb("DIRECT_SAMPLE", true);
-
     file_sync_seconds = std::max(10L, envl("FILE_SYNC_SECONDS", 60));
     file_delete_after_sync = envb("FILE_DELETE_AFTER_SYNC", true);
     coordinator_enabled = envb("COORDINATOR_ENABLED", true);
-    start_post_id = std::max(1LL, (long long)envl("START_POST_ID", 1));
-    max_post_id = std::max(0LL, (long long)envl("MAX_POST_ID", 0));
+    // Topic-based crawl starts at 1 on the clean v3 namespace.
+    start_topic_id = std::max(1LL, (long long)envl("START_TOPIC_ID", 1));
+    max_topic_id = std::max(0LL, (long long)envl("MAX_TOPIC_ID", 0));
 }

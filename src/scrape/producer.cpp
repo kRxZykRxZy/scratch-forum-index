@@ -2,9 +2,8 @@
 
 #include "common/util.h"
 
-// In the file-store architecture, the central Coordinator (see
-// scrape/scraper.h and common/coordinator.cpp) assigns sequential post
-// IDs to workers. The legacy topic-based producer is no longer used.
+// Topic IDs are assigned by Coordinator. Each worker fetches one topic and
+// completes its full pagination before marking that topic ID complete.
 void start_producer() {
-    LOG("producer: legacy topic producer disabled (coordinator mode)");
+    LOG("producer: sequential topic-ID coordinator owns topic discovery");
 }

@@ -52,8 +52,8 @@ struct Config {
     long file_sync_seconds;
     bool file_delete_after_sync;
     bool coordinator_enabled;
-    long long start_post_id;
-    long long max_post_id;
+    long long start_topic_id;
+    long long max_topic_id;
     Config();
 };
 
@@ -157,11 +157,12 @@ struct Proxy {
     double score() const;
 };
 
+// Each job owns one topic ID. The worker fetches and completes all pages
+// before reporting that topic as done.
 struct Job {
     int category = 0;
-    long long topic = 0;
-    long long post_id = 0;
-    int page = 0;
+    long long topic_id = 0;
+    int page = 1;
     int attempts = 0;
 };
 
@@ -180,9 +181,9 @@ public:
     bool start();
     void stop();
     bool next_job(Job& job);
-    void report_done(long long post_id, int category, long long topic);
-    void report_fail(long long post_id, long status = 0);
-    long long next_post_id() const;
+    void report_done(long long topic_id, int category);
+    void report_fail(long long topic_id, long status = 0);
+    long long next_topic_id() const;
     bool is_running() const;
 
 private:
@@ -190,16 +191,15 @@ private:
     std::condition_variable cv_;
     bool running_ = false;
     bool stopped_ = false;
-    long long next_id_ = 1;
-    long long checkpoint_id_ = 1;
-    long long max_id_ = 0;
+    long long next_topic_id_ = 1;
+    long long checkpoint_topic_id_ = 1;
+    long long max_topic_id_ = 0;
     int current_category_ = 0;
-    long long current_topic_ = 0;
-    std::unordered_map<long long, bool> in_flight_;
+    std::unordered_set<long long> in_flight_;
     std::deque<long long> retry_queue_;
     std::unordered_map<long long, int> retry_attempts_;
     std::unordered_map<long long, Clock::time_point> retry_due_;
-    std::unordered_set<long long> completed_ids_;
+    std::unordered_set<long long> completed_topic_ids_;
 };
 
 extern Coordinator COORDINATOR;

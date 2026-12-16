@@ -47,7 +47,7 @@ int main() {
 
     // Fetch exactly one small checkpoint. Never download the remote post DB.
     // A configured but unreachable object store is a fatal startup error:
-    // continuing from ID 1 could overwrite the remote v2 namespace.
+    // continuing from ID 1 could overwrite the remote v3 namespace.
     const int counter_status = b2_restore_counter();
     if (counter_status < 0) {
         LOG("B2 checkpoint unavailable; stopping before any scrape or upload");

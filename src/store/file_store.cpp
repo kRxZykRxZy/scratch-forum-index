@@ -67,19 +67,21 @@ bool FileStore::open(const std::string& db_dir) {
         LOG("filestore: cannot create db dir %s", db_dir_.c_str());
         return false;
     }
+
     {
         std::error_code ec;
         fs::permissions(db_dir_, fs::perms::owner_all,
                         fs::perm_options::replace, ec);
     }
+
     if (!load_counter()) {
-        next_post_id_ = std::max(1LL, CFG.start_post_id);
+        next_topic_id_ = std::max(1LL, CFG.start_topic_id);
         current_category_ = 1;
         current_topic_ = 0;
         save_counter();
     }
 
-    // Inspect local files only. Never download the remote post database.
+    // Inspect local JSONL only; never enumerate or download remote objects.
     long long local_count = 0;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(db_dir_, ec), end;
@@ -99,8 +101,8 @@ bool FileStore::open(const std::string& db_dir) {
         }
     }
     posts_on_disk_ = local_count;
-    LOG("filestore: opened dir=%s next_post_id=%lld local_posts=%lld",
-        db_dir_.c_str(), next_post_id(), local_count);
+    LOG("filestore: opened dir=%s next_topic_id=%lld local_posts=%lld",
+        db_dir_.c_str(), next_topic_id(), local_count);
     return true;
 }
 
@@ -130,13 +132,13 @@ bool FileStore::load_counter() {
     const std::string content((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
     long long next = 0;
-    if (!json_integer(content, "next_post_id", next) || next < 1)
+    if (!json_integer(content, "next_topic_id", next) || next < 1)
         return false;
     long long category = 1;
     long long topic = 0;
     json_integer(content, "current_category", category);
     json_integer(content, "current_topic", topic);
-    next_post_id_ = next;
+    next_topic_id_ = next;
     current_category_ =
         category > 0 && category <= std::numeric_limits<int>::max()
             ? static_cast<int>(category) : 1;
@@ -154,7 +156,7 @@ void FileStore::save_counter() const {
             return;
         }
         out << "{\n"
-            << "  \"next_post_id\": " << next_post_id_ << ",\n"
+            << "  \"next_topic_id\": " << next_topic_id_ << ",\n"
             << "  \"current_category\": " << current_category_ << ",\n"
             << "  \"current_topic\": " << current_topic_ << ",\n"
             << "  \"updated_at\": \""
@@ -168,6 +170,7 @@ void FileStore::save_counter() const {
             return;
         }
     }
+
     std::error_code ec;
     fs::rename(tmp, counter_path_, ec);
     if (ec) {
@@ -179,36 +182,29 @@ void FileStore::save_counter() const {
     if (ec) LOG("filestore: counter rename failed: %s", ec.message().c_str());
 }
 
-void FileStore::set_current_position(int category, long long topic) {
+void FileStore::set_current_position(int category, long long topic_id) {
     std::lock_guard<std::mutex> lk(counter_mu_);
     if (category > 0) current_category_ = category;
-    if (topic > 0) current_topic_ = topic;
+    if (topic_id > 0) current_topic_ = topic_id;
 }
 
-void FileStore::set_next_post_id(long long next_id) {
+void FileStore::set_next_topic_id(long long next_id) {
     if (next_id < 1) return;
     std::lock_guard<std::mutex> lk(counter_mu_);
-    next_post_id_ = std::max(next_post_id_, next_id);
-}
-
-long long FileStore::assign_next_post_id(int& out_category,
-                                         long long& out_topic) {
-    std::lock_guard<std::mutex> lk(counter_mu_);
-    const long long id = next_post_id_++;
-    out_category = current_category_;
-    out_topic = current_topic_;
-    return id;
+    next_topic_id_ = std::max(next_topic_id_, next_id);
 }
 
 bool FileStore::restore_counter(const std::string& json) {
     long long next = 0;
-    if (!json_integer(json, "next_post_id", next) || next < 1) return false;
+    if (!json_integer(json, "next_topic_id", next) || next < 1)
+        return false;
     long long category = 1;
     long long topic = 0;
     json_integer(json, "current_category", category);
     json_integer(json, "current_topic", topic);
+
     std::lock_guard<std::mutex> lk(counter_mu_);
-    next_post_id_ = std::max(next_post_id_, next);
+    next_topic_id_ = std::max(next_topic_id_, next);
     if (category > 0 && category <= std::numeric_limits<int>::max())
         current_category_ = static_cast<int>(category);
     if (topic > 0) current_topic_ = topic;
@@ -218,12 +214,10 @@ bool FileStore::restore_counter(const std::string& json) {
 
 std::string FileStore::counter_json() const {
     std::lock_guard<std::mutex> lk(counter_mu_);
-    // Keep the small local checkpoint in sync with the exact snapshot
-    // published remotely. This never reads or enumerates remote post files.
     save_counter();
     std::ostringstream out;
     out << "{\n"
-        << "  \"next_post_id\": " << next_post_id_ << ",\n"
+        << "  \"next_topic_id\": " << next_topic_id_ << ",\n"
         << "  \"current_category\": " << current_category_ << ",\n"
         << "  \"current_topic\": " << current_topic_ << ",\n"
         << "  \"updated_at\": \""
@@ -236,7 +230,8 @@ std::string FileStore::counter_json() const {
 
 bool FileStore::write_post(const Post& p, bool* inserted) {
     if (inserted) *inserted = false;
-    if (p.id <= 0 || p.category_id < 0 || p.topic_id < 0) return false;
+    if (p.id <= 0 || p.category_id < 0 || p.topic_id <= 0) return false;
+
     {
         std::lock_guard<std::mutex> lk(seen_mu_);
         if (!seen_post_ids_.insert(p.id).second) return true;
@@ -283,6 +278,7 @@ bool FileStore::write_post(const Post& p, bool* inserted) {
             return false;
         }
     }
+
     std::error_code ec;
     fs::rename(tmp, path, ec);
     if (ec) {
@@ -321,9 +317,9 @@ long long FileStore::post_count() const {
     return posts_on_disk_.load(std::memory_order_relaxed);
 }
 
-long long FileStore::next_post_id() const {
+long long FileStore::next_topic_id() const {
     std::lock_guard<std::mutex> lk(counter_mu_);
-    return next_post_id_;
+    return next_topic_id_;
 }
 
 long long FileStore::total_bytes_on_disk() const {

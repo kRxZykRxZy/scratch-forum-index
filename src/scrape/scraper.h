@@ -16,8 +16,8 @@ struct ScrapeResult {
     std::string error;
 };
 
-// Scrape the topic containing a post ID, including every paginated topic page.
-ScrapeResult scrape_post(const Job& job, Post& out);
+// Fetch one topic and every page before saving any posts or advancing cursor.
+ScrapeResult scrape_topic(const Job& job);
 void scraper_loop(int worker_id);
 void start_scrapers();
 void start_file_syncer();

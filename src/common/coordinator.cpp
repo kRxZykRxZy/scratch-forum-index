@@ -11,20 +11,22 @@ Coordinator::~Coordinator() { stop(); }
 bool Coordinator::start() {
     std::lock_guard<std::mutex> lk(mu_);
     if (running_) return true;
+
     running_ = true;
     stopped_ = false;
-    checkpoint_id_ = std::max(CFG.start_post_id, FILE_STORE.next_post_id());
-    next_id_ = checkpoint_id_;
-    max_id_ = CFG.max_post_id;
+    checkpoint_topic_id_ =
+        std::max(CFG.start_topic_id, FILE_STORE.next_topic_id());
+    next_topic_id_ = checkpoint_topic_id_;
+    max_topic_id_ = CFG.max_topic_id;
     current_category_ = 0;
-    current_topic_ = 0;
     in_flight_.clear();
     retry_queue_.clear();
     retry_attempts_.clear();
     retry_due_.clear();
-    completed_ids_.clear();
-    LOG("coordinator: started next_id=%lld max_id=%lld",
-        next_id_, max_id_);
+    completed_topic_ids_.clear();
+
+    LOG("coordinator: topic crawl started next_topic_id=%lld max_topic_id=%lld",
+        next_topic_id_, max_topic_id_);
     return true;
 }
 
@@ -43,35 +45,35 @@ bool Coordinator::next_job(Job& job) {
         const auto now = Clock::now();
         auto retry = std::find_if(retry_queue_.begin(), retry_queue_.end(),
             [&](long long id) {
-                auto it = retry_due_.find(id);
+                const auto it = retry_due_.find(id);
                 return it == retry_due_.end() || it->second <= now;
             });
 
         if (retry != retry_queue_.end()) {
-            const long long id = *retry;
+            const long long topic_id = *retry;
             retry_queue_.erase(retry);
-            retry_due_.erase(id);
-            job.post_id = id;
+            retry_due_.erase(topic_id);
+            job.topic_id = topic_id;
             job.category = current_category_;
-            job.topic = current_topic_;
             job.page = 1;
-            job.attempts = retry_attempts_[id];
-            in_flight_[id] = true;
+            job.attempts = retry_attempts_[topic_id];
+            in_flight_.insert(topic_id);
             return true;
         }
 
-        const bool ids_remain = max_id_ == 0 || next_id_ <= max_id_;
-        if (ids_remain && next_id_ - checkpoint_id_ <= MAX_CHECKPOINT_GAP) {
-            job.post_id = next_id_++;
+        const bool topics_remain =
+            max_topic_id_ == 0 || next_topic_id_ <= max_topic_id_;
+        if (topics_remain &&
+            next_topic_id_ - checkpoint_topic_id_ <= MAX_CHECKPOINT_GAP) {
+            job.topic_id = next_topic_id_++;
             job.category = current_category_;
-            job.topic = current_topic_;
             job.page = 1;
             job.attempts = 0;
-            in_flight_[job.post_id] = true;
+            in_flight_.insert(job.topic_id);
             return true;
         }
 
-        if (!ids_remain && retry_queue_.empty() && in_flight_.empty()) {
+        if (!topics_remain && retry_queue_.empty() && in_flight_.empty()) {
             stopped_ = true;
             running_ = false;
             cv_.notify_all();
@@ -84,58 +86,67 @@ bool Coordinator::next_job(Job& job) {
         }
 
         auto earliest = Clock::time_point::max();
-        for (long long id : retry_queue_) {
-            const auto it = retry_due_.find(id);
-            if (it != retry_due_.end()) earliest = std::min(earliest, it->second);
+        for (long long topic_id : retry_queue_) {
+            const auto it = retry_due_.find(topic_id);
+            if (it != retry_due_.end())
+                earliest = std::min(earliest, it->second);
         }
-        if (earliest == Clock::time_point::max()) {
+        if (earliest == Clock::time_point::max())
             cv_.wait(lk);
-        } else {
+        else
             cv_.wait_until(lk, earliest);
-        }
     }
+
     return false;
 }
 
-void Coordinator::report_done(long long post_id, int category,
-                              long long topic) {
+void Coordinator::report_done(long long topic_id, int category) {
     std::lock_guard<std::mutex> lk(mu_);
-    in_flight_.erase(post_id);
-    retry_attempts_.erase(post_id);
-    retry_due_.erase(post_id);
+    in_flight_.erase(topic_id);
+    retry_attempts_.erase(topic_id);
+    retry_due_.erase(topic_id);
     if (category > 0) current_category_ = category;
-    if (topic > 0) current_topic_ = topic;
 
-    if (post_id >= checkpoint_id_) completed_ids_.insert(post_id);
-    while (completed_ids_.erase(checkpoint_id_) > 0) ++checkpoint_id_;
+    if (topic_id >= checkpoint_topic_id_)
+        completed_topic_ids_.insert(topic_id);
+    while (completed_topic_ids_.erase(checkpoint_topic_id_) > 0)
+        ++checkpoint_topic_id_;
 
-    // These setters update memory only; the syncer writes the checkpoint
-    // at its normal cadence after uploading all corresponding post files.
-    FILE_STORE.set_current_position(current_category_, current_topic_);
-    FILE_STORE.set_next_post_id(checkpoint_id_);
+    FILE_STORE.set_current_position(current_category_, topic_id);
+    FILE_STORE.set_next_topic_id(checkpoint_topic_id_);
+    ++STATS.topics_done;
     cv_.notify_all();
 }
 
-void Coordinator::report_fail(long long post_id, long status) {
+void Coordinator::report_fail(long long topic_id, long status) {
     std::lock_guard<std::mutex> lk(mu_);
-    in_flight_.erase(post_id);
+    in_flight_.erase(topic_id);
 
-    const int attempts = ++retry_attempts_[post_id];
-    int delay_seconds = std::min(300, 1 << std::min(attempts, 8));
-    if (status == 429) delay_seconds = 300;
-    else if (status == 401 || status == 403 || status == 407)
-        delay_seconds = 600;
+    // A clear block/rate-limit response should stop the crawl, not cause a
+    // large queue of retries or more requests against an unwilling origin.
+    if (status == 401 || status == 403 || status == 407 || status == 429) {
+        running_ = false;
+        stopped_ = true;
+        STATS.set_phase("origin_blocked");
+        LOG("coordinator: paused at topic %lld after origin HTTP %ld",
+            topic_id, status);
+        cv_.notify_all();
+        return;
+    }
 
-    retry_due_[post_id] = Clock::now() + std::chrono::seconds(delay_seconds);
-    if (std::find(retry_queue_.begin(), retry_queue_.end(), post_id) ==
+    const int attempts = ++retry_attempts_[topic_id];
+    const int delay_seconds = std::min(300, 1 << std::min(attempts, 8));
+    retry_due_[topic_id] = Clock::now() + std::chrono::seconds(delay_seconds);
+
+    if (std::find(retry_queue_.begin(), retry_queue_.end(), topic_id) ==
         retry_queue_.end() && retry_queue_.size() < 10000)
-        retry_queue_.push_back(post_id);
+        retry_queue_.push_back(topic_id);
     cv_.notify_all();
 }
 
-long long Coordinator::next_post_id() const {
+long long Coordinator::next_topic_id() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return next_id_;
+    return next_topic_id_;
 }
 
 bool Coordinator::is_running() const {

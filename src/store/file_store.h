@@ -6,7 +6,6 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
-#include <vector>
 
 class FileStore {
 public:
@@ -21,12 +20,12 @@ public:
     bool read_post(long long post_id, Post& out) const;
     bool has_post(long long post_id) const;
     long long post_count() const;
-    long long next_post_id() const;
-    long long assign_next_post_id(int& out_category, long long& out_topic);
-    void set_current_position(int category, long long topic);
-    void set_next_post_id(long long next_id);
+    long long next_topic_id() const;
+    void set_current_position(int category, long long topic_id);
+    void set_next_topic_id(long long next_id);
 
-    // Only this small JSON checkpoint is fetched from object storage.
+    // A compact topic cursor is restored; post JSONL objects are never
+    // fetched from object storage during startup.
     bool restore_counter(const std::string& json);
     std::string counter_json() const;
     long long total_bytes_on_disk() const;
@@ -35,7 +34,7 @@ private:
     std::string db_dir_;
     std::string counter_path_;
     mutable std::mutex counter_mu_;
-    long long next_post_id_ = 1;
+    long long next_topic_id_ = 1;
     int current_category_ = 1;
     long long current_topic_ = 0;
     std::atomic<long long> posts_on_disk_{0};
