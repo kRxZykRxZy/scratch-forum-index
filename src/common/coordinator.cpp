@@ -39,33 +39,53 @@ void Coordinator::stop() {
 }
 
 bool Coordinator::next_job(Job& job) {
-    constexpr long long MAX_CHECKPOINT_GAP = 10000;
     std::unique_lock<std::mutex> lk(mu_);
 
     while (running_) {
-        const auto now = Clock::now();
-        auto retry = std::find_if(retry_queue_.begin(), retry_queue_.end(),
-            [&](long long id) {
-                const auto it = retry_due_.find(id);
-                return it == retry_due_.end() || it->second <= now;
-            });
+        // Strict topic order: do not issue another topic until the current
+        // one has completed or its retry backoff has expired.
+        if (!in_flight_.empty()) {
+            cv_.wait(lk);
+            continue;
+        }
 
-        if (retry != retry_queue_.end()) {
-            const long long topic_id = *retry;
-            retry_queue_.erase(retry);
-            retry_due_.erase(topic_id);
-            job.topic_id = topic_id;
-            job.category = current_category_;
-            job.page = 1;
-            job.attempts = retry_attempts_[topic_id];
-            in_flight_.insert(topic_id);
-            return true;
+        const auto now = Clock::now();
+        if (!retry_queue_.empty()) {
+            auto ready = std::find_if(
+                retry_queue_.begin(), retry_queue_.end(),
+                [&](long long topic_id) {
+                    const auto it = retry_due_.find(topic_id);
+                    return it == retry_due_.end() || it->second <= now;
+                });
+
+            if (ready != retry_queue_.end()) {
+                const long long topic_id = *ready;
+                retry_queue_.erase(ready);
+                retry_due_.erase(topic_id);
+                job.topic_id = topic_id;
+                job.category = current_category_;
+                job.page = 1;
+                job.attempts = retry_attempts_[topic_id];
+                in_flight_.insert(topic_id);
+                return true;
+            }
+
+            auto earliest = Clock::time_point::max();
+            for (long long topic_id : retry_queue_) {
+                const auto it = retry_due_.find(topic_id);
+                if (it != retry_due_.end())
+                    earliest = std::min(earliest, it->second);
+            }
+            if (earliest == Clock::time_point::max())
+                cv_.wait(lk);
+            else
+                cv_.wait_until(lk, earliest);
+            continue;
         }
 
         const bool topics_remain =
             max_topic_id_ == 0 || next_topic_id_ <= max_topic_id_;
-        if (topics_remain &&
-            next_topic_id_ - checkpoint_topic_id_ <= MAX_CHECKPOINT_GAP) {
+        if (topics_remain) {
             job.topic_id = next_topic_id_++;
             job.category = current_category_;
             job.page = 1;
@@ -74,30 +94,12 @@ bool Coordinator::next_job(Job& job) {
             return true;
         }
 
-        if (!topics_remain && retry_queue_.empty() && in_flight_.empty()) {
-            stopped_ = true;
-            running_ = false;
-            STATS.running = false;
-            STATS.set_phase("completed");
-            cv_.notify_all();
-            return false;
-        }
-
-        if (retry_queue_.empty()) {
-            cv_.wait(lk);
-            continue;
-        }
-
-        auto earliest = Clock::time_point::max();
-        for (long long topic_id : retry_queue_) {
-            const auto it = retry_due_.find(topic_id);
-            if (it != retry_due_.end())
-                earliest = std::min(earliest, it->second);
-        }
-        if (earliest == Clock::time_point::max())
-            cv_.wait(lk);
-        else
-            cv_.wait_until(lk, earliest);
+        stopped_ = true;
+        running_ = false;
+        STATS.running = false;
+        STATS.set_phase("completed");
+        cv_.notify_all();
+        return false;
     }
 
     return false;

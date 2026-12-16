@@ -8,7 +8,8 @@ Config::Config() {
     db_dir = envs("DB_DIR", "/tmp/db");
     rps = std::max(1L, std::min(envl("SCRAPE_RPS", 200), 1000L));
     // Bound concurrent requests on the small Render Free instance.
-    workers = int(std::max(1L, std::min(envl("WORKERS", 8), 16L)));
+    // Keep topic discovery strictly ordered: complete N before requesting N+1.
+    workers = 1;
     producer_threads =
         int(std::max(1L, std::min(envl("PRODUCER_THREADS", 4), 16L)));
     b2_sync_seconds = std::max(30L, envl("B2_SYNC_SECONDS", 300));
