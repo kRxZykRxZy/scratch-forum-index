@@ -11,20 +11,14 @@ struct ScrapeResult {
     int new_posts = 0;
     bool zero = false;
     bool partial = false;
+    int category_id = 0;
+    long long topic_id = 0;
     std::string error;
 };
 
-// Scrape a single post by ID from the Scratch forum.
-// Returns the Post data if found.
+// Scrape the topic containing a post ID, including every paginated topic page.
 ScrapeResult scrape_post(const Job& job, Post& out);
-
-// Worker loop: pulls jobs from the central coordinator, scrapes each
-// post, writes it to the file store, and reports back.
 void scraper_loop(int worker_id);
-
 void start_scrapers();
-
-// Background sync thread: uploads local JSONL files to S3/B2 every
-// CFG.file_sync_seconds, then optionally deletes them locally.
 void start_file_syncer();
 void stop_file_syncer();

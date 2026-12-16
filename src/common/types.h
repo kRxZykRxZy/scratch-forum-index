@@ -7,11 +7,11 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
 
-// Runtime configuration. All values come from environment variables.
 struct Config {
     int port;
     std::string db_dir;
@@ -49,19 +49,11 @@ struct Config {
     long reindex_seconds;
     long reindex_topics_per_category;
     bool direct_sample;
-
-    // --- File-based storage architecture ---
-    // Sync local JSONL files to S3/B2 every N seconds (default 60).
     long file_sync_seconds;
-    // After a successful S3 sync, delete local JSONL files.
     bool file_delete_after_sync;
-    // Central coordinator assigns sequential post IDs to workers.
     bool coordinator_enabled;
-    // Start scraping from this post ID (1 = from the beginning).
     long long start_post_id;
-    // Maximum post ID to scrape (0 = unlimited).
     long long max_post_id;
-
     Config();
 };
 
@@ -88,10 +80,8 @@ struct Stats {
     std::atomic<long long> pending_topics{0};
     std::atomic<bool> running{false};
     std::atomic<bool> warp_up{false};
-    // Per-category post counts for PPS breakdown
     mutable std::mutex cat_posts_mu;
     std::unordered_map<int, long long> cat_posts;
-    // Rolling PPS samples for percentile tracking
     mutable std::mutex pps_mu;
     std::vector<double> pps_samples;
     Clock::time_point pps_last_sample = Clock::now();
@@ -101,25 +91,20 @@ struct Stats {
     std::atomic<long long> warp_ok{0};
     std::atomic<long long> warp_fail{0};
     std::atomic<long long> hedge_wins{0};
-    // File store stats
     std::atomic<long long> files_written{0};
     std::atomic<long long> files_synced{0};
     std::atomic<long long> files_deleted{0};
     std::atomic<long long> sync_errors{0};
-
     std::mutex warp_mu;
     std::string warp_ip;
     std::string warp_error;
-
     std::string phase = "starting";
     std::mutex phase_mu;
     Clock::time_point started = Clock::now();
-
     std::mutex bucket_mu;
     long long post_bucket[180] = {};
     long long req_bucket[180] = {};
     long long bucket_epoch[180] = {};
-
     void bump(bool post);
     void bump_posts(long long count);
     double rate(bool post, int window = 30);
@@ -162,19 +147,16 @@ struct Post {
 };
 
 struct Proxy {
-    std::string url;  // "" = direct, "corslol" = api.cors.lol wrapper
+    std::string url;
     std::string kind;
     Clock::time_point cooldown_until{};
     long ok = 0;
     long fail = 0;
     double ewma_ms = 1500;
     long samples = 0;
-
     double score() const;
 };
 
-// A single post-scrape job. Workers pull these from the central
-// coordinator which assigns sequential post IDs.
 struct Job {
     int category = 0;
     long long topic = 0;
@@ -191,26 +173,15 @@ struct TopicRef {
     std::string last_post_at;
 };
 
-// Central coordinator: assigns the next post ID to each worker.
-// Runs as a single thread; workers request work via next_job().
 class Coordinator {
 public:
     Coordinator();
     ~Coordinator();
-
     bool start();
     void stop();
-
-    // Worker calls this to get the next post to scrape.
-    // Returns false when no more work (max_post_id reached or stopped).
     bool next_job(Job& job);
-
-    // Called by a worker after successfully writing a post.
     void report_done(long long post_id, int category, long long topic);
-
-    // Called by a worker after a failed scrape (post will be retried).
-    void report_fail(long long post_id);
-
+    void report_fail(long long post_id, long status = 0);
     long long next_post_id() const;
     bool is_running() const;
 
@@ -220,14 +191,15 @@ private:
     bool running_ = false;
     bool stopped_ = false;
     long long next_id_ = 1;
-    long long max_id_ = 0;  // 0 = unlimited
-    int current_category_ = 1;
+    long long checkpoint_id_ = 1;
+    long long max_id_ = 0;
+    int current_category_ = 0;
     long long current_topic_ = 0;
-    // Posts currently in flight (post_id -> true) to avoid duplicates.
     std::unordered_map<long long, bool> in_flight_;
-    // Retry queue for failed posts (bounded to prevent infinite loops).
     std::deque<long long> retry_queue_;
+    std::unordered_map<long long, int> retry_attempts_;
+    std::unordered_map<long long, Clock::time_point> retry_due_;
+    std::unordered_set<long long> completed_ids_;
 };
 
-// Global coordinator instance.
 extern Coordinator COORDINATOR;

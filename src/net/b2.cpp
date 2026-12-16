@@ -3,6 +3,7 @@
 #include "common/types.h"
 #include "common/util.h"
 #include "net/fetch.h"
+#include "store/file_store.h"
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -31,19 +32,24 @@ static std::string sha256_hex(const std::string& data) {
     unsigned char out[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
-    EVP_DigestUpdate(ctx, data.data(), data.size());
-    EVP_DigestFinal_ex(ctx, out, &len);
+    if (!ctx) return "";
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(ctx, data.data(), data.size()) != 1 ||
+        EVP_DigestFinal_ex(ctx, out, &len) != 1) {
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
     EVP_MD_CTX_free(ctx);
     return hex(out, len);
 }
 
-static std::string hmac_sha256(const std::string& key, const std::string& data) {
+static std::string hmac_sha256(const std::string& key,
+                               const std::string& data) {
     unsigned char out[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
-    HMAC(EVP_sha256(), key.data(), int(key.size()),
-         reinterpret_cast<const unsigned char*>(data.data()), data.size(),
-         out, &len);
+    if (!HMAC(EVP_sha256(), key.data(), int(key.size()),
+              reinterpret_cast<const unsigned char*>(data.data()),
+              data.size(), out, &len)) return "";
     return std::string(reinterpret_cast<char*>(out), len);
 }
 
@@ -82,8 +88,8 @@ static std::string host_of(const std::string& endpoint) {
 }
 
 static Response s3_request(const std::string& method, const std::string& key,
-                              const std::string& body,
-                              const std::string& content_type) {
+                           const std::string& body,
+                           const std::string& content_type) {
     const std::string host = host_of(CFG.b2_endpoint);
     const std::string path =
         "/" + uri_encode_path(CFG.b2_bucket) + "/" + uri_encode_path(key);
@@ -169,10 +175,40 @@ bool s3_put(const std::string& key, const std::string& body,
     return false;
 }
 
+bool b2_restore_counter() {
+    if (!b2_enabled()) {
+        LOG("b2: storage not configured; using local counter only");
+        return false;
+    }
+    std::string checkpoint;
+    if (!s3_get("v2/counter.json", checkpoint)) {
+        LOG("b2: v2 counter not found or unavailable; starting clean");
+        return false;
+    }
+    if (!FILE_STORE.restore_counter(checkpoint)) {
+        LOG("b2: invalid v2 counter checkpoint; refusing to use it");
+        return false;
+    }
+    LOG("b2: restored v2 counter next_post_id=%lld",
+        FILE_STORE.next_post_id());
+    return true;
+}
+
+bool b2_sync_counter(const std::string& checkpoint) {
+    if (!b2_enabled() || checkpoint.empty()) return false;
+    if (!s3_put("v2/counter.json", checkpoint, "application/json")) {
+        LOG("b2: failed to sync v2 counter checkpoint");
+        return false;
+    }
+    return true;
+}
+
+bool b2_sync_counter() {
+    return b2_sync_counter(FILE_STORE.counter_json());
+}
+
 void b2_start() {
-    // No-op in file-store mode: S3 sync is handled by the file syncer
-    // thread in scrape/scraper.cpp.
-    LOG("b2: file-store mode, S3 sync handled by file syncer");
+    LOG("b2: checkpoint-only restore; post JSONL objects remain remote");
 }
 
 void b2_stop() {
@@ -180,14 +216,13 @@ void b2_stop() {
 }
 
 void b2_restore_all() {
-    // No-op: file-store mode restores by downloading JSONL files
-    // individually via s3_get.
-    LOG("b2: restore not implemented in file-store mode");
+    // Deliberately do not enumerate or download post objects.
+    b2_restore_counter();
 }
 
 void b2_sync_all() {
-    // No-op: sync is handled by the file syncer thread.
-    LOG("b2: sync not implemented in file-store mode");
+    // The file syncer uploads post objects, then publishes one checkpoint.
+    b2_sync_counter();
 }
 
 std::string b2_manifest_json() {

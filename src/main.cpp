@@ -40,11 +40,13 @@ int main() {
     curl_global_init(CURL_GLOBAL_ALL);
     sqlite3_initialize();
 
-    // --- File store (replaces SQLite CatDb) ---
     if (!FILE_STORE.open(CFG.db_dir)) {
         LOG("cannot open file store at %s", CFG.db_dir.c_str());
         return 1;
     }
+
+    // Fetch exactly one small checkpoint. Never download the remote post DB.
+    b2_restore_counter();
     STATS.total = FILE_STORE.post_count();
 
     LIMITER.set_rate(CFG.rps);
@@ -70,13 +72,11 @@ int main() {
             STATS.warp_up ? "up" : "not up yet (direct fallback)");
     }
 
-    // Start background file syncer (S3 upload every N seconds).
     start_file_syncer();
 
     if (CFG.scrape && CFG.coordinator_enabled) {
+        STATS.set_phase("scraping");
         start_scrapers();
-        // Legacy producer not used in file-store mode; topics are
-        // discovered via sequential post ID scraping.
     } else {
         STATS.set_phase("idle");
         LOG("SCRAPE=0 or coordinator disabled, API only");
